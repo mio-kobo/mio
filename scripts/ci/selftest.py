@@ -879,6 +879,13 @@ exit "$result"
         self.assertEqual(len(ids), len(set(ids)), "two native operations share an id")
         self.assertTrue({41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51} <= set(ids), "the thread operations 41-51 must all be present")
 
+    def test_linux_control_word_allocator_bounds_count_before_scaling(self):
+        source = (HERE.parents[1] / "bunko/kiso/aot/lowerlinux/mutators.mio").read_text(encoding="utf-8")
+        allocation = source.split('x86_64.label(code, "rt.words_new");', 1)[1]
+        before_scaling = allocation.split("x86_64.shl_ri", 1)[0]
+        self.assertRegex(before_scaling, r'x86_64\.cmp_ri\(code, x86_64\.rdi, 65536 / 8\);\s*'
+                         r'x86_64\.jcc\(code, x86_64\.cc_a, "rt\.words_new\.toobig"\);')
+
     def test_parity_matrix_is_complete_and_honest(self):
         """docs/parity/matrix.json has one entry per platform and feature, and VALIDATED_BY_CI always cites passing checks."""
         import parity_matrix

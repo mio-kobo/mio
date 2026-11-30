@@ -40,6 +40,7 @@ PROGRAMS = {
     "channel_graphs": b"99\n1\n2000\n399980000\nhai\n3\n",
     "channel_mpmc": b"600\n1379100\n",
     "channel_concurrent_alloc": b"concurrent channel allocation: ok\n",
+    "control_word_limits": b"-22\n-22\nhai\n9\n",
     "summary_copy": b"198\n5\n",
     "alloc_cache": b"83\n0\n4\nhai\n",
     "stack_reuse": b"0\n200\n",
