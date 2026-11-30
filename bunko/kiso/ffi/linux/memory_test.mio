@@ -34,6 +34,11 @@ waza test_ownership_and_lifetimes() -> unit {
     // slot reuse never revives a stale handle
     kaku c = alloc(16);
     testing.expect(c.ticket.slot == b.ticket.slot && !buffer_live(b) && buffer_live(c), "slot reuse");
+    testing.expect(release_buffer(view) == "" && release_buffer(ro) == "", "release both view slots after free");
+    kaku next_view = slice(c, 0, 1);
+    testing.expect(next_view.ticket.slot == ro.ticket.slot && !buffer_live(ro), "reuse a released slot without reviving its old ticket");
+    testing.expect(string.has_prefix(release_buffer(ro), "E_FFI_STALE"), "duplicate release fails safely");
+    testing.expect(release_buffer(next_view) == "", "release the new view");
     kaku grown = resize(c, 64);
     testing.expect(buffer_live(grown) && buffer_length(grown) == 64 && !buffer_live(c), "resize replaces the handle");
     testing.expect(free(grown) == "", "free resized");
@@ -154,5 +159,6 @@ waza test_borrowed_memory() -> unit {
     testing.expect(string.has_prefix(unsafe_borrow(cptr(0), 1, hai).error, "E_FFI_NULL"), "null borrow");
     kaku view = slice(borrowed, 0, 2);
     testing.expect(release_buffer(borrowed) == "" && !buffer_live(borrowed) && !buffer_live(view), "release takes the views");
+    testing.expect(release_buffer(view) == "", "reclaim the view slot after its borrowed root is released");
     free(owner);
 }
