@@ -129,24 +129,30 @@ koukai waza writer_reserve(value: BinaryWriter, count: int64) -> I64Result {
     kaesu I64Result { value: offset, error: mu };
 }
 
-koukai waza writer_write_bytes(value: BinaryWriter, source: []uint8) -> BinaryError? {
-    kaku start = writer_reserve(value, len(source));
-    moshi (start.error != mu) { kaesu start.error; }
+waza writer_copy_bytes(value: BinaryWriter, offset: int64, source: []uint8, length: int64) -> unit {
     kaku index = 0;
-    aida (index < len(source)) {
-        value.data[start.value + index] = source[index];
+    aida (index < length) {
+        value.data[offset + index] = source[index];
         index = index + 1;
     }
+}
+
+koukai waza writer_write_bytes(value: BinaryWriter, source: []uint8) -> BinaryError? {
+    kaku length = len(source);
+    kaku start = writer_reserve(value, length);
+    moshi (start.error != mu) { kaesu start.error; }
+    writer_copy_bytes(value, start.value, source, length);
     kaesu mu;
 }
 
 koukai waza writer_write_length_prefixed(value: BinaryWriter, source: []uint8) -> BinaryError? {
-    moshi (len(source) > 4294967295) { kaesu BinaryError.Overflow(); }
-    moshi (len(value.data) > value.max_length || value.max_length - len(value.data) < 4 ||
-        len(source) > value.max_length - len(value.data) - 4) { kaesu BinaryError.Overflow(); }
-    kaku failure = writer_write_u32_be(value, uint32(len(source)));
-    moshi (failure != mu) { kaesu failure; }
-    kaesu writer_write_bytes(value, source);
+    kaku length = len(source);
+    moshi (length > 4294967295) { kaesu BinaryError.Overflow(); }
+    kaku start = writer_reserve(value, 4 + length);
+    moshi (start.error != mu) { kaesu start.error; }
+    write_u32_be(value.data, start.value, uint32(length));
+    writer_copy_bytes(value, start.value + 4, source, length);
+    kaesu mu;
 }
 
 koukai waza writer_write_u8(value: BinaryWriter, number: uint8) -> BinaryError? {
@@ -187,15 +193,8 @@ koukai waza writer_write_u32_be(value: BinaryWriter, number: uint32) -> BinaryEr
 
 waza writer_write_u64_order(value: BinaryWriter, number: U64, little: bool) -> BinaryError? {
     kaku start = writer_reserve(value, 8);
-    moshi (start.error != mu) {
-        kaesu start.error;
-    }
-    moshi (little) {
-        write_u32_le(value.data, start.value, number.low);
-        kaesu write_u32_le(value.data, start.value + 4, number.high);
-    }
-    write_u32_be(value.data, start.value, number.high);
-    kaesu write_u32_be(value.data, start.value + 4, number.low);
+    moshi (start.error != mu) { kaesu start.error; }
+    kaesu writer_patch_u64_order(value, start.value, number, little);
 }
 koukai waza writer_write_u64_le(value: BinaryWriter, number: U64) -> BinaryError? { kaesu writer_write_u64_order(value, number, hai); }
 koukai waza writer_write_u64_be(value: BinaryWriter, number: U64) -> BinaryError? { kaesu writer_write_u64_order(value, number, iie); }
@@ -212,19 +211,22 @@ koukai waza writer_patch_u32_be(value: BinaryWriter, offset: int64, number: uint
 koukai waza writer_patch_u32_le(value: BinaryWriter, offset: int64, number: uint32) -> BinaryError? {
     kaesu write_u32_le(value.data, offset, number);
 }
-koukai waza writer_patch_u64_be(value: BinaryWriter, offset: int64, number: U64) -> BinaryError? {
-    kaku failure = write_u32_be(value.data, offset, number.high);
-    moshi (failure != mu) {
-        kaesu failure;
+waza writer_patch_u64_order(value: BinaryWriter, offset: int64, number: U64, little: bool) -> BinaryError? {
+    kaku failure = range_error(value.data, offset, 8);
+    moshi (failure != mu) { kaesu failure; }
+    moshi (little) {
+        write_u32_le(value.data, offset, number.low);
+        kaesu write_u32_le(value.data, offset + 4, number.high);
     }
+    write_u32_be(value.data, offset, number.high);
     kaesu write_u32_be(value.data, offset + 4, number.low);
 }
+
+koukai waza writer_patch_u64_be(value: BinaryWriter, offset: int64, number: U64) -> BinaryError? {
+    kaesu writer_patch_u64_order(value, offset, number, iie);
+}
 koukai waza writer_patch_u64_le(value: BinaryWriter, offset: int64, number: U64) -> BinaryError? {
-    kaku failure = write_u32_le(value.data, offset, number.low);
-    moshi (failure != mu) {
-        kaesu failure;
-    }
-    kaesu write_u32_le(value.data, offset + 4, number.high);
+    kaesu writer_patch_u64_order(value, offset, number, hai);
 }
 
 koukai waza writer_bytes(value: BinaryWriter) -> []uint8 { kaesu array.clone(value.data); }
