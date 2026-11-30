@@ -45,6 +45,10 @@ Full distributions include Bunko. A Core distribution can run the examples marke
 
 Every program above is non-interactive. `filesystem_read.mio` only reads [data/greeting.txt](data/greeting.txt) and must be run from the repository root. `os_arguments.mio` prints the argument count, including `argv[0]`, followed by the supplied arguments.
 
+## Device telemetry
+
+[Capture device temperatures over TCP](telemetry/README.md) builds a loopback receiver, sends sample readings, and writes a UTF-8 log. The guide includes Core and Full build commands for Apple Silicon macOS.
+
 ## TCP echo (macOS, Linux and Windows)
 
 The [server](tcp_echo_server.mio) and [client](tcp_echo_client.mio) use the same `kiso/net/tcp` API and loopback address `127.0.0.1:18080` on each target:

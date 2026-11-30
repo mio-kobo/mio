@@ -1,0 +1,122 @@
+yobu "kiso/array";
+yobu "kiso/bytes";
+yobu "kiso/convert";
+yobu "kiso/fs";
+yobu "kiso/io";
+yobu "kiso/net/tcp";
+yobu "kiso/os";
+yobu "kiso/string";
+yobu "kiso/utf8";
+
+kata Totals { accepted: int64; rejected: int64; sum: int64; }
+
+// UTF-8 device name, TAB, signed decimal reading in millidegrees Celsius.
+waza reading(line: []uint8) -> int64? {
+    kaku tab = bytes.index(line, uint8(9));
+    moshi (tab < 1 || !utf8.valid(line)) { kaesu mu; }
+    kaku i = 0;
+    aida (i < tab) {
+        moshi (line[i] < 32 || line[i] == 127) { kaesu mu; }
+        i = i + 1;
+    }
+    kaku digits = array.with_capacity[uint8](len(line) - tab - 1);
+    i = tab + 1;
+    aida (i < len(line)) {
+        array.push(digits, line[i]);
+        i = i + 1;
+    }
+    kaku text = string.from_utf8(digits);
+    moshi (text == mu) { kaesu mu; }
+    kaku value = convert.parse_int(text);
+    moshi (value == mu) { kaesu mu; }
+    moshi (value < -273150 || value > 1000000) { kaesu mu; }
+    kaesu value;
+}
+
+waza finish_line(line: []uint8, oversized: bool, output: io.Writer, totals: Totals) -> Totals? {
+    moshi (!oversized) {
+        kaku value = reading(line);
+        moshi (value != mu) {
+            array.push(line, uint8(10));
+            kaku result = io.write_all(output, line, 0, len(line));
+            moshi (result.error != mu) { kaesu mu; }
+            kaesu Totals { accepted: totals.accepted + 1, rejected: totals.rejected, sum: totals.sum + value };
+        }
+    }
+    kaesu Totals { accepted: totals.accepted, rejected: totals.rejected + 1, sum: totals.sum };
+}
+
+waza collect(connection: tcp.Connection, output: io.Writer) -> Totals? {
+    kaku totals = Totals { accepted: 0, rejected: 0, sum: 0 };
+    kaku block = array.make[uint8](64, uint8(0));
+    kaku line = array.with_capacity[uint8](257);
+    kaku oversized = iie;
+    kaku received = 0;
+    aida (received < 65536) {
+        kaku result = tcp.read(connection, block, 0, len(block));
+        kaku i = 0;
+        aida (i < result.count) {
+            received = received + 1;
+            moshi (block[i] == 10) {
+                kaku next = finish_line(line, oversized, output, totals);
+                moshi (next == mu) { kaesu mu; }
+                totals = next;
+                array.truncate(line, 0);
+                oversized = iie;
+            } sore {
+                moshi (len(line) < 256) { array.push(line, block[i]); }
+                sore { oversized = hai; }
+            }
+            i = i + 1;
+            moshi (received == 65536) {
+                chant("Session byte limit reached");
+                kaesu mu;
+            }
+        }
+        moshi (result.error != mu) { chant("TCP read failed"); kaesu mu; }
+        moshi (result.eof) {
+            moshi (oversized || len(line) > 0) { kaesu finish_line(line, oversized, output, totals); }
+            kaesu totals;
+        }
+        moshi (result.count == 0) { kaesu mu; }
+    }
+    kaesu mu;
+}
+
+waza receive_log(port: int64, path: string) -> bool {
+    kaku address = tcp.ipv4(uint8(127), uint8(0), uint8(0), uint8(1), port);
+    kaku listener = tcp.listen_with_backlog(address, 1).listener;
+    moshi (listener == mu) { chant("TCP listen failed"); kaesu iie; }
+    chant("Ready");
+    kaku connection = tcp.accept(listener).connection;
+    kaku stopped = tcp.close_listener(listener);
+    moshi (connection == mu) { chant("TCP accept failed"); kaesu iie; }
+    kaku file = fs.open_write(path).file;
+    moshi (file == mu) {
+        tcp.close(connection);
+        chant("Cannot open log");
+        kaesu iie;
+    }
+    kaku totals = collect(connection, fs.writer(file));
+    kaku closed_file = fs.close(file);
+    kaku closed_socket = tcp.close(connection);
+    moshi (stopped.error != mu || closed_file.error != mu || closed_socket.error != mu) {
+        chant("Capture incomplete");
+        kaesu iie;
+    }
+    moshi (totals == mu) { chant("Capture incomplete"); kaesu iie; }
+    chant(string.concat("accepted=", convert.format_int(totals.accepted)));
+    chant(string.concat("rejected=", convert.format_int(totals.rejected)));
+    chant(string.concat("sum_mC=", convert.format_int(totals.sum)));
+    kaesu hai;
+}
+
+waza main() -> unit {
+    kaku args = os.arguments();
+    moshi (len(args) != 3) { chant("Usage: receiver PORT OUTPUT.tsv"); os.exit(2); }
+    kaku port = convert.parse_int(args[1]);
+    moshi (port == mu) { chant("Invalid port"); os.exit(2); kaesu; }
+    moshi (port < 1 || port > 65535) { chant("Invalid port"); os.exit(2); }
+    moshi (!receive_log(port, args[2])) { os.exit(1); }
+}
+main();
