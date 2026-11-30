@@ -736,11 +736,14 @@ def thread_checks(report, cli, target, work):
     label = "thread-natives-fail-closed"
     image = Path(work) / ("thread-program" + EXE.get(target, ""))
     Path(work).mkdir(parents=True, exist_ok=True)
-    built, reason, _ = cli_build(report, "thread-natives-build", cli, str(ROOT / "tests/threads/basic.mio"),
-                                 target, image, extra=("--lang", "en-US", "--verbose"))
-    if not built and not image.exists() and reason.startswith("exit 1:") and "E_LOWER UNSUPPORTED_THREADS_TARGET" in reason:
-        return report.check(label, "PASS", "native", "", note="rejected at compile time: " + brief(reason, 120))
-    problem = "thread program unexpectedly compiled" if built else "missing unsupported-thread diagnostic: " + reason
+    code, out, err, _ = run(report, "thread-natives-build", [
+        cli, "build", ROOT / "tests/threads/basic.mio", "--target=" + target,
+        "-o", image, "--lang", "en-US", "--verbose",
+    ], timeout=CLI_BUILD_TIMEOUT)
+    if code == 1 and not image.exists() and "E_LOWER UNSUPPORTED_THREADS_TARGET" in err:
+        return report.check(label, "PASS", "native", "", note="rejected at compile time: " + brief(err, 120))
+    problem = ("thread compiler produced an unexpected image" if image.exists() else
+               "missing unsupported-thread diagnostic (exit %s): %s" % (code, brief(err or out)))
     return report.check(label, "FAIL", "native", problem)
 
 

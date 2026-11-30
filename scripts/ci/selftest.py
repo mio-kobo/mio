@@ -811,7 +811,7 @@ exit "$result"
                     self.assertEqual(verdict, "UNVERIFIED" if status == "NOT_RUN" else status)
 
     def test_native_summary_fails_on_missing_or_failed_platform_reports(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, patch.object(native, "source_revision", return_value="a" * 40):
             reports = Path(directory) / "reports"
             for target, status in (("linux-amd64", "PASS"), ("darwin-arm64", "PASS")):
                 report = native.Report(target, reports / ("native-report-" + target))
@@ -848,7 +848,8 @@ exit "$result"
             self.assertEqual(native.summary(args), 0)
 
     def test_native_summary_rejects_stale_or_empty_platform_evidence(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, GITHUB_RUN_ID="123"):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, GITHUB_RUN_ID="123"), \
+             patch.object(native, "source_revision", return_value="a" * 40):
             root = Path(directory)
             reports = root / "reports"
             report = native.Report("linux-amd64", reports / "native-report-linux-amd64")
@@ -887,18 +888,23 @@ exit "$result"
                          r'x86_64\.jcc\(code, x86_64\.cc_a, "rt\.words_new\.toobig"\);')
 
     def test_unsupported_thread_target_requires_explicit_compiler_diagnostic(self):
-        for built, reason, expected in (
-            (False, "exit 1: error[E0401]: E_LOWER UNSUPPORTED_THREADS_TARGET", "PASS"),
-            (False, "exit 1: cannot read source", "FAIL"),
-            (False, "timed out after 1500s", "FAIL"),
-            (True, "exit 0: ", "FAIL"),
+        diagnostic = "error[E0401]: E_LOWER UNSUPPORTED_THREADS_TARGET"
+        for exit_code, stderr, artifact, expected in (
+            (1, diagnostic, False, "PASS"),
+            (1, diagnostic, True, "FAIL"),
+            (1, "cannot read source", False, "FAIL"),
+            (None, "", False, "FAIL"),
+            (0, "", True, "FAIL"),
         ):
-            with self.subTest(built=built, reason=reason), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(exit_code=exit_code, stderr=stderr, artifact=artifact), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 report = native.Report("linux-arm64", root / "report")
-                with patch.object(native, "cli_build", return_value=(built, reason, 0)), \
-                     patch.object(native, "run", return_value=(-11, "", "", 0)):
-                    native.thread_checks(report, Path("mio"), report.target, root / "work")
+                work = root / "work"
+                if artifact:
+                    work.mkdir()
+                    (work / "thread-program").touch()
+                with patch.object(native, "run", return_value=(exit_code, "", stderr, 0)):
+                    native.thread_checks(report, Path("mio"), report.target, work)
                 self.assertEqual(report.checks[-1]["status"], expected)
 
     def test_parity_matrix_is_complete_and_honest(self):
