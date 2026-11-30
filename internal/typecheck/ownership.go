@@ -2,13 +2,16 @@ package typecheck
 
 import (
 	"fmt"
+	"reflect"
+	"strings"
 
 	"Mio/internal/ast"
 	"Mio/internal/diagnostic"
 	"Mio/internal/resolver"
+	"Mio/internal/token"
 )
 
-// Ownership validation for the explicit transfer expression `yuzuru name` (docs/concurrency.md, Phase 1).
+// Ownership validation for explicit transfers and thread publication (docs/concurrency.md).
 //
 // Scope of this pass (decision D-1): the operand is a plain variable name that is statically tracked here. A transfer
 // never changes how ordinary assignment, argument passing or `kaesu` behave; it only marks the operand as moved. The pass
@@ -20,10 +23,10 @@ import (
 //	E0703  a second transfer of an already transferred variable
 //	E0704  use of a variable that still aliases the transferred graph (it was assigned from it, or they were passed to the same call)
 //
-// Aliasing here is intentionally coarse and sound-by-over-approximation: values flowing between reference-bearing variables
-// through assignment or a shared call merge them into one alias group; transferring any member invalidates the whole group
-// for later use. A precise points-to analysis and effect summaries are the next milestone (PR-2); until then programs
-// that need them are rejected, never accepted unsoundly.
+//	E0705  publication without an ownership proof, or client access to private Channel storage / a shared filler
+//
+// Normal calls use callee summaries where available. Unknown effects escape
+// mutable arguments and their returned graphs.
 type ownershipPass struct {
 	c        *Checker
 	errors   []error
@@ -33,33 +36,39 @@ type ownershipPass struct {
 	reached  map[resolver.Symbol]struct{} // top-level variables referenced inside any function body
 	captured map[resolver.Symbol]struct{} // variables referenced inside a function literal that does not declare them
 
-	functions  map[resolver.Symbol]*ast.FunctionStatement
-	summaries  map[resolver.Symbol]*ownSummary
-	inProgress map[resolver.Symbol]bool
-	quiet      int // > 0 while a callee is analysed only to compute its summary: diagnostics are reported by the real pass
+	functions    map[resolver.Symbol]*ast.FunctionStatement
+	summaries    map[resolver.Symbol]*ownSummary
+	inProgress   map[resolver.Symbol]bool
+	thread       bool
+	initial      map[resolver.Symbol]ast.Expression
+	assigned     map[resolver.Symbol]bool
+	boundaryUses map[*ast.Identifier]bool
+	quiet        int // > 0 while a callee is analysed only to compute its summary: diagnostics are reported by the real pass
 }
 
 type moveInfo struct {
-	name   string
-	span   ast.Span
-	viaTo  string // non-empty: moved because it aliased this transferred variable
-	double bool
+	span  ast.Span
+	viaTo string // non-empty: moved because it aliased this transferred variable
 }
 
 type ownState struct {
 	dead    bool
+	payload map[resolver.Symbol]bool     // result locals whose payload is available on this path
 	escaped map[resolver.Symbol]struct{} // graphs passed to code the analysis cannot see (it may have published them)
 	moved   map[resolver.Symbol]moveInfo
 	groups  map[resolver.Symbol]map[resolver.Symbol]struct{} // alias group of each reference-bearing variable (includes itself)
 }
 
 func newOwnState() *ownState {
-	return &ownState{escaped: map[resolver.Symbol]struct{}{}, moved: map[resolver.Symbol]moveInfo{}, groups: map[resolver.Symbol]map[resolver.Symbol]struct{}{}}
+	return &ownState{payload: map[resolver.Symbol]bool{}, escaped: map[resolver.Symbol]struct{}{}, moved: map[resolver.Symbol]moveInfo{}, groups: map[resolver.Symbol]map[resolver.Symbol]struct{}{}}
 }
 
 func (s *ownState) clone() *ownState {
 	out := newOwnState()
 	out.dead = s.dead
+	for k := range s.payload {
+		out.payload[k] = true
+	}
 	for k := range s.escaped {
 		out.escaped[k] = struct{}{}
 	}
@@ -91,6 +100,11 @@ func ownJoin(states ...*ownState) *ownState {
 	}
 	out := live[0].clone()
 	for _, s := range live[1:] {
+		for k := range out.payload {
+			if !s.payload[k] {
+				delete(out.payload, k)
+			}
+		}
 		for k := range s.escaped {
 			out.escaped[k] = struct{}{}
 		}
@@ -99,22 +113,21 @@ func ownJoin(states ...*ownState) *ownState {
 				out.moved[k] = v
 			}
 		}
-		for k, g := range s.groups {
-			if out.groups[k] == nil {
-				out.groups[k] = map[resolver.Symbol]struct{}{k: {}}
-			}
-			for m := range g {
-				out.groups[k][m] = struct{}{}
-			}
-		}
 	}
-	// Re-close groups symmetrically after the union.
-	for k, g := range out.groups {
-		for m := range g {
-			if out.groups[m] == nil {
-				out.groups[m] = map[resolver.Symbol]struct{}{m: {}}
+	// Each incoming group is an equivalence class. Joining overlapping
+	// classes must preserve transitivity across both branches.
+	for _, state := range live[1:] {
+		seen := map[resolver.Symbol]bool{}
+		for k, g := range state.groups {
+			if seen[k] {
+				continue
 			}
-			out.groups[m][k] = struct{}{}
+			members := []resolver.Symbol{k}
+			for m := range g {
+				seen[m] = true
+				members = append(members, m)
+			}
+			mergeGroups(out, members)
 		}
 	}
 	return out
@@ -130,13 +143,13 @@ type ownFunction struct {
 	declared map[resolver.Symbol]struct{} // symbols declared in this function (locals; parameters are tracked separately)
 	params   map[resolver.Symbol]struct{}
 	loops    []*loopContext
-	literal  bool
 	recorder *summaryRecorder // non-nil while this function is analysed to compute its effect summary
 }
 
-func (c *Checker) checkOwnership(program *ast.Program) []error {
+func (c *Checker) checkOwnership(program *ast.Program, thread bool) []error {
 	p := &ownershipPass{
 		c:        c,
+		thread:   thread,
 		reported: map[string]struct{}{},
 		consts:   map[resolver.Symbol]struct{}{},
 		reached:  map[resolver.Symbol]struct{}{},
@@ -145,9 +158,6 @@ func (c *Checker) checkOwnership(program *ast.Program) []error {
 		functions:  map[resolver.Symbol]*ast.FunctionStatement{},
 		summaries:  map[resolver.Symbol]*ownSummary{},
 		inProgress: map[resolver.Symbol]bool{},
-	}
-	if c.resolver == nil || program == nil || !programUsesTransfer(program) {
-		return nil
 	}
 	for _, stmt := range program.Statements {
 		if k, ok := stmt.(*ast.ConstStatement); ok {
@@ -163,6 +173,9 @@ func (c *Checker) checkOwnership(program *ast.Program) []error {
 			}
 		}
 	}
+	if p.thread {
+		p.indexBoundaryUses(program)
+	}
 	p.scanReach(program)
 	// Top-level code is analysed as one straight-line "function"; each function body is analysed on its own.
 	top := &ownFunction{pass: p, declared: map[resolver.Symbol]struct{}{}, params: map[resolver.Symbol]struct{}{}}
@@ -170,7 +183,9 @@ func (c *Checker) checkOwnership(program *ast.Program) []error {
 	for _, stmt := range program.Statements {
 		switch n := stmt.(type) {
 		case *ast.FunctionStatement:
-			p.function(n.Parameters, n.Body, n.Native)
+			if !p.thread || !strings.HasPrefix(n.Name.Name, "kiso/thread::") {
+				p.function(n.Parameters, n.Body, n.Native)
+			}
 		case *ast.StructStatement, *ast.EnumStatement, *ast.ImportStatement, *ast.ConstStatement:
 		default:
 			state = top.statement(stmt, state)
@@ -179,7 +194,16 @@ func (c *Checker) checkOwnership(program *ast.Program) []error {
 	return p.errors
 }
 
-// programUsesTransfer is a cheap pre-check so programs that never write `yuzuru` pay nothing and cannot be affected.
+func programHasThreadRuntime(program *ast.Program) bool {
+	for _, s := range program.Statements {
+		if fn, ok := s.(*ast.FunctionStatement); ok && fn.Native && fn.Name.Name == runtimeStart {
+			return true
+		}
+	}
+	return false
+}
+
+// Single-thread programs only need the ownership pass when they explicitly move a value.
 func programUsesTransfer(program *ast.Program) bool {
 	found := false
 	walkAllExpressions(program, func(e ast.Expression) {
@@ -321,7 +345,11 @@ func (p *ownershipPass) report(code, message string, span ast.Span, help string,
 		return
 	}
 	p.reported[key] = struct{}{}
-	p.errors = append(p.errors, diagnostic.NewError(code, message, diagnostic.FromPositions(span.Start, span.End)).WithHelp(help).WithCause(cause))
+	d := diagnostic.NewError(code, message, diagnostic.FromPositions(span.Start, span.End)).WithCause(cause)
+	if help != "" {
+		d.WithHelp(help)
+	}
+	p.errors = append(p.errors, d)
 }
 
 // refBearing reports whether a value of this type can hold or reach mutable heap state (arrays, maps, structs, enums, closures).
@@ -338,18 +366,7 @@ func (p *ownershipPass) refBearing(expr ast.Expression, sym resolver.Symbol, hav
 	if !ok {
 		return true
 	}
-	return kindRefBearing(kind)
-}
-
-func kindRefBearing(kind Kind) bool {
-	kind = kind.NonNullable()
-	switch {
-	case kind == KindInvalid:
-		return true
-	case kind.IsArray(), kind.IsMap(), kind.IsNamed(), kind.IsFunction(), kind.IsTypeParameter():
-		return true
-	}
-	return false
+	return !p.shareable(kind)
 }
 
 // ---- statements ----
@@ -376,18 +393,19 @@ func (f *ownFunction) statement(stmt ast.Statement, st *ownState) *ownState {
 		}
 		sources := f.expression(n.Value, st)
 		if haveSym {
-			f.assign(sym, n.Value, sources, st)
+			f.assignFrom(sym, n.Value, sources, st)
 		}
 	case *ast.AssignStatement:
 		sources := f.expression(n.Value, st)
 		if sym, ok := f.pass.c.resolver.BindingOf(n.Name); ok {
-			f.assign(sym, n.Value, sources, st)
+			f.assignFrom(sym, n.Value, sources, st)
 		}
 	case *ast.IndexAssignStatement:
-		target := f.expression(n.Target, st)
+		target := f.expression(n.Target.Left, st)
+		f.expression(n.Target.Index, st)
 		value := f.expression(n.Value, st)
 		// Storing a reference into an element makes the container and the stored value one alias group.
-		f.merge(st, append(target, value...))
+		f.link(st, append(target, value...))
 	case *ast.ExpressionStatement:
 		f.expression(n.Expr, st)
 	case *ast.ReturnStatement:
@@ -400,8 +418,10 @@ func (f *ownFunction) statement(stmt ast.Statement, st *ownState) *ownState {
 		return f.block(n, st)
 	case *ast.IfStatement:
 		f.expression(n.Condition, st)
-		thenState := f.block(n.Consequence, st.clone())
-		elseState := st.clone()
+		thenState, elseState := st.clone(), st.clone()
+		f.pass.resultFact(n.Condition, true, thenState)
+		f.pass.resultFact(n.Condition, false, elseState)
+		thenState = f.block(n.Consequence, thenState)
 		if n.Alternative != nil {
 			elseState = f.block(n.Alternative, elseState)
 		}
@@ -446,19 +466,25 @@ func (f *ownFunction) statement(stmt ast.Statement, st *ownState) *ownState {
 func (f *ownFunction) loop(n *ast.WhileStatement, st *ownState) *ownState {
 	head := st.clone()
 	var exit *ownState
-	// Two passes: the second sees whatever the first iteration moved, which is what the next iteration observes.
-	for pass := 0; pass < 2; pass++ {
+	// Join the back edge until alias, escape and move facts stop growing.
+	for {
 		ctx := &loopContext{}
 		f.loops = append(f.loops, ctx)
 		entry := head.clone()
 		f.expression(n.Condition, entry)
 		afterCondition := entry.clone()
+		f.pass.resultFact(n.Condition, true, entry)
+		f.pass.resultFact(n.Condition, false, afterCondition)
 		bodyOut := f.block(n.Body, entry)
 		f.loops = f.loops[:len(f.loops)-1]
 		next := []*ownState{head, bodyOut}
 		next = append(next, ctx.continues...)
-		head = ownJoin(next...)
+		nextHead := ownJoin(next...)
 		exit = ownJoin(append([]*ownState{afterCondition}, ctx.breaks...)...)
+		if reflect.DeepEqual(head, nextHead) {
+			break
+		}
+		head = nextHead
 	}
 	return exit
 }
@@ -468,12 +494,21 @@ func (f *ownFunction) loop(n *ast.WhileStatement, st *ownState) *ownState {
 // expression walks e in evaluation order, enforcing the move rules, and returns the reference-bearing variables whose graphs
 // the resulting value may alias (a transferred operand is excluded: the receiver of `yuzuru x` owns x's graph exclusively).
 func (f *ownFunction) expression(e ast.Expression, st *ownState) []resolver.Symbol {
+	if f.pass.thread {
+		f.pass.checkThreadAccess(e, st)
+	}
 	switch n := e.(type) {
 	case nil:
 		return nil
 	case *ast.Identifier:
+		if f.pass.thread && !f.pass.boundaryUses[n] && isThreadBoundary(f.pass.targetName(n)) {
+			f.pass.rejectBoundary(n, "thread publication function used as an untracked value")
+		}
 		return f.use(n, st)
 	case *ast.TransferExpression:
+		if f.pass.thread && isThreadBoundary(f.pass.targetName(n.Operand)) {
+			f.pass.rejectBoundary(n, "thread publication function used as an untracked value")
+		}
 		f.transfer(n, st)
 		return nil
 	case *ast.FunctionLiteral:
@@ -489,6 +524,9 @@ func (f *ownFunction) expression(e ast.Expression, st *ownState) []resolver.Symb
 		f.pass.function(n.Parameters, n.Body, false)
 		return sources
 	case *ast.CallExpression:
+		if f.pass.thread && f.threadCall(n, st) {
+			return nil
+		}
 		if summary := f.pass.callSummary(n); summary != nil {
 			f.expression(n.Function, st)
 			return f.applyCall(n, summary, st)
@@ -499,15 +537,37 @@ func (f *ownFunction) expression(e ast.Expression, st *ownState) []resolver.Symb
 		for _, a := range n.Arguments {
 			args = append(args, f.expression(a, st)...)
 		}
-		if f.pass.escapingCall(n) {
+		escaped := f.pass.escapingCall(n)
+		if escaped {
 			f.escape(st, args)
 		}
 		// A callee may store one argument inside another: everything passed to one call becomes one alias group.
-		f.merge(st, args)
+		f.link(st, args)
 		if !f.pass.refBearing(n, resolver.Symbol{}, false) {
 			return nil
 		}
+		if escaped {
+			// Unknown code may return a graph already reachable elsewhere,
+			// including when the call has no reference-bearing arguments.
+			kind, _ := f.pass.c.TypeOf(n)
+			if !kind.IsFunction() || !f.pass.thread || !f.pass.safeEntry(n) {
+				outside := resolver.Symbol{}
+				st.escaped[outside] = struct{}{}
+				all = append(all, outside)
+			}
+		}
 		return append(all, args...)
+	case *ast.InfixExpression:
+		f.expression(n.Left, st)
+		if n.Operator == token.And || n.Operator == token.Or {
+			right := st.clone()
+			f.pass.resultFact(n.Left, n.Operator == token.And, right)
+			f.expression(n.Right, right)
+			*st = *ownJoin(st, right)
+		} else {
+			f.expression(n.Right, st)
+		}
+		return nil
 	default:
 		var out []resolver.Symbol
 		forEachChild(e, func(child ast.Expression) { out = append(out, f.expression(child, st)...) })
@@ -593,7 +653,8 @@ func (f *ownFunction) transfer(n *ast.TransferExpression, st *ownState) {
 	for member := range members {
 		_, escaped := st.escaped[member]
 		_, global := f.pass.c.globals[member]
-		if escaped || (global && member != sym) {
+		_, captured := f.pass.captured[member]
+		if escaped || f.isParam(member) || captured || (global && member != sym) {
 			invalid("它可能已被全局变量或分析无法看到的代码持有", "不要把该值传给会保存它的函数，或在转移前重新创建它")
 			return
 		}
@@ -608,11 +669,11 @@ func (f *ownFunction) transfer(n *ast.TransferExpression, st *ownState) {
 	if group := st.groups[sym]; group != nil {
 		for member := range group {
 			if member != sym {
-				st.moved[member] = moveInfo{name: member.Name, span: n.Span(), viaTo: id.Name}
+				st.moved[member] = moveInfo{span: n.Span(), viaTo: id.Name}
 			}
 		}
 	}
-	st.moved[sym] = moveInfo{name: id.Name, span: n.Span()}
+	st.moved[sym] = moveInfo{span: n.Span()}
 	delete(st.groups, sym)
 	for _, g := range st.groups {
 		delete(g, sym)
@@ -621,12 +682,22 @@ func (f *ownFunction) transfer(n *ast.TransferExpression, st *ownState) {
 
 // assign binds a variable to the value of an expression: it revives the variable and puts it in one alias group with the
 // reference-bearing variables the value was built from (never with a transferred operand).
-func (f *ownFunction) assign(sym resolver.Symbol, value ast.Expression, sources []resolver.Symbol, st *ownState) {
-	f.assignFrom(sym, value, sources, st)
-}
-
 func (f *ownFunction) assignFrom(sym resolver.Symbol, value ast.Expression, sources []resolver.Symbol, st *ownState) {
+	delete(st.payload, sym)
 	delete(st.moved, sym)
+	// Preserve transitive aliases even on self-assignment or a projection.
+	oldSources := append([]resolver.Symbol(nil), sources...)
+	for _, source := range oldSources {
+		for member := range st.groups[source] {
+			sources = append(sources, member)
+		}
+	}
+	wasEscaped := false
+	for _, source := range sources {
+		if _, ok := st.escaped[source]; ok {
+			wasEscaped = true
+		}
+	}
 	delete(st.escaped, sym)
 	// Leaving the old group: the variable no longer refers to its previous graph.
 	for _, g := range st.groups {
@@ -636,11 +707,28 @@ func (f *ownFunction) assignFrom(sym resolver.Symbol, value ast.Expression, sour
 	if !f.pass.refBearing(value, sym, true) {
 		return
 	}
-	f.merge(st, append([]resolver.Symbol{sym}, sources...))
+	f.link(st, append([]resolver.Symbol{sym}, sources...))
+	if wasEscaped {
+		f.escape(st, []resolver.Symbol{sym})
+	}
 }
 
-// merge makes all the given variables one alias group (symmetric, transitive over existing groups).
-func (f *ownFunction) merge(st *ownState, syms []resolver.Symbol) {
+// link preserves publication for the entire graph, even if its global binding
+// or the alias through which the graph previously escaped is later rebound.
+func (f *ownFunction) link(st *ownState, syms []resolver.Symbol) {
+	mergeGroups(st, syms)
+	for _, sym := range syms {
+		_, escaped := st.escaped[sym]
+		_, reached := f.pass.reached[sym]
+		if escaped || reached && f.pass.isTopVariable(sym) {
+			f.escape(st, []resolver.Symbol{sym})
+			return
+		}
+	}
+}
+
+// mergeGroups unites complete alias classes, including their transitive members.
+func mergeGroups(st *ownState, syms []resolver.Symbol) {
 	if len(syms) < 2 {
 		return
 	}

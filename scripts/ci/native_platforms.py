@@ -65,7 +65,7 @@ TCP_PACKAGE = "bunko/kiso/net/tcp"
 # Packages whose native primitives exist only on some targets (the other targets reject the program at build time or
 # report the operation unsupported). On every other target the package is reported NOT_RUN -- never PASS -- and is not a
 # required check; it becomes required there only when that target's backend lands (see docs/async-networking.md).
-TARGET_ONLY_PACKAGES = {"bunko/kiso/net/tcp_async": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-amd64", "windows-arm64"), "bunko/kiso/reactor": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/reactor/threaded": ("linux-amd64",), "bunko/kiso/ffi/linux": ("linux-amd64",)}
+TARGET_ONLY_PACKAGES = {"bunko/kiso/thread": ("linux-amd64", "darwin-arm64"), "bunko/kiso/net/tcp_async": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-amd64", "windows-arm64"), "bunko/kiso/reactor": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/reactor/threaded": ("linux-amd64", "darwin-arm64"), "bunko/kiso/ffi/linux": ("linux-amd64",)}
 ECHO_SERVER = "examples/tcp_echo_server.mio"
 ECHO_CLIENT = "examples/tcp_echo_client.mio"
 
@@ -672,7 +672,11 @@ def native_mio_test(report, cli, skips_allowed, target=""):
             failures.append(package)
             continue
         # This check parses the human-readable summary, so pin its language.
-        code, out, err, seconds = run(report, label, [cli, "test", package, "--lang", "en-US"], timeout=900)
+        command = [cli, "test", package, "--lang", "en-US"]
+        if package == "bunko/kiso/thread":
+            # Package-private tests compile the implementation under its canonical Bunko identity.
+            command += ["--bunko-root", str(ROOT / "bunko")]
+        code, out, err, seconds = run(report, label, command, timeout=900)
         text = out + err
         passed = count(r"Tests complete: (\d+) passed", text)
         failed = count(r"Tests complete: \d+ passed, (\d+) failed", text)
@@ -809,10 +813,10 @@ def darwin_thread_programs(report, cli, work):
     spec = importlib.util.spec_from_file_location("threads_run", ROOT / "tests/threads/run.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    names = ["basic", "captures", "nested", "many", "channel_basic", "channel_close", "channel_graphs", "channel_mpmc", "summary_copy",
+    names = ["basic", "captures", "nested", "many", "channel_basic", "channel_close", "channel_forward", "channel_graphs", "channel_mpmc", "summary_copy",
              "gc_stress", "gc_lifecycle", "channel_races", "channel_lifecycle", "invalid_handles", "concurrent_join", "creation_limit", "lifecycle_cycles",
              "shutdown_active", "epoch_retention", "heap_invariants", "alloc_lock", "alloc_lock_stress", "alloc_lock_wait"]
-    stress = ["basic", "nested", "channel_basic", "channel_close", "concurrent_join", "epoch_retention", "heap_invariants", "alloc_lock_stress"]
+    stress = ["basic", "nested", "channel_basic", "channel_close", "channel_forward", "concurrent_join", "epoch_retention", "heap_invariants", "alloc_lock_stress"]
     darwin_cases = {"channel_exhaustion": b"channel exhaustion: ok\n"}
     names.extend(("channel_exhaustion", "channel_concurrent_alloc"))
     stress.append("channel_concurrent_alloc")
@@ -997,6 +1001,36 @@ def prepare_darwin_baseline(report, cli, work, baseline_sha=BASELINE_SHA, repo_r
     return result
 
 
+def phase_comparison(path, phases, repeat, code):
+    lines = []
+    incomplete = {"candidate": [], "baseline": []}
+    try:
+        data = json.loads(path.read_text())
+        for phase in phases:
+            entry = data["phases"][phase]
+            for label in incomplete:
+                contender = entry["contenders"][label]
+                status = contender["status"]
+                runs = contender.get("runs") or []
+                timeouts = sum(r["timed_out"] for r in runs)
+                completed = [r["wall_s"] for r in runs if r["status"] == "COMPLETE" and not r["timed_out"]]
+                if phase != "mpmc_probe" and (status != "COMPLETE" or len(completed) != repeat or len(runs) != repeat):
+                    incomplete[label].append(phase)
+                lines.append(f"{phase}/{label}={status} completed wall(s) {completed}, "
+                             f"{timeouts} censored at {entry['budget_s']}s")
+        comparison = "COMPLETE" if code == 0 and not any(incomplete.values()) else "INCOMPLETE"
+        evidence = dict(comparison=comparison, incomplete_phases=incomplete)
+        detail = " | ".join([comparison] + [
+            f"{label}: incomplete {', '.join(missing)}" if missing else f"{label}: complete"
+            for label, missing in incomplete.items()
+        ] + lines)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as problem:
+        comparison = "INCOMPLETE"
+        evidence = dict(comparison=comparison)
+        detail = f"invalid or incomplete benchmark report: {problem}"
+    return comparison, detail, evidence
+
+
 def darwin_thread_phases(report, cli, work):
     """Evidence only (non-required): every benchmark phase of benchmarks/threads/efficiency.mio built and run as its own process with its own budget
     (scripts/ci/thread_bench.py), plus the 10 s mpmc_probe that reports per-worker counts. Unlike darwin-thread-bench, an unfinished mpmc cannot hide
@@ -1008,7 +1042,8 @@ def darwin_thread_phases(report, cli, work):
     # reports, raw stdout/stderr of every run (failed and timed-out ones too), samples and symbol maps.
     phases = ["start_join", "fan_join", "pingpong", "alloc_1", "alloc_2", "alloc_4", "alloc_s1", "alloc_s4", "mpmc_probe", "mpmc_long"]
     phases_dir = report.logs / "thread-phases"
-    argv = [sys.executable, ROOT / "scripts/ci/thread_bench.py", "--mio", str(cli), "--target", "darwin-arm64", "--repeat", "4", "--budget", "120",
+    repeat = 4
+    argv = [sys.executable, ROOT / "scripts/ci/thread_bench.py", "--mio", str(cli), "--target", "darwin-arm64", "--repeat", str(repeat), "--budget", "120",
             "--sample-after", "25", "--symbols", "--output", str(phases_dir)]
     baseline = prepare_darwin_baseline(report, cli, work, BASELINE_SHA)
     report.check("darwin-thread-phases-baseline", "PASS" if baseline["ok"] else "FAIL", "native",
@@ -1027,19 +1062,9 @@ def darwin_thread_phases(report, cli, work):
     for phase in phases:
         argv += ["--phase", phase]
     code, out, err, seconds = run(report, "darwin-thread-phases-run", argv, timeout=6600)
-    lines = []
-    try:
-        data = json.loads((phases_dir / "report.json").read_text())
-        for phase, entry in data["phases"].items():
-            for label, contender in entry["contenders"].items():
-                runs = contender.get("runs") or []
-                # A run cut off at the budget is a censored observation: its wall time is a lower bound (">"), never an exact duration.
-                lines.append("%s/%s=%s wall%s cpu%s" % (phase, label[:4], contender.get("status"),
-                             [(">%s(censored)" if r.get("status") == "PARTIAL" else "%s") % r.get("wall_s") for r in runs],
-                             [round(r.get("user_s", 0) + r.get("system_s", 0), 1) for r in runs]))
-    except (OSError, ValueError, KeyError) as problem:
-        lines.append("no report: %s" % problem)
-    report.check("darwin-thread-phases", "PASS" if code == 0 else "FAIL", "native", " | ".join(lines)[:9000], required=False)
+    comparison, detail, evidence = phase_comparison(phases_dir / "report.json", phases, repeat, code)
+    report.check("darwin-thread-phases", "PASS" if comparison == "COMPLETE" else "FAIL",
+                 "native", detail[:9000], required=False, **evidence)
     darwin_thread_start_repeat(report, cli, Path(work) / "start-repeat", base_cli)
     darwin_pthread_burst(report, Path(work) / "pthread-burst")
 
@@ -1879,6 +1904,7 @@ def select_reports(args):
 
 def summary(args):
     rows, overall, combined = [], "PASS", {}
+    engine_rows = []
     found = {}
     for path in sorted(Path(args.reports).rglob("report.json")):
         try:
@@ -1891,7 +1917,7 @@ def summary(args):
         path = found.get(target)
         if path is None:
             overall = "FAIL"
-            rows.append("| %s | NOT_RUN | report missing (job failed before writing it or was not scheduled) | NOT_RUN |" % target)
+            rows.append("| %s | NOT_RUN | report missing | — | NOT_RUN |" % target)
             combined[target] = dict(status="NOT_RUN")
             continue
         data = json.loads(path.read_text())
@@ -1910,11 +1936,19 @@ def summary(args):
         data["status"] = status
         if status != "PASS":
             overall = "FAIL"
-        counts = {}
+        counts = {True: {}, False: {}}
+        engines = {}
         for item in data["checks"]:
-            counts[item["status"]] = counts.get(item["status"], 0) + 1
-        rows.append("| %s | %s | %s | %s |" % (target, status,
-                    ", ".join("%s %d" % kv for kv in sorted(counts.items())), data["seed"]["status"]))
+            group = counts[item["required"]]
+            group[item["status"]] = group.get(item["status"], 0) + 1
+            engine = engines.setdefault(item["engine"], {})
+            engine[item["status"]] = engine.get(item["status"], 0) + 1
+        for engine, statuses in sorted(engines.items()):
+            totals = ", ".join(f"{key} {value}" for key, value in sorted(statuses.items()))
+            engine_rows.append(f"| {target} | {engine} | {totals} |")
+        required, optional = (", ".join(f"{key} {value}" for key, value in sorted(group.items())) or "—"
+                              for group in counts.values())
+        rows.append(f"| {target} | {status} | {required} | {optional} | {data['seed']['status']} |")
     jobs = {name: result for name, variable in (("linux", "NATIVE_LINUX_JOB_RESULT"), ("follower", "NATIVE_FOLLOWER_JOB_RESULT"),
                                    ("linux-arm64", "NATIVE_LINUX_ARM64_JOB_RESULT"), ("darwin-amd64", "NATIVE_DARWIN_AMD64_JOB_RESULT"),
                                    ("windows-arm64", "NATIVE_WINDOWS_ARM64_JOB_RESULT"))
@@ -1924,12 +1958,13 @@ def summary(args):
     text = ["## Native verification: %s" % overall, "",
             "Stage A is go-hosted (Go reference VM runs the pure-Mio Linux lowering); the trusted Native V21 Seed is "
             "NOT_RUN. Native execution, builds and static PE checks are recorded separately.", "",
-            "| target | status | checks | seed |", "|---|---|---|---|", *rows, ""]
+            "| target | required gate | required checks | optional checks | seed |", "|---|---|---|---|---|", *rows, "",
+            "| target | verification engine | recorded outcomes |", "|---|---|---|", *engine_rows, ""]
     text.extend(f"- Native {name} job: {result}" for name, result in jobs.items() if result != "success")
     for target, data in combined.items():
         for item in data.get("checks", []):
             if item["status"] != "PASS":
-                text.append("- %s `%s` %s (%s): %s" % (target, item["name"], item["status"], item["engine"], item["reason"]))
+                text.append("- %s `%s` %s (%s, %s): %s" % (target, item["name"], item["status"], item["engine"], "required" if item["required"] else "optional", item["reason"]))
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     (output / "native-summary.json").write_text(json.dumps(dict(status=overall, jobs=jobs, targets=combined), indent=2) + "\n")

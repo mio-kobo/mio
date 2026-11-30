@@ -337,17 +337,29 @@ waza emit_fs_transfer(code: x86_64.Assembler, name: string, reading: bool) -> un
     x86_64.mov_ri(code, x86_64.rax, 0);
     x86_64.mov_store(code, x86_64.rbp, -56, x86_64.rax);
     x86_64.label(code, string.concat(name, ".again"));
+    kaku threaded = mutators_enabled(code);
+    // A zero-length write must leave before entering the blocking state.
+    moshi (!reading && threaded) {
+        x86_64.mov_load(code, x86_64.rdx, x86_64.rbp, -24);
+        x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
+        x86_64.jcc(code, x86_64.cc_e, string.concat(name, ".finished"));
+    }
+    // Keep the backing array and status bytes alive while the kernel uses the buffer.
+    blocking_enter(code, hai, -8, -32);
     x86_64.mov_load(code, x86_64.rax, x86_64.rbp, -40);
     x86_64.mov_load(code, x86_64.rdi, x86_64.rax, 0);
     x86_64.mov_load(code, x86_64.rsi, x86_64.rbp, -48);
     x86_64.mov_load(code, x86_64.rdx, x86_64.rbp, -24);
     moshi (reading) { x86_64.mov_eax_imm(code, 0); }
-    moshi (!reading) { x86_64.mov_eax_imm(code, 1); }
     moshi (!reading) {
-        x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
-        x86_64.jcc(code, x86_64.cc_e, string.concat(name, ".finished"));
+        x86_64.mov_eax_imm(code, 1);
+        moshi (!threaded) {
+            x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
+            x86_64.jcc(code, x86_64.cc_e, string.concat(name, ".finished"));
+        }
     }
     x86_64.syscall(code);
+    blocking_leave(code);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_l, string.concat(name, ".errno"));
     moshi (reading) {

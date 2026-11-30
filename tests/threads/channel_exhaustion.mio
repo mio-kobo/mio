@@ -1,6 +1,7 @@
 // Darwin ARM64's control block limit counts every successful allocation in a process.
 yobu "kiso/os";
 yobu "kiso/thread";
+yobu "mio/thread/runtime";
 
 kata Message { value: int64; }
 
@@ -27,11 +28,9 @@ waza use_channel(channel: thread.Channel<Message>, value: int64) -> unit {
 
 waza main() -> unit {
     kaku filler = Message { value: -1 };
-    kaku invalid = thread.Channel[Message] { words: 0, ring: [], filler: filler, capacity: 0 };
-    rejects(invalid, -22);
-    // An in-range but unissued control block must also be rejected by the runtime.
-    kaku unissued = thread.Channel[Message] { words: 16384, ring: [], filler: filler, capacity: 0 };
-    rejects(unissued, -22);
+    // Exercise invalid control words directly. Public Channels come from their constructor.
+    require(runtime.word_get(0, 0) == -22, "null control block");
+    require(runtime.word_get(16384, 0) == -22, "unissued control block");
     kaku first = thread.channel_new_checked[Message](1, filler);
     require(first.error == 0, "initial allocation");
     kaku anchor = first.channel;
@@ -54,8 +53,7 @@ waza main() -> unit {
     use_channel(anchor, 42);
     require(thread.destroy[Message](anchor) == 0, "destroy after exhaustion");
     require(thread.destroy[Message](anchor) == 0, "destroy remains idempotent");
-    kaku out_of_range = thread.Channel[Message] { words: 16385, ring: [], filler: filler, capacity: 0 };
-    rejects(out_of_range, -22);
+    require(runtime.word_get(16385, 0) == -22, "out-of-range control block");
     chant("channel exhaustion: ok");
 }
 main();

@@ -1,0 +1,39 @@
+// A closed send returns the original graph. Forward it twice and mutate a shared child
+// through a cycle to check that the ring retained every internal reference.
+yobu "kiso/array";
+yobu "kiso/thread";
+
+kata Node {
+    data: []int64;
+    links: []Node;
+}
+
+waza roundtrip() -> int64 {
+    kaku filler = Node { data: [], links: [] };
+    kaku closed = thread.channel_new[Node](1, filler);
+    thread.close[Node](closed);
+    kaku data = [3];
+    kaku parent = Node { data: data, links: [] };
+    kaku child = Node { data: data, links: [parent] };
+    array.push(parent.links, child);
+    kaku rejected = thread.send[Node](closed, yuzuru parent);
+    moshi (rejected.sent) { kaesu -1; }
+    kaku back = rejected.back;
+    kaku first = thread.channel_new[Node](1, filler);
+    moshi (!thread.send[Node](first, yuzuru back).sent) { kaesu -2; }
+    kaku received = thread.receive[Node](first);
+    moshi (received.closed) { kaesu -3; }
+    kaku item = received.item;
+    kaku second = thread.channel_new[Node](1, filler);
+    moshi (!thread.send[Node](second, yuzuru item).sent) { kaesu -4; }
+    kaku last = thread.receive[Node](second);
+    moshi (last.closed) { kaesu -5; }
+    last.item.links[0].links[0].data[0] = 42;
+    kaku result = last.item.links[0].data[0] + last.item.data[0];
+    thread.destroy[Node](second);
+    thread.destroy[Node](first);
+    thread.destroy[Node](closed);
+    kaesu result;
+}
+
+chant(roundtrip());

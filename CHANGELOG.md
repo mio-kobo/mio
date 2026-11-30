@@ -6,6 +6,10 @@
 
 ## 2.2.0 — Unreleased
 
+- Release preparation can list bootstrap profiles with `bootstrap.py --list`. Core and Full release archives target macOS ARM64, Linux AMD64 and Windows AMD64.
+- Both compilers now check mutable sends and worker captures even in programs without `yuzuru`. Test the result flag before binding a returned or received mutable payload for forwarding. [Thread migration guide](docs/concurrency.md#using-threads-in-220)
+- On Linux AMD64, collection can progress while a thread blocks in file read/write, stdin poll or child wait. The [TCP telemetry example](examples/telemetry/README.md) shows how to build a bounded UTF-8 receiver with Core or Full.
+
 - Both frontends reject use of a nullable value when its earlier non-null proof can be invalidated on a loop backedge. A direct non-null loop guard still narrows the value in the body.
 - On Linux AMD64, the native collector can run while another thread blocks in TCP connect, accept, read, write or Reactor poll. References used by the pending system call remain rooted until the thread rejoins the running mutators.
 - On macOS ARM64 and Linux AMD64, an invalid, stale, concurrently claimed or self-join handle returns `-22`. Use `thread.join_checked` to distinguish a join error from a worker that returned `-22`.
@@ -13,7 +17,7 @@
 - Nonblocking TCP is available on the six native AOT targets. Reactor uses epoll on Linux and kqueue on macOS. Windows Reactor and native threads and Channels outside macOS ARM64 and Linux AMD64 remain unsupported. [Networking and target details](docs/async-networking.md)
 - The stable workflow has an explicit 2.2.0 profile for the pinned native v2.1 seed. Stable artifacts require the tagged branch tip, native fixed points and release attestation. [Stable distribution checks](docs/testing.md#stable-distribution-and-trusted-bootstrap-seeds)
 
-## 2.1.2 — Unreleased
+## 2.1.2 — 2026-11-10
 
 - **Localized CLI:** every help page, option description, friendly error, warning and human-readable test result is available in 39 locales. Catalogs use BCP 47 tags, normalize POSIX forms such as `zh_CN.UTF-8`, fall back from region to language and finally to `en-US`, and never contact a network service at runtime.
 - **Global language selection:** `--lang <locale>` and `--lang=<locale>` work before or after the command (`mio --lang ja-JP help`, `mio help build --lang fr-FR`). The priority is explicit `--lang`, `MIO_LANG`, `LANGUAGE`/`LC_ALL`/`LC_MESSAGES`/`LANG`, the operating-system preference, then `en-US`. The native CLI reads the macOS `AppleLanguages` preference and the Windows user locale on a best-effort basis; failure always falls back instead of blocking startup.
@@ -22,7 +26,7 @@
 - **Single catalog for both CLIs:** `selfhost/i18n/locales/*.json` are the source of truth for the native CLI and the Go reference CLI. `scripts/i18n/catalog.py` validates completeness, placeholders, UTF-8, technical tokens and RTL metadata, and regenerates both lookup tables; `scripts/i18n/test_catalog.py` runs in the quality gate so a new CLI string without translations cannot merge unnoticed.
 - No language syntax, Mochi format, Native AOT output, exit-code meaning or compiler architecture was changed.
 
-## 2.1.1 — Unreleased
+## 2.1.1 — 2026-11-10
 
 - The **Full** distribution is now a single self-contained native compiler with the complete Bunko standard library embedded. It works without an external `bunko/` directory, supports all `kiso/...` imports immediately, and can be copied alone to another directory or compatible computer.
 - **Core** remains a smaller compiler without embedded Bunko. Existing Core behavior and explicit external Bunko support are unchanged.
@@ -31,7 +35,7 @@
 - Release archives, Docker images and package-manager validation now expect embedded Full Bunko and no external library tree. Automated checks compile and execute programs importing `kiso/math`, `string`, `array`, `bytes`, `io`, `fs`, `encoding/json`, `regexp`, `crypto/sha256`, `os` and `net/tcp` from a relocated Full executable.
 - No language syntax, Mochi format, Native AOT output or user-program packaging behavior was changed.
 
-## 2.1.0 — Unreleased
+## 2.1.0 — 2026-11-07
 
 - Windows AMD64 supports blocking IPv4 TCP through Winsock. Native CI requires the TCP package and two-process echo tests.
 - Stable Core and Full builds require tagged source and signed evidence linking the distributed compiler hashes to the Trusted GF4 bootstrap and native fixed points. Package-manager generation verifies that evidence. The production Trusted GF4 run is still pending.

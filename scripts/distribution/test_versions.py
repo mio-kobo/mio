@@ -283,6 +283,25 @@ class DistributionNamingTests(unittest.TestCase):
 
 
 class BootstrapProfileTests(unittest.TestCase):
+    def test_cli_modes(self):
+        script = Path(bootstrap.__file__)
+        def query(*args):
+            return subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True)
+
+        listing = query('--list')
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertEqual(json.loads(listing.stdout)['profiles'], bootstrap.profiles())
+        selected = query('--version', '2.2.0')
+        self.assertEqual(selected.returncode, 0, selected.stderr)
+        self.assertEqual(json.loads(selected.stdout)['kind'], 'native-v21')
+        for args, status in (([], 2), (['--list', '--version', '2.2.0'], 2),
+                             (['--version', 'x'], 1), (['--version', '2.2.1'], 1)):
+            with self.subTest(args=args):
+                rejected = query(*args)
+                self.assertEqual(rejected.returncode, status)
+                self.assertEqual(rejected.stdout, '')
+                self.assertTrue(rejected.stderr)
+
     def test_reviewed_profiles_are_narrow_and_versioned(self):
         self.assertEqual(bootstrap.seed_kind_for('2.1.0'), 'gf4')
         self.assertEqual(bootstrap.seed_kind_for('2.1.1'), 'native-v21')

@@ -1,63 +1,106 @@
+yobu "kiso/array";
+yobu "kiso/fs";
+yobu "kiso/io";
+yobu "kiso/net/tcp";
 yobu "kiso/os";
 yobu "kiso/reactor";
 yobu "kiso/testing";
-yobu "mio/thread/runtime";
+yobu "kiso/thread";
+yobu "mio/sys/socket";
 
-// OS threads exist on linux-amd64 only (Track A of the parity work covers the other targets), so the cross-thread wake test
-// lives in its own package, run on linux-amd64 only.
-
-waza opened() -> reactor.Reactor? {
-    kaku result = reactor.open();
-    kaesu result.reactor;
+waza require(ok: bool, detail: string) -> unit {
+    moshi (!ok) { chant(detail); os.exit(1); }
 }
 
-// A wake from another OS thread ends a blocking poll(-1); repeated wakes are not lost.
-kaku shared_waker: reactor.Reactor? = mu;
-kaku shared_sleeper: reactor.Reactor? = mu;
-waza waker_entry() -> int64 {
-    kaku target = shared_waker;
-    kaku napper = shared_sleeper;
-    moshi (target == mu) { kaesu 1; }
-    moshi (napper == mu) { kaesu 2; }
-    // sleep ~80 ms in the kernel (not spinning), then wake the main thread's blocking poll
-    reactor.poll(napper, 80, 1);
-    reactor.wake(target);
+waza address(port: int64) -> tcp.IPv4Address { kaesu tcp.ipv4(uint8(127), uint8(0), uint8(0), uint8(1), port); }
+
+waza expect_byte(peer: tcp.Connection, value: uint8) -> unit {
+    kaku data: []uint8 = [0];
+    kaku read = tcp.read(peer, data, 0, 1);
+    require(read.error == mu && read.count == 1 && data[0] == value, "receive handshake");
+}
+
+waza send_byte(peer: tcp.Connection, value: uint8) -> unit {
+    require(tcp.write_all(peer, [value], 0, 1).error == mu, "send handshake");
+}
+
+waza sender(port: int64, linux: bool) -> int64 {
+    kaku peer = tcp.connect(address(port)).connection;
+    moshi (peer == mu) { require(iie, "connect waker"); kaesu -1; }
+    kaku nap = reactor.open().reactor;
+    moshi (nap == mu) { require(iie, "open sleeper"); kaesu -1; }
+    expect_byte(peer, uint8(1));
+    require(reactor.poll(nap, 80, 1).error == mu, "sleep before wake");
+    reactor.close(nap);
+
+    // Linux reactor_signal writes a uint64_t 1. A loopback pair gives each
+    // thread its own descriptor. Darwin signals EVFILT_USER on a kqueue,
+    // so use the same eight bytes to trigger its readable socket watch.
+    moshi (linux) {
+        kaku status: []uint8 = [0];
+        socket.reactor_signal(peer.handle, status);
+        require(status[0] == 0, "write epoll wake signal");
+    } sore {
+        kaku one: []uint8 = [1, 0, 0, 0, 0, 0, 0, 0];
+        require(tcp.write_all(peer, one, 0, 8).error == mu, "write kqueue wake signal");
+    }
+    expect_byte(peer, uint8(2));
+    tcp.close(peer);
     kaesu 0;
 }
 
-waza test_wake_from_another_thread_ends_a_blocking_poll() -> unit {
-    kaku maybe = opened();
-    kaku maybe_nap = opened();
-    moshi (maybe == mu) {
-        testing.expect(iie, "open");
-        kaesu;
-    }
-    moshi (maybe_nap == mu) {
-        testing.expect(iie, "open sleeper");
-        reactor.close(maybe);
-        kaesu;
-    }
-    kaku main_reactor = maybe;
-    kaku nap = maybe_nap;
-    shared_waker = main_reactor;
-    shared_sleeper = nap;
+waza start_sender(port: int64, linux: bool) -> int64 {
+    kaesu thread.start(waza () -> int64 { kaesu sender(port, linux); });
+}
+
+waza observe(port: int64, listener: tcp.Listener) -> unit {
+    kaku worker = start_sender(port, fs.is_dir("/proc/self"));
+    require(worker > 0, "start waker");
+    kaku peer = tcp.accept(listener).connection;
+    moshi (peer == mu) { require(iie, "accept waker"); kaesu; }
+    tcp.close_listener(listener);
+    kaku status: []uint8 = [0];
+    kaku poller = socket.reactor_open(0);
+    // Register readability (1) for operation ADD (1), with reserved wake token 0.
+    socket.reactor_ctl(poller, peer.handle, 257, status);
+    require(status[0] == 0, "register wake endpoint");
+    kaku counts = array.make[uint8](10, uint8(0));
+    kaku event = array.make[uint8](16, uint8(0));
     kaku start = os.monotonic_ms();
-    kaku handle = runtime.start(waker_entry);
-    testing.expect(handle > 0, "the waker thread starts");
-    kaku blocked = reactor.poll(main_reactor, -1, 8);
+    send_byte(peer, uint8(1));
+    socket.reactor_wait(poller, event, 1, -1, counts);
     kaku elapsed = os.monotonic_ms() - start;
-    testing.expect(blocked.error == mu && blocked.woken && len(blocked.events) == 0, "poll(-1) returns when another thread wakes it");
-    testing.expect(elapsed >= 60 && elapsed < 5000, "it slept until the wake (not spinning, not stuck)");
-    testing.expect(runtime.join(handle) == 0, "the waker thread finishes");
+    require(counts[9] == 0 && counts[0] == 1 && event[8] == 1, "indefinite poll returned a readable wake");
+    kaku i = 0;
+    aida (i < 8) { require(event[i] == 0, "expected wake token"); i = i + 1; }
+    testing.expect(elapsed >= 60 && elapsed < 5000, "the poll slept until the wake");
+    kaku word = array.make[uint8](8, uint8(0));
+    kaku read = io.read_full(tcp.reader(peer), word, 0, 8);
+    require(read.error == mu && read.count == 8 && word[0] == 1, "read wake word");
+    i = 1;
+    aida (i < 8) { require(word[i] == 0, "wake word is exactly one"); i = i + 1; }
+    send_byte(peer, uint8(2));
+    require(thread.join(worker) == 0, "join waker");
+    tcp.close(peer);
+    socket.close(poller, status);
+}
+
+waza test_wake_from_another_thread_ends_a_blocking_poll() -> unit {
+    kaku port = 40900;
+    aida (port < 41000) {
+        kaku listener = tcp.listen(address(port)).listener;
+        moshi (listener != mu) { observe(port, listener); nukeru; }
+        port = port + 1;
+    }
+    require(port < 41000, "bind waker port");
+    kaku loop = reactor.open().reactor;
+    moshi (loop == mu) { require(iie, "open public reactor"); kaesu; }
     kaku round = 0;
-    kaku missed = 0;
     aida (round < 20) {
-        reactor.wake(main_reactor);
-        kaku seen = reactor.poll(main_reactor, 1000, 4);
-        moshi (!seen.woken) { missed = missed + 1; }
+        require(reactor.wake(loop).error == mu, "wake public reactor");
+        kaku seen = reactor.poll(loop, 1000, 4);
+        testing.expect(seen.error == mu && seen.woken && len(seen.events) == 0, "next poll observed its wake");
         round = round + 1;
     }
-    testing.expect(missed == 0, "20 consecutive wakes are each observed by the next poll");
-    reactor.close(nap);
-    reactor.close(main_reactor);
+    reactor.close(loop);
 }

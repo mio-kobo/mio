@@ -103,8 +103,9 @@ def seed_kind_for(version):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--version', required=True)
-    parser.add_argument('--list', action='store_true', help='list every registered profile')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--version', help='select the profile for a stable release')
+    mode.add_argument('--list', action='store_true', help='list every registered profile')
     args = parser.parse_args(argv)
     try:
         if args.list:

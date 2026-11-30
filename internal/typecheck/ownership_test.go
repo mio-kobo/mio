@@ -139,8 +139,8 @@ func TestYuzuruIsFullyReserved(t *testing.T) {
 	}
 }
 
-// Programs that never write yuzuru are not analysed at all: the pass cannot change their meaning or diagnostics.
-func TestOwnershipPassIsInertWithoutYuzuru(t *testing.T) {
+// Single-threaded code with ordinary aliases needs no move or publication checks.
+func TestOwnershipPassIsInertInOrdinaryPrograms(t *testing.T) {
 	src := "waza f() -> int64 { kaku a = [1]; kaku b = a; a = [2]; kaesu len(a) + len(b); }\nkaku x = [1];\nkaku y = x;\nkaku z = x;"
 	l, _ := lexer.NewChecked(src, token.CurrentVersion)
 	program, err := parser.New(l).ParseProgram()

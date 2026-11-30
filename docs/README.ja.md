@@ -68,11 +68,11 @@ brew install mio-kobo/mio/mio-core
 
 #### Debian / Ubuntu（APT）
 
-1. 署名用公開鍵を取得し、フィンガープリントを確認します：
+1. 署名用公開鍵を取得し、別の信頼できる経路で管理者が公開した完全なフィンガープリントと照合します：
 
 ```bash
 curl -fsSLo mio-archive-keyring.gpg \
-  [https://mio-kobo.github.io/mio-apt/mio-archive-keyring.gpg](https://mio-kobo.github.io/mio-apt/mio-archive-keyring.gpg)
+  https://mio-kobo.github.io/mio-apt/mio-archive-keyring.gpg
 
 gpg --show-keys --with-fingerprint mio-archive-keyring.gpg
 ```
@@ -82,7 +82,7 @@ gpg --show-keys --with-fingerprint mio-archive-keyring.gpg
 ```bash
 sudo install -m 644 -D mio-archive-keyring.gpg /etc/apt/keyrings/mio.gpg
 
-printf '%s\n' 'deb [arch=amd64 signed-by=/etc/apt/keyrings/mio.gpg] [https://mio-kobo.github.io/mio-apt](https://mio-kobo.github.io/mio-apt) stable main' \
+printf '%s\n' 'deb [arch=amd64 signed-by=/etc/apt/keyrings/mio.gpg] https://mio-kobo.github.io/mio-apt stable main' \
   | sudo tee /etc/apt/sources.list.d/mio.list
 
 sudo apt update
@@ -108,7 +108,7 @@ choco install mio-core
 
 #### ビルド済みバイナリとソースからのビルド
 
-全 6 ターゲット向けのアーカイブを [GitHub Releases](https://github.com/mio-kobo/mio/releases) で配布しています。Go や Python、外部ツールチェーンなしで動作します。
+安定版では macOS ARM64、Linux AMD64、Windows AMD64 向けに Core と Full を配布しています。各バージョンの配布ファイルは [GitHub Releases](https://github.com/mio-kobo/mio/releases) を参照してください。
 
 > **macOS での注意：** GitHub Releases のプレリリース版はアドホック署名のみで公証（Notarization）を受けていません。Gatekeeper にブロックされた場合は「システム設定」から実行を許可してください。ソースからのビルドは [テストドキュメント](testing.md) を参照してください。
 
@@ -127,10 +127,10 @@ Mio 2.2 では、6 つのネイティブターゲットすべてでコンパイ�
 | :--- | :---: | :---: | :---: | :---: |
 | `linux-amd64` | ✅ 検証済み | ✅ 検証済み | ✅ 検証済み | ✅ 検証済み |
 | `darwin-arm64` | ✅ 検証済み | ✅ 検証済み | ✅ 検証済み | ✅ 検証済み |
-| `linux-arm64` | ✅ 検証済み | ✅ 検証済み | ✅ 検証済み | 🚧 計画中 |
-| `darwin-amd64` | ✅ 検証済み | ✅ 検証済み | ✅ 検証済み | 🚧 計画中 |
-| `windows-amd64` | ✅ 検証済み | ✅ 検証済み | 🚧 計画中 | 🚧 計画中 |
-| `windows-arm64` | ✅ 検証済み | ✅ 検証済み | 🚧 計画中 | 🚧 計画中 |
+| `linux-arm64` | ✅ 検証済み | ✅ 検証済み | ✅ 検証済み | 未対応 |
+| `darwin-amd64` | ✅ 検証済み | ✅ 検証済み | ✅ 検証済み | 未対応 |
+| `windows-amd64` | ✅ 検証済み | ✅ 検証済み | 未対応 | 未対応 |
+| `windows-arm64` | ✅ 検証済み | ✅ 検証済み | 未対応 | 未対応 |
 
 *未対応の並行処理や Reactor 機能はシングルスレッドへフォールバックせず、コンパイル時または実行時に明示的にエラー停止（Fail-closed）します。15 項目の CI パリティマトリクスとバックログは [6 プラットフォーム・パリティマトリクス](parity/README.md) と [Bunko テストマトリクス](../tests/bunko-matrix/bunko-test-matrix.md) を参照してください。*
 

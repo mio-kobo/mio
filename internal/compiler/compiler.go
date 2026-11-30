@@ -1092,6 +1092,9 @@ func (c *Compiler) registerFunctions(program *ast.Program) error {
 			c.omittedFunctions[symbol] = true
 			continue
 		}
+		if fn.Native && (strings.HasPrefix(symbol.Name, "mio/thread/runtime::") || strings.HasPrefix(symbol.Name, "mio/os/runtime::")) {
+			return fmt.Errorf("native operation %s is unsupported by the reference VM", symbol.Name)
+		}
 		returnsValue := fn.ReturnType != nil && fn.ReturnType.Name != "unit"
 		if fn.Intrinsic != "" {
 			c.functionIntrinsics[symbol] = fn.Intrinsic

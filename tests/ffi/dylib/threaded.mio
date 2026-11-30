@@ -39,36 +39,25 @@ waza alloc(length: int64) -> darwin.Buffer {
 
 kata Payload { buffer: darwin.Buffer; number: int64; }
 
-kaku args = os.arguments();
-require(len(args) == 3, "expected C and Mio dylib paths");
-kaku fixture = open(args[1]);
-kaku second_reference = open(args[1]);
-kaku hold = bind(fixture, "foreign_hold", [darwin.Scalar.I64()]);
-kaku hold_again = bind(fixture, "foreign_hold", [darwin.Scalar.I64()]);
-kaku waiting = bind(second_reference, "foreign_waiting", []);
-kaku resume = bind(second_reference, "foreign_resume", []);
-kaku filler = alloc(1);
-kaku transfer = thread.channel_new[Payload](2, Payload { buffer: filler, number: 0 });
-
-waza blocked() -> int64 {
+waza blocked(hold: darwin.Function) -> int64 {
     kaku rooted = [21, 22, 23];
     kaku result = darwin.invoke_int64_1(hold, rooted[0]);
     moshi (result.error != "") { kaesu -1; }
     kaesu result.value + rooted[1];
 }
 
-waza blocked_generic() -> int64 {
+waza blocked_generic(hold_again: darwin.Function) -> int64 {
     kaku rooted = [19, 20, 21];
     kaku result = darwin.invoke(hold_again, [darwin.Value.I64(rooted[1])]);
     moshi (result.error != "" || result.value == mu) { kaesu -1; }
     kaesu rooted[0] + rooted[2];
 }
 
-waza contestant() -> int64 {
+waza contestant(fixture_path: string, transfer: thread.Channel<Payload>) -> int64 {
     kaku i = 0;
     kaku total = 0;
     aida (i < 24) {
-        kaku local_fixture = open(args[1]);
+        kaku local_fixture = open(fixture_path);
         kaku identity = bind(local_fixture, "foreign_i64", [darwin.Scalar.I64()]);
         kaku result = darwin.invoke_int64_1(identity, i + 1);
         require(result.error == "" && result.value == i, "concurrent bind and invoke");
@@ -84,8 +73,8 @@ waza contestant() -> int64 {
     kaesu total;
 }
 
-waza exercise_mio_image() -> int64 {
-    kaku library = open(args[2]);
+waza exercise_mio_image(image_path: string) -> int64 {
+    kaku library = open(image_path);
     kaku result = darwin.symbol(library, "mio_math_add", darwin.Prototype.Int64FromTwoInt64());
     kaku function = result.function;
     moshi (function != mu) {
@@ -96,32 +85,49 @@ waza exercise_mio_image() -> int64 {
     kaesu 42;
 }
 
-kaku a = thread.start(blocked);
-kaku b = thread.start(blocked_generic);
-require(a > 0 && b > 0, "start blocked workers");
-kaku limit = os.monotonic_ms() + 8000;
-aida (darwin.invoke_int64(waiting).value < 2 && os.monotonic_ms() < limit) {
-    sleep_us(uint32(1000));
-}
-require(darwin.invoke_int64(waiting).value == 2, "two C calls entered concurrently");
-require(darwin.close(fixture) == "library is busy", "pin prevents close during calls");
-require(darwin.release(hold) == "", "release admitted function");
-require(darwin.invoke_int64_1(hold, 0).error != "", "release rejects future calls");
+waza main() -> unit {
+    kaku args = os.arguments();
+    require(len(args) == 3, "expected C and Mio dylib paths");
+    kaku fixture_path = args[1];
+    kaku image_path = args[2];
+    kaku fixture = open(fixture_path);
+    kaku second_reference = open(fixture_path);
+    kaku hold = bind(fixture, "foreign_hold", [darwin.Scalar.I64()]);
+    kaku hold_again = bind(fixture, "foreign_hold", [darwin.Scalar.I64()]);
+    kaku waiting = bind(second_reference, "foreign_waiting", []);
+    kaku resume = bind(second_reference, "foreign_resume", []);
+    kaku filler = alloc(1);
+    kaku transfer = thread.channel_new[Payload](2, Payload { buffer: filler, number: 0 });
 
-kaku c = thread.start(contestant);
-kaku d = thread.start(exercise_mio_image);
-require(c > 0 && d > 0, "start independent workers");
-kaku received = thread.receive[Payload](transfer);
-require(!received.closed && received.item.number == 276, "receive worker allocation");
-kaku native_bytes = darwin.read(received.item.buffer, 0, 2);
-require(native_bytes.error == "" && native_bytes.bytes[1] == uint8(42), "read transferred native buffer");
-require(darwin.free(received.item.buffer) == "", "free transferred native buffer");
-require(thread.join(c) == 276 && thread.join(d) == 42, "workers made progress while C was blocked");
-require(darwin.invoke_int64(waiting).value == 2, "C workers remain blocked during GC work");
-require(darwin.invoke_int64(resume).error == "", "resume C calls");
-require(thread.join(a) == 43 && thread.join(b) == 40, "native results and managed roots restored");
-require(darwin.close(fixture) == "" && darwin.close(second_reference) == "", "close references after join");
-require(darwin.free(filler) == "", "release channel filler");
-require(thread.close[Payload](transfer) == 0, "close ownership transfer channel");
-require(thread.destroy[Payload](transfer) == 0, "destroy ownership transfer channel");
-chant("Darwin threaded FFI: ok");
+    kaku a = thread.start(waza () -> int64 { kaesu blocked(hold); });
+    kaku b = thread.start(waza () -> int64 { kaesu blocked_generic(hold_again); });
+    require(a > 0 && b > 0, "start blocked workers");
+    kaku limit = os.monotonic_ms() + 8000;
+    aida (darwin.invoke_int64(waiting).value < 2 && os.monotonic_ms() < limit) {
+        sleep_us(uint32(1000));
+    }
+    require(darwin.invoke_int64(waiting).value == 2, "two C calls entered concurrently");
+    require(darwin.close(fixture) == "library is busy", "pin prevents close during calls");
+    require(darwin.release(hold) == "", "release admitted function");
+    require(darwin.invoke_int64_1(hold, 0).error != "", "release rejects future calls");
+
+    kaku c = thread.start(waza () -> int64 { kaesu contestant(fixture_path, transfer); });
+    kaku d = thread.start(waza () -> int64 { kaesu exercise_mio_image(image_path); });
+    require(c > 0 && d > 0, "start independent workers");
+    kaku received = thread.receive[Payload](transfer);
+    moshi (received.closed) { chant("channel closed before worker allocation"); os.exit(1); kaesu; }
+    require(received.item.number == 276, "receive worker allocation");
+    kaku native_bytes = darwin.read(received.item.buffer, 0, 2);
+    require(native_bytes.error == "" && native_bytes.bytes[1] == uint8(42), "read transferred native buffer");
+    require(darwin.free(received.item.buffer) == "", "free transferred native buffer");
+    require(thread.join(c) == 276 && thread.join(d) == 42, "workers made progress while C was blocked");
+    require(darwin.invoke_int64(waiting).value == 2, "C workers remain blocked during GC work");
+    require(darwin.invoke_int64(resume).error == "", "resume C calls");
+    require(thread.join(a) == 43 && thread.join(b) == 40, "native results and managed roots restored");
+    require(darwin.close(fixture) == "" && darwin.close(second_reference) == "", "close references after join");
+    require(darwin.free(filler) == "", "release channel filler");
+    require(thread.close[Payload](transfer) == 0, "close ownership transfer channel");
+    require(thread.destroy[Payload](transfer) == 0, "destroy ownership transfer channel");
+    chant("Darwin threaded FFI: ok");
+}
+main();

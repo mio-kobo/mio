@@ -220,7 +220,9 @@ func splitTypeParts(input string, separator byte) []string {
 		case '<':
 			depth++
 		case '>':
-			depth--
+			if i == 0 || input[i-1] != '-' {
+				depth--
+			}
 		default:
 			if input[i] == separator && depth == 0 {
 				parts = append(parts, input[start:i])
@@ -238,7 +240,9 @@ func topLevelArrow(input string) int {
 		case '<':
 			depth++
 		case '>':
-			depth--
+			if i == 0 || input[i-1] != '-' {
+				depth--
+			}
 		}
 		if depth == 0 && input[i] == '-' && input[i+1] == '>' {
 			return i

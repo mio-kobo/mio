@@ -1,0 +1,21 @@
+yobu "kiso/testing";
+
+// Wait for the sender's registration on a full ring before closing it. A wake may
+// reach the sender on either side of the kernel wait; both paths must return it.
+waza test_close_wakes_registered_sender() -> unit {
+    kaku channel = channel_new[int64](1, 0);
+    testing.expect(send[int64](channel, 10).sent, "fill ring");
+    kaku worker = start(waza () -> int64 {
+        kaku result = send[int64](channel, 42);
+        moshi (result.sent) { kaesu -1; }
+        kaesu result.back;
+    });
+    testing.expect(worker > 0, "start sender");
+    moshi (worker <= 0) { kaesu; }
+    aida (runtime.word_get(channel.words, word_waiters) < sender_unit) {}
+    testing.expect(close[int64](channel) == 0, "close ring with registered sender");
+    testing.expect(join(worker) == 42, "rejected send returns the original value");
+    testing.expect(receive[int64](channel).item == 10, "drain accepted payload");
+    testing.expect(receive[int64](channel).closed, "end of closed channel");
+    destroy[int64](channel);
+}

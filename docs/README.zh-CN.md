@@ -68,11 +68,11 @@ brew install mio-kobo/mio/mio-core
 
 #### Debian / Ubuntu（APT）
 
-1. 下载签名公钥并核对指纹：
+1. 下载签名公钥，通过独立可信渠道核对维护者公布的完整指纹：
 
 ```bash
 curl -fsSLo mio-archive-keyring.gpg \
-  [https://mio-kobo.github.io/mio-apt/mio-archive-keyring.gpg](https://mio-kobo.github.io/mio-apt/mio-archive-keyring.gpg)
+  https://mio-kobo.github.io/mio-apt/mio-archive-keyring.gpg
 
 gpg --show-keys --with-fingerprint mio-archive-keyring.gpg
 ```
@@ -82,7 +82,7 @@ gpg --show-keys --with-fingerprint mio-archive-keyring.gpg
 ```bash
 sudo install -m 644 -D mio-archive-keyring.gpg /etc/apt/keyrings/mio.gpg
 
-printf '%s\n' 'deb [arch=amd64 signed-by=/etc/apt/keyrings/mio.gpg] [https://mio-kobo.github.io/mio-apt](https://mio-kobo.github.io/mio-apt) stable main' \
+printf '%s\n' 'deb [arch=amd64 signed-by=/etc/apt/keyrings/mio.gpg] https://mio-kobo.github.io/mio-apt stable main' \
   | sudo tee /etc/apt/sources.list.d/mio.list
 
 sudo apt update
@@ -108,7 +108,7 @@ choco install mio-core
 
 #### 预编译包与源码构建
 
-也可以直接从 [GitHub Releases](https://github.com/mio-kobo/mio/releases) 下载六个平台的预编译压缩包，无需安装 Go、Python 或其他工具链。
+正式版为 macOS ARM64、Linux AMD64 和 Windows AMD64 提供 Core 与 Full 安装包。各版本可下载的文件见 [GitHub Releases](https://github.com/mio-kobo/mio/releases)。
 
 > **macOS 说明：** GitHub Releases 上的预发布版本仅做临时签名（ad-hoc signing），未经过 Apple 公证；如被 Gatekeeper 拦截，可在「系统设置」中手动允许运行。从源码构建请参考 [测试文档](testing.md)。
 
@@ -127,10 +127,10 @@ Mio 2.2 在 CI 中对六个原生目标平台验证了编译器构建、自举�
 | :--- | :---: | :---: | :---: | :---: |
 | `linux-amd64` | ✅ 已验证 | ✅ 已验证 | ✅ 已验证 | ✅ 已验证 |
 | `darwin-arm64` | ✅ 已验证 | ✅ 已验证 | ✅ 已验证 | ✅ 已验证 |
-| `linux-arm64` | ✅ 已验证 | ✅ 已验证 | ✅ 已验证 | 🚧 计划中 |
-| `darwin-amd64` | ✅ 已验证 | ✅ 已验证 | ✅ 已验证 | 🚧 计划中 |
-| `windows-amd64` | ✅ 已验证 | ✅ 已验证 | 🚧 计划中 | 🚧 计划中 |
-| `windows-arm64` | ✅ 已验证 | ✅ 已验证 | 🚧 计划中 | 🚧 计划中 |
+| `linux-arm64` | ✅ 已验证 | ✅ 已验证 | ✅ 已验证 | 不支持 |
+| `darwin-amd64` | ✅ 已验证 | ✅ 已验证 | ✅ 已验证 | 不支持 |
+| `windows-amd64` | ✅ 已验证 | ✅ 已验证 | 不支持 | 不支持 |
+| `windows-arm64` | ✅ 已验证 | ✅ 已验证 | 不支持 | 不支持 |
 
 *尚未支持的并发或 Reactor 特性会在编译期或运行期直接报错（Fail-closed），不会静默退回单线程模拟。完整的 15 项特性对齐矩阵与待办见 [六平台特性对齐矩阵](parity/README.md) 与 [Bunko 测试矩阵](../tests/bunko-matrix/bunko-test-matrix.md)。*
 

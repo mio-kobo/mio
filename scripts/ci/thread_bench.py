@@ -254,6 +254,19 @@ def summarize(values):
                 spread_pct=round(100.0 * (max(values) - min(values)) / statistics.median(values), 1) if statistics.median(values) else 0.0)
 
 
+def completion_statistics(runs, budget):
+    """Observed wall/CPU include partial work. Completion times exclude every unfinished sample."""
+    completed = [run for run in runs if run["status"] == "COMPLETE"]
+    censored = sum(run["timed_out"] for run in runs)
+    return dict(completed_count=len(completed), timeout_count=censored,
+                failed_count=len(runs) - len(completed) - censored,
+                timeout_lower_bound_s=budget if censored else None,
+                completed_wall_s=summarize([run["wall_s"] for run in completed]),
+                completed_cpu_s=summarize([round(run["user_s"] + run["system_s"], 3) for run in completed]),
+                wall_s=summarize([run["wall_s"] for run in runs]),
+                cpu_s=summarize([round(run["user_s"] + run["system_s"], 3) for run in runs]))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mio", required=True, help="compiler under test")
@@ -336,8 +349,7 @@ def main():
                 entry["contenders"][label]["status"] = "COMPLETE" if len(complete) == len(runs) and runs else ("PARTIAL" if any(r["status"] == "PARTIAL" for r in runs) else "FAIL")
                 if phase not in ("all", "mpmc_probe", "mpmc_long") and complete:
                     entry["contenders"][label]["elapsed_ms"] = summarize([r["rows"][PHASES[phase][1]][0] for r in complete])
-                entry["contenders"][label]["wall_s"] = summarize([r["wall_s"] for r in runs])
-                entry["contenders"][label]["cpu_s"] = summarize([round(r["user_s"] + r["system_s"], 3) for r in runs])
+                entry["contenders"][label].update(completion_statistics(runs, budget))
                 if entry["contenders"][label]["status"] != "COMPLETE" and phase != "mpmc_probe":
                     failed = True
         report["phases"][phase] = entry

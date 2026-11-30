@@ -70,6 +70,10 @@ func typecheckRoot(t testing.TB) string {
 }
 
 func typecheckHarness(paths []string) string {
+	return typecheckHarnessWithThread(paths, "")
+}
+
+func typecheckHarnessWithThread(paths []string, bunko string) string {
 	var source strings.Builder
 	source.WriteString(`
 yobu "kiso/fs";
@@ -79,11 +83,33 @@ yobu "selfhost/parser";
 yobu "selfhost/resolver";
 yobu "selfhost/typecheck";
 
+waza source_file(path: string) -> resolver.SourceFile {
+    kaku input = parser.parse(fs.read_all(path).data);
+    kaesu resolver.SourceFile { file_id: 0, path: path, ast: input.ast, root: input.root };
+}
+`)
+	if bunko != "" {
+		// Resolve and check the shipping package once. Every case gets the
+		// canonical exported declarations, exactly as a normal importer does.
+		fmt.Fprintf(&source, "kaku arrays = resolver.resolve_package(\"kiso/array\", [source_file(%q)], []);\n", filepath.Join(bunko, "kiso/array/array.mio"))
+		source.WriteString("kaku array_types = typecheck.check_package(arrays, []);\n")
+		fmt.Fprintf(&source, "kaku threads = resolver.resolve_package(\"kiso/thread\", [source_file(%q)], [arrays]);\n", filepath.Join(bunko, "kiso/thread/thread.mio"))
+		source.WriteString("kaku thread_types = typecheck.check_package(threads, [array_types]);\n")
+	}
+	source.WriteString(`
 waza emit(path: string) -> unit {
     kaku loaded = fs.read_all(path);
     kaku parsed = parser.parse(loaded.data);
-    kaku resolved = resolver.resolve_program("case", parsed);
-    kaku result = typecheck.check_program(resolved);
+`)
+	if bunko == "" {
+		source.WriteString("kaku resolved = resolver.resolve_program(\"case\", parsed); kaku result = typecheck.check_program(resolved);\n")
+	} else {
+		source.WriteString(`kaku resolved = resolver.resolve_package("case", [resolver.SourceFile {file_id: 0, path: path, ast: parsed.ast, root: parsed.root}], [threads]);
+        kaku result = typecheck.check_package(resolved, [thread_types]);
+        moshi (len(threads.errors) + len(thread_types.errors) + len(resolved.errors) + len(parsed.errors) != 0) { chant("invalid publication fixture or dependency"); }
+`)
+	}
+	source.WriteString(`
     chant(len(result.errors));
     kaku kind = -1;
     kaku offset = -1;
@@ -151,6 +177,10 @@ waza emit(path: string) -> unit {
 }
 
 func runMioTypecheck(t testing.TB, sources []string) ([]typecheckWireResult, int) {
+	return runMioTypecheckWithThread(t, sources, "")
+}
+
+func runMioTypecheckWithThread(t testing.TB, sources []string, bunko string) ([]typecheckWireResult, int) {
 	t.Helper()
 	root := typecheckRoot(t)
 	directory := t.TempDir()
@@ -162,7 +192,7 @@ func runMioTypecheck(t testing.TB, sources []string) ([]typecheckWireResult, int
 		}
 	}
 	harness := filepath.Join(directory, "harness.mio")
-	if err := os.WriteFile(harness, []byte(typecheckHarness(paths)), 0o644); err != nil {
+	if err := os.WriteFile(harness, []byte(typecheckHarnessWithThread(paths, bunko)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	environment, err := miolang.NewStandardEnvironment()

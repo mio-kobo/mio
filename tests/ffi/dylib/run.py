@@ -72,7 +72,11 @@ def main():
         if args.embedded_bunko and "--bunko-root" in argv:
             at = argv.index("--bunko-root")
             del argv[at:at + 2]
-        env = dict(os.environ, PATH="") if empty_path else None
+        env = os.environ.copy()
+        if args.embedded_bunko:
+            env.pop("MIO_BUNKO", None)
+        if empty_path:
+            env["PATH"] = ""
         started = time.perf_counter_ns()
         try:
             result = subprocess.run(argv, cwd=ROOT, env=env, capture_output=True, timeout=180)

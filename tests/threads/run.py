@@ -36,6 +36,7 @@ PROGRAMS = {
     "reclaim": b"300000\n",
     "channel_basic": b"50\n2600\n50\n",
     "channel_close": b"hai\n24\nhai\n33\niie\n11\nhai\n",
+    "channel_forward": b"84\n",
     "channel_graphs": b"99\n1\n2000\n399980000\nhai\n3\n",
     "channel_mpmc": b"600\n1379100\n",
     "channel_concurrent_alloc": b"concurrent channel allocation: ok\n",
@@ -83,7 +84,19 @@ def main():
         print("execution: NOT_RUN (host is %s %s, not Linux x86_64)" % (platform.system(), platform.machine()))
         return 0
     failures = []
+    from blocking_io import check as check_blocking_io
     with tempfile.TemporaryDirectory() as work:
+        for mode in ([], ["--gc-stress"]):
+            image = Path(work) / "blocking-io"
+            built = subprocess.run([args.mio, "build", str(HERE / "blocking_io.mio"), "--target=linux-amd64",
+                                    "--bunko-root", args.bunko_root, *mode, "-o", str(image)], capture_output=True, timeout=900)
+            if built.returncode:
+                failures.append(f"blocking_io {mode}: build failed: {(built.stdout + built.stderr)[-500:]!r}")
+            else:
+                problems = check_blocking_io(image)
+                failures.extend(f"blocking_io {mode}: {problem}" for problem in problems)
+                if not problems:
+                    print(f"blocking_io {mode}: PASS")
         for name, expected in PROGRAMS.items():
             for mode in ("", "--gc-stress"):
                 if mode and name in STRESS_SKIPPED:

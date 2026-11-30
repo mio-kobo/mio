@@ -40,19 +40,24 @@ waza listening(port: int64) -> tcp.Listener? {
 }
 
 // returns 100 * count + first byte, or -1
-waza read_worker(server: tcp.Connection, ready: thread.Channel<int64>) -> () -> int64 {
+waza read_worker(port: int64, ready: thread.Channel<int64>) -> () -> int64 {
     kaesu waza () -> int64 {
+        kaku server = tcp.connect(loopback(port)).connection;
+        moshi (server == mu) { thread.send[int64](ready, 0); kaesu -1; }
         thread.send[int64](ready, 1);
         kaku buffer = array.make[uint8](16, uint8(0));
         kaku result = tcp.read(server, buffer, 0, 16);
+        tcp.close(server);
         moshi (result.error != mu) { kaesu -1; }
         kaesu result.count * 100 + int64(buffer[0]);
     };
 }
 
 // writes until the kernel buffers are full: the call that does not return is the blocked one; returns bytes written once the peer drains
-waza write_worker(client: tcp.Connection, ready: thread.Channel<int64>) -> () -> int64 {
+waza write_worker(port: int64, ready: thread.Channel<int64>) -> () -> int64 {
     kaesu waza () -> int64 {
+        kaku client = tcp.connect(loopback(port)).connection;
+        moshi (client == mu) { thread.send[int64](ready, 0); kaesu -1; }
         kaku chunk = array.make[uint8](65536, uint8(1));
         kaku total = 0; kaku round = 0;
         thread.send[int64](ready, 1);
@@ -62,14 +67,18 @@ waza write_worker(client: tcp.Connection, ready: thread.Channel<int64>) -> () ->
             total = total + result.count;
             round = round + 1;
         }
+        tcp.close(client);
         kaesu total;
     };
 }
 
-waza accept_worker(listener: tcp.Listener, ready: thread.Channel<int64>) -> () -> int64 {
+waza accept_worker(port: int64, ready: thread.Channel<int64>) -> () -> int64 {
     kaesu waza () -> int64 {
+        kaku listener = listening(port);
+        moshi (listener == mu) { thread.send[int64](ready, 0); kaesu -1; }
         thread.send[int64](ready, 1);
         kaku accepted = tcp.accept(listener);
+        tcp.close_listener(listener);
         moshi (accepted.error != mu) { kaesu -1; }
         kaku connection = accepted.connection;
         moshi (connection == mu) { kaesu -2; }
@@ -78,32 +87,48 @@ waza accept_worker(listener: tcp.Listener, ready: thread.Channel<int64>) -> () -
     };
 }
 
-waza poll_worker(loop: reactor.Reactor, ready: thread.Channel<int64>) -> () -> int64 {
+// The worker owns the entire reactor and listener. A queued loopback connection
+// wakes the indefinite kernel wait after the other mutator has collected.
+waza poll_worker(port: int64, ready: thread.Channel<int64>) -> () -> int64 {
     kaesu waza () -> int64 {
+        kaku loop = reactor.open().reactor;
+        moshi (loop == mu) { thread.send[int64](ready, 0); kaesu -1; }
+        kaku listener = listening(port);
+        moshi (listener == mu) { reactor.close(loop); thread.send[int64](ready, 0); kaesu -1; }
+        kaku watched = reactor.submit(loop, listener.handle, reactor.readable);
+        moshi (watched.error != mu) {
+            reactor.close(loop); tcp.close_listener(listener); thread.send[int64](ready, 0); kaesu -1;
+        }
         thread.send[int64](ready, 1);
         kaku polled = reactor.poll(loop, -1, 8);
-        moshi (polled.error != mu) { kaesu -1; }
-        moshi (polled.woken) { kaesu 1; }
-        kaesu 0;
+        reactor.close(loop);
+        tcp.close_listener(listener);
+        moshi (polled.error != mu || len(polled.events) != 1 || !polled.events[0].readable) { kaesu -1; }
+        kaesu 1;
     };
+}
+
+waza ready_worker(worker: int64, ready: thread.Channel<int64>) -> bool {
+    moshi (worker <= 0) { thread.destroy[int64](ready); kaesu iie; }
+    moshi (thread.receive[int64](ready).item == 1) { kaesu hai; }
+    thread.join(worker);
+    thread.destroy[int64](ready);
+    kaesu iie;
 }
 
 waza pair(port: int64) -> bool {
     kaku listener = listening(port);
     moshi (listener == mu) { kaesu iie; }
-    kaku dialed = tcp.connect(loopback(port));
-    kaku accepted = tcp.accept(listener);
-    kaku client = dialed.connection; kaku server = accepted.connection;
-    moshi (client == mu) { kaesu iie; }
-    moshi (server == mu) { kaesu iie; }
     kaku ready = thread.channel_new[int64](1, 0);
-    kaku worker = thread.start(read_worker(server, ready));
-    thread.receive[int64](ready);
+    kaku worker = thread.start(read_worker(port, ready));
+    moshi (!ready_worker(worker, ready)) { tcp.close_listener(listener); kaesu iie; }
+    kaku client = tcp.accept(listener).connection;
+    moshi (client == mu) { tcp.close_listener(listener); kaesu iie; }
     chant(garbage(20000));
     kaku payload = array.make[uint8](1, uint8(7));
     tcp.write_all(client, payload, 0, 1);
     chant(thread.join(worker));
-    tcp.close(client); tcp.close(server); tcp.close_listener(listener);
+    tcp.close(client); tcp.close_listener(listener);
     thread.destroy[int64](ready);
     kaesu hai;
 }
@@ -111,14 +136,11 @@ waza pair(port: int64) -> bool {
 waza flood(port: int64) -> bool {
     kaku listener = listening(port);
     moshi (listener == mu) { kaesu iie; }
-    kaku dialed = tcp.connect(loopback(port));
-    kaku accepted = tcp.accept(listener);
-    kaku client = dialed.connection; kaku server = accepted.connection;
-    moshi (client == mu) { kaesu iie; }
-    moshi (server == mu) { kaesu iie; }
     kaku ready = thread.channel_new[int64](1, 0);
-    kaku worker = thread.start(write_worker(client, ready));
-    thread.receive[int64](ready);
+    kaku worker = thread.start(write_worker(port, ready));
+    moshi (!ready_worker(worker, ready)) { tcp.close_listener(listener); kaesu iie; }
+    kaku server = tcp.accept(listener).connection;
+    moshi (server == mu) { tcp.close_listener(listener); kaesu iie; }
     chant(garbage(20000));
     kaku sink = array.make[uint8](65536, uint8(0));
     kaku drained = 0;
@@ -129,41 +151,30 @@ waza flood(port: int64) -> bool {
         drained = drained + result.count;
     }
     chant(thread.join(worker) == 400 * 65536);
-    tcp.close(client); tcp.close(server); tcp.close_listener(listener);
+    tcp.close(server); tcp.close_listener(listener);
+    thread.destroy[int64](ready);
+    kaesu hai;
+}
+
+waza release_waiter(port: int64, ready: thread.Channel<int64>, worker: int64) -> bool {
+    moshi (!ready_worker(worker, ready)) { kaesu iie; }
+    chant(garbage(20000));
+    kaku client = tcp.connect(loopback(port)).connection;
+    moshi (client == mu) { kaesu iie; }
+    chant(thread.join(worker));
+    tcp.close(client);
     thread.destroy[int64](ready);
     kaesu hai;
 }
 
 waza idle_accept(port: int64) -> bool {
-    kaku listener = listening(port);
-    moshi (listener == mu) { kaesu iie; }
     kaku ready = thread.channel_new[int64](1, 0);
-    kaku worker = thread.start(accept_worker(listener, ready));
-    thread.receive[int64](ready);
-    chant(garbage(20000));
-    kaku dialed = tcp.connect(loopback(port));
-    chant(thread.join(worker));
-    kaku client = dialed.connection;
-    moshi (client != mu) { tcp.close(client); }
-    tcp.close_listener(listener);
-    thread.destroy[int64](ready);
-    kaesu hai;
+    kaesu release_waiter(port, ready, thread.start(accept_worker(port, ready)));
 }
 
-waza idle_poll() -> bool {
-    kaku opened = reactor.open();
-    kaku maybe = opened.reactor;
-    moshi (maybe == mu) { kaesu iie; }
-    kaku loop = maybe;
+waza idle_poll(port: int64) -> bool {
     kaku ready = thread.channel_new[int64](1, 0);
-    kaku worker = thread.start(poll_worker(loop, ready));
-    thread.receive[int64](ready);
-    chant(garbage(20000));
-    reactor.wake(loop);
-    chant(thread.join(worker));
-    reactor.close(loop);
-    thread.destroy[int64](ready);
-    kaesu hai;
+    kaesu release_waiter(port, ready, thread.start(poll_worker(port, ready)));
 }
 
 waza run() -> int64 {
@@ -172,7 +183,7 @@ waza run() -> int64 {
     chant(pair(base));
     chant(flood(base + 1));
     chant(idle_accept(base + 2));
-    chant(idle_poll());
+    chant(idle_poll(base + 3));
     kaesu 0;
 }
 run();
