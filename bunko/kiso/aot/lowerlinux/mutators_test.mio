@@ -1,3 +1,6 @@
+yobu "kiso/aot/lower";
+yobu "kiso/aot/lowerwinrt";
+yobu "kiso/array";
 yobu "kiso/encoding/mochi";
 yobu "kiso/testing";
 
@@ -25,6 +28,26 @@ waza test_threads_fail_closed_on_macos_x86_64() -> unit {
     kaku macos = compile_darwin_amd64(threaded_program(), 33554432);
     testing.expect(macos.error == "UNSUPPORTED_THREADS_TARGET", "the Darwin lowering rejects OS threads instead of running them single-threaded");
     testing.expect(len(macos.bytes) == 0, "no image is produced");
+}
+
+waza test_threads_fail_closed_on_other_targets_without_a_thread_runtime() -> unit {
+    kaku file = threaded_program();
+    testing.expect(mochi.has_thread_natives(file), "a native thread declaration selects the thread capability");
+    kaku plain = plain_program();
+    array.push(plain.functions, mochi.Function {
+            id: 0, name: "start", name_bytes: [], parameter_count: 0, local_count: 0, returns_value: iie, captures: [], instructions: [uint8(3)] });
+    testing.expect(!mochi.has_thread_natives(plain), "ordinary functions named start remain target neutral");
+    kaku linux = lower.compile_linux_arm64(file, 1073741824, iie);
+    kaku windows = lower.compile_windows_arm64(file, 1073741824, iie);
+    kaku windows_x86 = lowerwinrt.compile(file);
+    kaku linux_error = linux.error;
+    kaku windows_error = windows.error;
+    testing.expect(linux_error != mu && lower.error_description(linux_error) == "UNSUPPORTED_THREADS_TARGET" && len(linux.words) == 0,
+        "Linux ARM64 rejects the thread declaration without producing an image");
+    testing.expect(windows_error != mu && lower.error_description(windows_error) == "UNSUPPORTED_THREADS_TARGET" && len(windows.words) == 0,
+        "Windows ARM64 rejects the thread declaration without producing an image");
+    testing.expect(windows_x86.error == "UNSUPPORTED_THREADS_TARGET" && len(windows_x86.bytes) == 0,
+        "Windows AMD64 rejects the thread declaration without producing an image");
 }
 
 waza test_mutator_record_layout_is_consistent() -> unit {

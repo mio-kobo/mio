@@ -717,7 +717,7 @@ def reactor_checks(report, cli, target, work):
 
 
 def thread_checks(report, cli, target, work):
-    """OS threads registered with the collector exist on linux-amd64 only; every other target must reject them (never run them single-threaded)."""
+    """Check supported thread execution or the target's explicit compile-time rejection."""
     if target == "linux-amd64":
         code, out, err, seconds = run(report, "linux-thread-gc", [sys.executable, ROOT / "tests/threads/run.py", "--mio", str(cli)], timeout=3600)
         executed = "execution: NOT_RUN" not in out + err
@@ -733,19 +733,15 @@ def thread_checks(report, cli, target, work):
     # darwin-thread-programs. Every other target must still reject any thread program.
     if target == "darwin-arm64":
         return report.check("thread-natives-fail-closed", "NOT_APPLICABLE", "native", "", required=False, note="darwin-arm64 implements the thread natives; see darwin-thread-programs")
-    partial = False
-    program = "basic.mio"
     label = "thread-natives-fail-closed"
     image = Path(work) / ("thread-program" + EXE.get(target, ""))
     Path(work).mkdir(parents=True, exist_ok=True)
-    built, reason, _ = cli_build(report, "thread-natives-build", cli, str(ROOT / "tests/threads" / program), target, image)
-    if not built:
+    built, reason, _ = cli_build(report, "thread-natives-build", cli, str(ROOT / "tests/threads/basic.mio"),
+                                 target, image, extra=("--lang", "en-US", "--verbose"))
+    if not built and not image.exists() and reason.startswith("exit 1:") and "E_LOWER UNSUPPORTED_THREADS_TARGET" in reason:
         return report.check(label, "PASS", "native", "", note="rejected at compile time: " + brief(reason, 120))
-    code, out, err, _ = run(report, "thread-natives-run", [image], cwd=work, timeout=120)
-    silently_ran = code == 0 and (partial or out.startswith("hai\n7\n"))
-    report.check(label, "FAIL" if silently_ran else "PASS", "native",
-                 "a program that needs threads/channels ran on a target without them" if silently_ran else "",
-                 note="rejected at run time (exit %s)" % code)
+    problem = "thread program unexpectedly compiled" if built else "missing unsupported-thread diagnostic: " + reason
+    return report.check(label, "FAIL", "native", problem)
 
 
 def darwin_worker_baseline(report, cli, work):
