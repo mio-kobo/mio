@@ -7,8 +7,14 @@
 ## 2.2.0 — 未发布
 
 - 发行预检可用 `bootstrap.py --list` 列出自举配置，2.2.0 使用已登记的 native-v21。正式 Core 和 Full 包面向 macOS ARM64、Linux AMD64、Windows AMD64。六个 AOT 目标都实现了非阻塞 TCP；Reactor 在 Linux 和 macOS 上可用，原生线程与 Channel 在 Linux AMD64 和 macOS ARM64 上可用。
+- 两个编译器现在都会检查可变载荷的发送与线程闭包捕获，即使整个程序没有使用 `yuzuru`。转发可变载荷前，先检查发送或接收结果的状态，再将返回值绑定到新变量。[迁移示例](concurrency.md#using-threads-in-220)
+- Linux AMD64 线程阻塞在文件读写、标准输入轮询或等待子进程时，GC 可以继续运行。[TCP 遥测示例](../examples/telemetry/README.md) 演示了如何用 Core 和 Full 构建有输入上限的 UTF-8 接收器。
 
-## 2.1.1 — 未发布
+## 2.1.2 — 2026-11-10
+
+- v2.1.2 已发布，Core 和 Full 安装包支持 macOS ARM64、Linux AMD64 和 Windows AMD64。[发行资产](https://github.com/mio-kobo/mio/releases/tag/v2.1.2)
+
+## 2.1.1 — 2026-11-10
 
 - **Full** 现为内嵌完整 Bunko 标准库的单个自包含原生编译器。无需外部 `bunko/` 目录，可立即使用全部 `kiso/...` 导入，并可单独复制到其他目录或兼容的电脑。
 - **Core** 仍是不内嵌 Bunko 的精简编译器，原有行为和显式外部 Bunko 支持保持不变。
@@ -17,7 +23,7 @@
 - 发布压缩包、Docker 镜像和包管理器验证改为要求 Full 内嵌 Bunko 且不含外部库目录。自动化测试会从迁移后的 Full 可执行文件编译并执行导入 `kiso/math`、`string`、`array`、`bytes`、`io`、`fs`、`encoding/json`、`regexp`、`crypto/sha256`、`os`、`net/tcp` 的程序。
 - 未修改语言语法、Mochi 格式、Native AOT 输出或用户程序的打包行为。
 
-## 2.1.0 — 未发布
+## 2.1.0 — 2026-11-07
 
 - Windows AMD64 通过 Winsock 支持阻塞式 IPv4 TCP。原生 CI 要求通过 TCP 包测试及双进程回显测试。
 - 稳定版 Core 和 Full 必须从标签对应的源码构建，并提供签名验证记录，将分发的编译器哈希与 Trusted GF4 自举及原生固定点关联起来。生成包管理器元数据时会核验该记录。生产级 Trusted GF4 自举仍待验证。

@@ -26,6 +26,8 @@ The compiler reports **E0705** at a publication it cannot prove safe, a Channel 
 
 Workers may capture stable scalar bindings and library Channels. A factory can construct data and return a fresh entry closure that owns it, as in `tests/threads/captures.mio`. Place worker-private mutable allocations inside the worker or such a factory. Pass shared work through a Channel. A worker reaching mutable globals through a helper or calling an unknown function is rejected. Raw pointers and OS resources have no general cross-thread publication guarantee.
 
+A stable local alias of a boundary function can be called directly. Storing the boundary function in a container, or passing it to an unknown indirect caller, is rejected when the checker cannot establish its effect. An unconstrained generic wrapper cannot publish an arbitrary mutable `T`. Give the wrapper a concrete payload type and transfer its local at the send site. External C functions require an independently established worker-safe call path. See [Darwin FFI](darwin-ffi-abi.md).
+
 ## Original proposal at `4f347fd`
 
 The remaining sections preserve the original audit, owner decisions and implementation milestones. Each historical limitation describes the stage in which it was observed.

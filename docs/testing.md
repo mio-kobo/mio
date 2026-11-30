@@ -187,6 +187,8 @@ Quick / Full / Release 三级设计、原架构审计、资源对比和管理员
 
 ## Native 验证（native.yml）
 
+线程性能报告的 `completed_wall_s` 和 `completed_cpu_s` 只统计按预期完成的样本。兼容字段 `wall_s` 和 `cpu_s` 统计所有实际观察到的耗时，包含被看门狗截断的工作。请同时查看每侧的 `completed_count`、`timeout_count`、`failed_count` 和 `timeout_lower_bound_s`。基线未完成时，只能报告该轮超过预算；不能据此计算精确加速比。
+
 2.2.0 的 native.yml 汇总六个原生目标。以下三平台描述记录了最初的工作流。正式安装包仍以三平台 distribution 工作流为准。报告的 required 字段决定门禁；可选性能实验的 FAIL、SKIP 和 NOT_RUN 仍需单独查看。[六平台矩阵](parity/README.md)
 
 `.github/workflows/native.yml`（PR、`runtime-abi/**` push、手动，以及 Full 的 `native` job）运行 `scripts/ci/native_platforms.py`，每项检查记录 engine：`native`（原生 Mio 镜像在该 runner 上执行）、`reference`（Go 参考 VM）、`go-hosted`（Stage A 引导主机）、`host`（runner 自身检查）、`native-build`（本机编译）、`cross-build`（交叉编译）和 `pe-static`（PE 导入表检查）。状态为 PASS / FAIL / SKIP / NOT_RUN / NOT_APPLICABLE，只有 PASS 计为通过；必需检查非 PASS 时 `Native / required` 失败。

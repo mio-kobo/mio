@@ -95,6 +95,27 @@ PR candidates (`<version>-pr.<sha>`) and RC builds run the same three-platform
 native, archive, manager and Docker pipelines with trusted seed verification
 recorded as `NOT_RUN`. Stable builds additionally require the trusted seed chain.
 
+## 2.2.0 candidate readiness
+
+The 2.2.0 archive branch is `Mio-2.2.0`. Core and Full ship for Darwin ARM64, Linux AMD64 and Windows AMD64. Native validation also covers Darwin AMD64, Linux ARM64 and Windows ARM64. The latest published stable assets checked during preparation were [v2.1.2](https://github.com/mio-kobo/mio/releases/tag/v2.1.2).
+
+Check the branch mapping and registered Seed without a release tag:
+
+```sh
+python3 scripts/distribution/versions.py info --tag v2.2.0
+python3 scripts/distribution/bootstrap.py --list
+python3 scripts/distribution/bootstrap.py --version 2.2.0
+```
+
+The 2.2.0 profile selects native-v21. The pinned Darwin Seed builds the current source before candidate Core/Full packaging. Candidate verification covers archive inventory, digests, isolated CLI startup and each variant's Bunko resolution. The [telemetry example](../../examples/telemetry/README.md) exercises an application built with each variant.
+
+Stable verification still requires a reviewed tag at the archive branch tip, three native distribution jobs, the trusted Seed chain, package and container checks, and the official workflow’s attestation. Once that tag exists, dispatch the workflow on the tag:
+
+```sh
+python3 scripts/distribution/versions.py verify --tag v2.2.0
+gh workflow run distribution-pr.yml --repo mio-kobo/mio --ref v2.2.0 -f stable_version=2.2.0
+```
+
 ## Release preparation
 
 Release inputs are copied to a disposable checkout. `prepare.py` reads the
