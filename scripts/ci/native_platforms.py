@@ -85,7 +85,7 @@ class Report:
         self.exec_prefix = []
         self.require_seed = require_seed
         self.data = dict(schema_version=1, suite="native-platforms", target=target,
-                         source_sha=os.environ.get("GITHUB_SHA") or git("rev-parse", "HEAD"),
+                         source_sha=source_revision(),
                          runner=dict(os=os.environ.get("RUNNER_OS", ""), arch=os.environ.get("RUNNER_ARCH", ""),
                                      name=os.environ.get("RUNNER_NAME", ""), image=os.environ.get("ImageOS", ""),
                                      image_version=os.environ.get("ImageVersion", ""),
@@ -126,6 +126,10 @@ def git(*args):
         return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return ""
+
+
+def source_revision():
+    return git("rev-parse", "HEAD") or os.environ.get("GITHUB_SHA", "")
 
 
 def run(report, label, argv, cwd=ROOT, stdin=None, timeout=1800, env=None):
@@ -1905,6 +1909,8 @@ def select_reports(args):
 def summary(args):
     rows, overall, combined = [], "PASS", {}
     engine_rows = []
+    expected_source = source_revision()
+    expected_run = os.environ.get("GITHUB_RUN_ID")
     found = {}
     for path in sorted(Path(args.reports).rglob("report.json")):
         try:
@@ -1922,6 +1928,17 @@ def summary(args):
             continue
         data = json.loads(path.read_text())
         combined[target] = data
+        evidence_errors = []
+        if not expected_source or data.get("source_sha") != expected_source:
+            evidence_errors.append("report source %r does not match checkout %r"
+                                   % (data.get("source_sha"), expected_source))
+        if expected_run and data.get("run", {}).get("id") != expected_run:
+            evidence_errors.append("report does not belong to workflow run %s" % expected_run)
+        if not any(item["required"] for item in data["checks"]):
+            evidence_errors.append("report contains no required checks")
+        if evidence_errors:
+            data["checks"].append(dict(name="report-evidence", status="FAIL", engine="host",
+                                       required=True, reason=". ".join(evidence_errors)))
         if args.run_examples:
             checks = {item["name"]: item for item in data["checks"]}
             excluded = examples_native.exclusions(target)

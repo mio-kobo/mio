@@ -847,6 +847,26 @@ exit "$result"
                     self.assertEqual(native.summary(args), 1)  # still missing one
             self.assertEqual(native.summary(args), 0)
 
+    def test_native_summary_rejects_stale_or_empty_platform_evidence(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, GITHUB_RUN_ID="123"):
+            root = Path(directory)
+            reports = root / "reports"
+            report = native.Report("linux-amd64", reports / "native-report-linux-amd64")
+            args = type("Args", (), dict(reports=reports, output=root / "out",
+                                         run_examples=False, targets="linux-amd64"))
+            report.check("optional-diagnostic", "PASS", "native", required=False)
+            self.assertEqual(native.summary(args), 1)
+            report.check("native-execution", "PASS", "native")
+            self.assertEqual(native.summary(args), 0)
+            actual_sha = report.data["source_sha"]
+            report.data["source_sha"] = "0" * 40
+            report.save()
+            self.assertEqual(native.summary(args), 1)
+            report.data["source_sha"] = actual_sha
+            report.data["run"]["id"] = "122"
+            report.save()
+            self.assertEqual(native.summary(args), 1)
+
     def test_native_operation_ids_are_unique(self):
         """Socket, thread and (future) async native operations share one id space: a duplicate would silently dispatch to the wrong routine."""
         import re
@@ -933,6 +953,29 @@ class ThreadBenchmarkEvidenceTests(unittest.TestCase):
 
     def test_wrong_work_count_cannot_pass(self):
         self.assertEqual(self.status(0, self.complete.replace("mpmc,1,400000", "mpmc,1,1")), "FAIL")
+
+    def test_phase_rejects_duplicate_measurements_and_negative_times(self):
+        def verdict(phase, output):
+            return thread_bench.judge(phase, dict(exit=0, timed_out=False, stdout=output))[0]
+
+        self.assertEqual(verdict("start_join", "start_join,1,20000\nstart_join,1,20000\n"), "FAIL")
+        self.assertEqual(verdict("all", self.complete + "start_join,1,20000\n"), "FAIL")
+        self.assertEqual(verdict("all", self.complete.replace("mpmc,1", "mpmc,-1")), "FAIL")
+        self.assertEqual(verdict("all", self.complete), "COMPLETE")
+
+    def test_probe_requires_all_workers_and_consistent_totals(self):
+        output = ("mpmc_probe,3,4\n" +
+                  "".join(f"probe_{role}_{worker},1,0\n" for role in ("producer", "consumer") for worker in range(4)))
+
+        def verdict(stdout):
+            return thread_bench.judge("mpmc_probe", dict(exit=0, timed_out=False, stdout=stdout))[0]
+
+        self.assertEqual(verdict(output), "COMPLETE")
+        for broken in (output.replace("probe_consumer_1", "unexpected_worker"),
+                       output.replace("probe_consumer_1,1", "probe_consumer_1,2"),
+                       output.replace("mpmc_probe,3", "mpmc_probe,-1")):
+            with self.subTest(broken=broken):
+                self.assertEqual(verdict(broken), "FAIL")
 
 
 class ThreadStartFailureEvidenceTests(unittest.TestCase):
