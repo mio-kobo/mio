@@ -356,7 +356,7 @@ func (c *Checker) checkStructLiteral(literal *ast.StructLiteral, expected Kind) 
 		fieldType := substitute(field.Type, bindings)
 		var actual Kind
 		var err error
-		if containsTypeParameter(fieldType) {
+		if containsTypeParameter(fieldType) && len(bindings) < len(definition.TypeParams) {
 			actual, err = c.checkExpression(value.Value)
 		} else {
 			actual, err = c.checkExpressionExpected(value.Value, fieldType)
@@ -364,7 +364,7 @@ func (c *Checker) checkStructLiteral(literal *ast.StructLiteral, expected Kind) 
 		if err != nil {
 			return KindInvalid, err
 		}
-		if containsTypeParameter(fieldType) && !inferBinding(field.Type, actual, bindings) {
+		if len(bindings) < len(definition.TypeParams) && containsTypeParameter(fieldType) && !inferBinding(field.Type, actual, bindings) {
 			return KindInvalid, fmt.Errorf("field %s.%s has inconsistent type", definition.Name, field.Name)
 		}
 		ordered[i] = value

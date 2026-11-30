@@ -65,7 +65,7 @@ TCP_PACKAGE = "bunko/kiso/net/tcp"
 # Packages whose native primitives exist only on some targets (the other targets reject the program at build time or
 # report the operation unsupported). On every other target the package is reported NOT_RUN -- never PASS -- and is not a
 # required check; it becomes required there only when that target's backend lands (see docs/async-networking.md).
-TARGET_ONLY_PACKAGES = {"bunko/kiso/net/tcp_async": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-amd64", "windows-arm64"), "bunko/kiso/reactor": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/reactor/threaded": ("linux-amd64",), "bunko/kiso/ffi/linux": ("linux-amd64",)}
+TARGET_ONLY_PACKAGES = {"bunko/kiso/thread": ("linux-amd64", "darwin-arm64"), "bunko/kiso/net/tcp_async": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-amd64", "windows-arm64"), "bunko/kiso/reactor": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/reactor/threaded": ("linux-amd64", "darwin-arm64"), "bunko/kiso/ffi/linux": ("linux-amd64",)}
 ECHO_SERVER = "examples/tcp_echo_server.mio"
 ECHO_CLIENT = "examples/tcp_echo_client.mio"
 
@@ -672,7 +672,11 @@ def native_mio_test(report, cli, skips_allowed, target=""):
             failures.append(package)
             continue
         # This check parses the human-readable summary, so pin its language.
-        code, out, err, seconds = run(report, label, [cli, "test", package, "--lang", "en-US"], timeout=900)
+        command = [cli, "test", package, "--lang", "en-US"]
+        if package == "bunko/kiso/thread":
+            # Package-private tests compile the implementation under its canonical Bunko identity.
+            command += ["--bunko-root", str(ROOT / "bunko")]
+        code, out, err, seconds = run(report, label, command, timeout=900)
         text = out + err
         passed = count(r"Tests complete: (\d+) passed", text)
         failed = count(r"Tests complete: \d+ passed, (\d+) failed", text)
@@ -809,10 +813,10 @@ def darwin_thread_programs(report, cli, work):
     spec = importlib.util.spec_from_file_location("threads_run", ROOT / "tests/threads/run.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    names = ["basic", "captures", "nested", "many", "channel_basic", "channel_close", "channel_graphs", "channel_mpmc", "summary_copy",
+    names = ["basic", "captures", "nested", "many", "channel_basic", "channel_close", "channel_forward", "channel_graphs", "channel_mpmc", "summary_copy",
              "gc_stress", "gc_lifecycle", "channel_races", "channel_lifecycle", "invalid_handles", "concurrent_join", "creation_limit", "lifecycle_cycles",
              "shutdown_active", "epoch_retention", "heap_invariants", "alloc_lock", "alloc_lock_stress", "alloc_lock_wait"]
-    stress = ["basic", "nested", "channel_basic", "channel_close", "concurrent_join", "epoch_retention", "heap_invariants", "alloc_lock_stress"]
+    stress = ["basic", "nested", "channel_basic", "channel_close", "channel_forward", "concurrent_join", "epoch_retention", "heap_invariants", "alloc_lock_stress"]
     darwin_cases = {"channel_exhaustion": b"channel exhaustion: ok\n"}
     names.extend(("channel_exhaustion", "channel_concurrent_alloc"))
     stress.append("channel_concurrent_alloc")

@@ -109,6 +109,24 @@ koukai waza package_identity(root: string, requested: string) -> string {
     moshi(string.has_prefix(requested,"kiso/") || string.has_prefix(requested,"mio/")){kaesu path.clean(requested);}
     moshi(absolute_identity(requested)){kaesu source_identity(requested);}kaesu source_identity(path.join(root,requested));
 }
+// Directory entry points and imports of the same installed package must bind the
+// same declarations. Compare physical paths under the selected external Bunko.
+koukai waza source_package_identity(root: string, requested: string, bunko_root: string) -> string {
+    kaku identity = package_identity(root, requested);
+    moshi (bunko_root == "" || !absolute_identity(identity)) { kaesu identity; }
+    kaku base = os.canonical_path(bunko_root);
+    moshi (base == mu) { kaesu identity; }
+    kaku kiso = path.join(base, "kiso");
+    moshi (!string.has_prefix(identity, string.concat(kiso, "/")) || !fs.is_dir(identity)) { kaesu identity; }
+    kaku result = path.base(identity);
+    kaku directory = path.dir(identity);
+    aida (directory != kiso) {
+        result = path.join(path.base(directory), result);
+        directory = path.dir(directory);
+    }
+    kaesu path.join("kiso", result);
+}
+
 waza source_directory(state: PackageState, root: string, package_path: string) -> string {
     moshi(string.has_prefix(package_path,"kiso/")){
         kaku raw=path.join(state.bunko_root,package_path);moshi(state.bunko_root==""){kaesu raw;}
@@ -181,7 +199,7 @@ waza import_failure(state: PackageState, files: []resolver.SourceFile, dependenc
 }
 
 waza load_package(state: PackageState, root: string, requested: string) -> unit {
-    kaku package_path=package_identity(root,requested);
+    kaku package_path=source_package_identity(root, requested, state.bunko_root);
     moshi(!progress.checkpoint(state.work)){state.failed[0]=hai;state.diagnostic[0]="E_CANCELLED native service request";kaesu;}
     moshi (state.failed[0] || contains(state.paths, package_path)) { kaesu; }
     moshi (contains(state.visiting, package_path)) {
@@ -279,7 +297,7 @@ waza load_package(state: PackageState, root: string, requested: string) -> unit 
                 parsed.ast.nodes[node_id] = node;
             }
             moshi(parser.node_kind_code(node.kind)==1 && !string.has_prefix(node.text,"mio/")){
-                kaku normalized=package_identity(root,node.text);
+                kaku normalized=source_package_identity(root, node.text, state.bunko_root);
                 node=parser.Node {kind:node.kind,text:normalized,extra:node.extra,integer:node.integer,flag:node.flag,operator:node.operator,children:node.children,span:node.span};parsed.ast.nodes[node_id]=node;
             }
             moshi (!state.analysis_mode && package_path == state.test_entry && string.has_suffix(names[index], "_test.mio") && parser.node_kind_code(node.kind) == 32 && string.has_prefix(node.text, "test_")) {
@@ -316,7 +334,7 @@ waza load_package(state: PackageState, root: string, requested: string) -> unit 
         index = 0;
         aida (index < len(dependencies)) {
             kaku dependency = 0;
-            kaku identity = package_identity(root, dependencies[index]);
+            kaku identity = source_package_identity(root, dependencies[index], state.bunko_root);
             aida (dependency < len(state.paths) && state.paths[dependency] != identity) { dependency = dependency + 1; }
             moshi (dependency == len(state.paths) && state.analysis_mode) { index = index + 1; tsuzuku; }
             moshi (dependency == len(state.paths)) { state.failed[0] = hai; state.diagnostic[0] = string.concat("E_IMPORT missing dependency: ", dependencies[index]); nukeru; }
@@ -336,7 +354,7 @@ waza load_package(state: PackageState, root: string, requested: string) -> unit 
                     kaku id = children[ni];
                     kaku node = file.ast.nodes[id];
                     moshi (parser.node_kind_code(node.kind) == 1) {
-                        file.ast.nodes[id] = parser.Node { kind: node.kind, text: package_identity(root, node.text),
+                        file.ast.nodes[id] = parser.Node { kind: node.kind, text: source_package_identity(root, node.text, state.bunko_root),
                             extra: node.extra, integer: node.integer, flag: node.flag, operator: node.operator,
                             children: node.children, span: node.span };
                     }
@@ -407,7 +425,7 @@ koukai waza compile_source_target(root: string, entry: string, bunko_root: strin
 }
 
 koukai waza compile_tests(root: string, entry: string, bunko_root: string, allow_c: bool) -> TestsResult {
-    kaku state = source_state(bunko_root, package_identity(root,entry));
+    kaku state = source_state(bunko_root, source_package_identity(root, entry, bunko_root));
     kaku listing = fs.read_dir(source_directory(state, root, entry));
     moshi (listing.error == mu) {
         kaku any = iie; kaku at = 0;
@@ -425,7 +443,7 @@ koukai waza compile_tests(root: string, entry: string, bunko_root: string, allow
 // package is not a plain source directory: a single file, or Bunko sources embedded in the compiler.
 koukai teisu test_dispatch_function = "mio_test_dispatch";
 koukai waza compile_tests_dispatched(root: string, entry: string, bunko_root: string, tests: []TestCase, allow_c: bool) -> TestsResult {
-    kaku probe = source_state(bunko_root, package_identity(root, entry));
+    kaku probe = source_state(bunko_root, source_package_identity(root, entry, bunko_root));
     moshi (bunko_root == "" && string.has_prefix(entry, "kiso/")) { kaesu TestsResult { bytes: [], tests: [], error: "" }; }
     kaku directory = source_directory(probe, root, entry);
     moshi (probe.failed[0] || fs.is_file(directory)) { kaesu TestsResult { bytes: [], tests: [], error: "" }; }
@@ -440,7 +458,7 @@ koukai waza compile_tests_dispatched(root: string, entry: string, bunko_root: st
     }
     string.write_string(source, "    testing.expect(iie, \"E_TEST unknown test selection\");\n}\n");
     kaku overlay = SourceOverlay { path: path.join(directory, "mio_test_dispatch_test.mio"), bytes: string.to_bytes(string.builder_string(source)) };
-    kaku state = source_state_options(bunko_root, package_identity(root, entry), [overlay], iie);
+    kaku state = source_state_options(bunko_root, source_package_identity(root, entry, bunko_root), [overlay], iie);
     kaku compiled = compile_state(state, root, entry, allow_c);
     kaesu TestsResult { bytes: compiled.bytes, tests: state.tests, error: compiled.error };
 }
@@ -456,7 +474,7 @@ waza source_state_progress(bunko_root: string, test_entry: string, overlays: []S
 // normal compilation. Overlays are read-only memory inputs; no disk rewrite.
 koukai waza analyze_source(root: string, entry: string, bunko_root: string, overlays: []SourceOverlay, include_tests: bool) -> AnalysisResult {kaesu analyze_source_with_progress(root,entry,bunko_root,overlays,include_tests,progress.context());}
 koukai waza analyze_source_with_progress(root: string, entry: string, bunko_root: string, overlays: []SourceOverlay, include_tests: bool, work: progress.Context) -> AnalysisResult {
-    kaku test_entry = ""; moshi (include_tests) { test_entry = package_identity(root,entry); }
+    kaku test_entry = ""; moshi (include_tests) { test_entry = source_package_identity(root, entry, bunko_root); }
     kaku state = source_state_progress(bunko_root, test_entry, overlays, hai,work);
     load_package(state, root, entry); kaku error = ""; moshi (state.failed[0]) { error = state.diagnostic[0]; }
     kaesu AnalysisResult { resolved: state.resolved, checked: state.checked, sources: state.sources, diagnostics: state.diagnostics, error: error };

@@ -1,0 +1,361 @@
+yobu "kiso/array";
+yobu "selfhost/parser";
+yobu "selfhost/resolver";
+
+// Use the declaration bound by the resolver, including a qualified member and a generic instantiation.
+waza publication_target(env: TypeEnvironment, file: int64, id: int64) -> int64 {
+    kaku node = node_at(env, file, id);
+    kaku kind = parser.node_kind_code(node.kind);
+    moshi (kind == 23 || kind == 13) { kaesu publication_target(env, file, node.children[0]); }
+    kaesu binding_of(env, file, id);
+}
+
+waza publication_api(env: TypeEnvironment, symbol: int64) -> string {
+    moshi (symbol < 0) { kaesu ""; }
+    kaku declaration = env.resolved.symbols[symbol];
+    kaku kind = resolver.symbol_kind_code(declaration.kind);
+    moshi (kind != 4 && kind != 5 && kind != 12) { kaesu ""; }
+    moshi (declaration.package_path == "mio/thread/runtime" && declaration.name == "start") { kaesu "start"; }
+    moshi (declaration.package_path == "kiso/thread") { kaesu declaration.name; }
+    kaesu "";
+}
+
+// Channel is a synchronized capability. Its fields and constructor are private to the implementation.
+// Other structs and enums are immutable records, but a reachable array, map, raw pointer or closure is not shareable.
+waza publication_shareable(env: TypeEnvironment, id: int64, visiting: []int64) -> bool {
+    kaesu publication_access(env, id, visiting) == 0;
+}
+
+// 0: shareable, 1: transfer a closed managed graph, 2: unknown external ownership.
+waza publication_access(env: TypeEnvironment, id: int64, visiting: []int64) -> int64 {
+    moshi (id <= 0 || id >= len(env.result.types)) { kaesu 2; }
+    kaku info = env.result.types[id];
+    kaku kind = type_kind_code(info.kind);
+    moshi (kind == 16) { kaesu publication_access(env, info.element, visiting); }
+    moshi (kind == 15) {
+        moshi (publication_access(env, info.element, visiting) == 2) { kaesu 2; }
+        kaesu 1;
+    }
+    moshi (kind != 17) {
+        moshi ((kind > 0 && kind <= 13) || kind == 21) { kaesu 0; }
+        kaesu 2;
+    }
+    moshi (info.name == "Map" && len(info.arguments) == 2) {
+        moshi (publication_access(env, info.arguments[0], visiting) == 2 || publication_access(env, info.arguments[1], visiting) == 2) { kaesu 2; }
+        kaesu 1;
+    }
+    moshi (qualified_name_matches("kiso/thread", "Channel", info.name)) { kaesu 0; }
+    kaku record = struct_named(env, info.name);
+    kaku choice = enum_named(env, info.name);
+    moshi (record < 0 && choice < 0) { kaesu 2; }
+    kaku parameters: []TypeParameter = [];
+    kaku fields: []int64 = [];
+    kaku symbol = -1;
+    moshi (record >= 0) {
+        kaku definition = env.result.structs[record];
+        symbol = definition.symbol_id;
+        parameters = definition.parameters;
+        kaku i = 0;
+        aida (i < len(definition.fields)) { array.push(fields, definition.fields[i].type_id); i = i + 1; }
+    } sore {
+        kaku definition = env.result.enums[choice];
+        symbol = definition.symbol_id;
+        parameters = definition.parameters;
+        kaku i = 0;
+        aida (i < len(definition.variants)) { array.append_all(fields, definition.variants[i].fields); i = i + 1; }
+    }
+    // An exact back edge is already under inspection. An expanding generic cycle has unknown ownership.
+    kaku i = 0;
+    aida (i < len(visiting)) {
+        moshi (visiting[i] == symbol) { moshi (visiting[i + 1] == id) { kaesu 0; } kaesu 2; }
+        i = i + 2;
+    }
+    kaku path = array.clone(visiting);
+    array.push(path, symbol); array.push(path, id);
+    kaku names: []string = [];
+    i = 0;
+    aida (i < len(parameters)) { array.push(names, parameters[i].name); i = i + 1; }
+    i = 0;
+    kaku access = 0;
+    aida (i < len(fields)) {
+        kaku field = substitute_type(env, fields[i], names, info.arguments);
+        kaku nested = publication_access(env, field, path);
+        moshi (nested > access) { access = nested; }
+        i = i + 1;
+    }
+    kaesu access;
+}
+
+waza publication_record(env: TypeEnvironment, file: int64, id: int64, name: string) -> bool {
+    kaku type_id = own_node_type(env, file, id);
+    moshi (type_id <= 0) { kaesu iie; }
+    kaku info = env.result.types[type_id];
+    kaesu type_kind_code(info.kind) == 17 && qualified_name_matches("kiso/thread", name, info.name);
+}
+
+waza publication_guard(pass: OwnPass, id: int64, truth: bool, state: OwnState) -> unit {
+    kaku node = node_at(pass.env, pass.file_id, id);
+    kaku kind = parser.node_kind_code(node.kind);
+    moshi (kind == 13) { publication_guard(pass, node.children[0], truth, state); kaesu; }
+    moshi (kind == 12 && node.operator == 12) { publication_guard(pass, node.children[0], !truth, state); kaesu; }
+    moshi (kind == 11 && ((truth && node.operator == 20) || (!truth && node.operator == 21))) {
+        publication_guard(pass, node.children[0], truth, state);
+        publication_guard(pass, node.children[1], truth, state);
+        kaesu;
+    }
+    moshi (kind != 27 || truth) { kaesu; }
+    kaku base = node.children[0];
+    moshi ((node.text == "sent" && publication_record(pass.env, pass.file_id, base, "SendResult")) ||
+           (node.text == "closed" && publication_record(pass.env, pass.file_id, base, "Received"))) {
+        kaku symbol = binding_of(pass.env, pass.file_id, base);
+        moshi (symbol >= 0 && pass.captured_write[symbol] == 0 && (own_symbol_kind(pass, symbol) != 2 || pass.reassigned[symbol] == 0)) {
+            state.payload[symbol] = 1;
+        }
+    }
+}
+
+waza publication_field(pass: OwnPass, id: int64, state: OwnState) -> unit {
+    kaku node = node_at(pass.env, pass.file_id, id);
+    kaku base = node.children[0];
+    moshi (publication_record(pass.env, pass.file_id, base, "Channel")) {
+        own_report(pass, "E0705", id, "channel storage is private to kiso/thread");
+        kaesu;
+    }
+    moshi ((node.text == "back" && publication_record(pass.env, pass.file_id, base, "SendResult")) ||
+           (node.text == "item" && publication_record(pass.env, pass.file_id, base, "Received"))) {
+        kaku symbol = binding_of(pass.env, pass.file_id, base);
+        moshi ((symbol < 0 || state.payload[symbol] == 0) && !publication_shareable(pass.env, own_node_type(pass.env, pass.file_id, id), [])) {
+            own_report(pass, "E0705", id, "check the result flag before taking a mutable payload");
+        }
+    }
+}
+
+// Function bindings can travel through stable local names. Other first-class uses cannot erase a boundary.
+waza publication_binding(env: TypeEnvironment, reassigned: []int64, file: int64, id: int64) -> int64 {
+    kaku symbol = publication_target(env, file, id);
+    kaku steps = 0;
+    aida (symbol >= 0 && steps < len(reassigned)) {
+        kaku decl = env.resolved.symbols[symbol];
+        kaku kind = resolver.symbol_kind_code(decl.kind);
+        moshi ((kind != 0 && kind != 2) || reassigned[symbol] == 1 || decl.package_path != env.resolved.package_path) { kaesu symbol; }
+        kaku binding = node_at(env, decl.declaration.file_id, decl.declaration.node_id);
+        moshi (parser.node_kind_code(binding.kind) != 14) { kaesu symbol; }
+        symbol = publication_target(env, decl.declaration.file_id, binding.children[len(binding.children) - 1]);
+        steps = steps + 1;
+    }
+    kaesu symbol;
+}
+
+// Gather direct calls and reject access to a mutable binding outside this invocation.
+// Nested closures in a factory share this invocation's locals. Its result must be a fresh literal.
+waza publication_worker_node(env: TypeEnvironment, reassigned: []int64, file: int64, owner: parser.SourceSpan, id: int64, calls: []int64) -> bool {
+    kaku node = node_at(env, file, id);
+    kaku kind = parser.node_kind_code(node.kind);
+    moshi (kind == 4 || kind == 15 || kind == 27) {
+        kaku symbol = binding_of(env, file, id);
+        moshi (symbol >= 0) {
+            kaku declaration = env.resolved.symbols[symbol];
+            kaku tag = resolver.symbol_kind_code(declaration.kind);
+            moshi (tag == 0 || tag == 1 || tag == 2) {
+                kaku private = tag != 2 && declaration.declaration.file_id == file && declaration.span.start.offset >= owner.start.offset && declaration.span.end.offset <= owner.end.offset;
+                moshi (!private && (declaration.package_path != env.resolved.package_path || reassigned[symbol] == 1 || !publication_shareable(env, symbol_type(env, symbol), []))) { kaesu iie; }
+            }
+        }
+    }
+    moshi (kind == 22) {
+        kaku symbol = publication_binding(env, reassigned, file, node.children[0]);
+        kaku local_literal = iie;
+        moshi (symbol < 0) {
+            kaku local = publication_target(env, file, node.children[0]);
+            moshi (local >= 0 && reassigned[local] == 0) {
+                kaku decl = env.resolved.symbols[local];
+                moshi (resolver.symbol_kind_code(decl.kind) == 0 && decl.declaration.file_id == file && decl.span.start.offset >= owner.start.offset && decl.span.end.offset <= owner.end.offset) {
+                    kaku binding = node_at(env, file, decl.declaration.node_id);
+                    moshi (parser.node_kind_code(binding.kind) == 14 && parser.node_kind_code(node_at(env, file, binding.children[len(binding.children) - 1]).kind) == 33) {
+                        // The literal body belongs to this invocation and is visited at its declaration.
+                        symbol = local;
+                        local_literal = hai;
+                    }
+                }
+            }
+        }
+        moshi (symbol < 0) {
+            kaku callee = node_at(env, file, node.children[0]);
+            moshi (parser.node_kind_code(callee.kind) == 23) { callee = node_at(env, file, callee.children[0]); }
+            moshi (parser.node_kind_code(callee.kind) != 27 || enum_of(env, binding_of(env, file, callee.children[0])) < 0) { kaesu iie; }
+        } sore {
+            kaku declaration = env.resolved.symbols[symbol];
+            kaku tag = resolver.symbol_kind_code(declaration.kind);
+            moshi (tag == 4 || tag == 5) {
+                kaku position = signature_of(env, symbol);
+                moshi (position < 0) { kaesu iie; }
+                array.push(calls, position);
+            } sore { moshi (!local_literal && tag != 8 && tag != 12) { kaesu iie; } }
+        }
+    }
+    kaku i = 0;
+    aida (i < len(node.children)) {
+        moshi (!publication_worker_node(env, reassigned, file, owner, node.children[i], calls)) { kaesu iie; }
+        i = i + 1;
+    }
+    kaesu hai;
+}
+
+// Checked once per package. Propagate unknown or unsafe effects backwards along call edges,
+// including recursive components; imported signatures retain their defining package's result.
+waza publication_ffi_operation(name: string) -> bool {
+    kaesu name == "open" || name == "close" || name == "bind_c" || name == "release" || name == "alloc" || name == "write" || name == "read" || name == "free" || name == "invoke" || name == "invoke_int64" || name == "invoke_int64_1" || name == "invoke_int64_2" || name == "symbol";
+}
+
+waza publication_worker_effects(env: TypeEnvironment, reassigned: []int64) -> unit {
+    kaku count = len(env.result.signatures);
+    kaku callers = array.with_capacity[[]int64](count);
+    kaku pending: []int64 = [];
+    kaku i = 0;
+    aida (i < count) { array.push(callers, array.with_capacity[int64](0)); i = i + 1; }
+    i = 0;
+    aida (i < count) {
+        kaku signature = env.result.signatures[i];
+        moshi (signature.package_path == env.resolved.package_path) {
+            kaku declaration = env.resolved.symbols[signature.symbol_id].declaration;
+            kaku fn = node_at(env, declaration.file_id, declaration.node_id);
+            kaku calls: []int64 = [];
+            kaku body = fn.children[len(fn.children) - 1];
+            moshi (type_kind_code(env.result.types[signature.result].kind) == 18 && publication_factory(env, declaration.file_id, body)) { signature.fresh_entry[0] = 1; }
+            // kiso/thread and the Darwin FFI registry synchronize shared state in their implementations.
+            kaku safe = signature.package_path == "kiso/thread" || (signature.package_path == "kiso/ffi/darwin" && publication_ffi_operation(signature.name));
+            moshi (!safe) { safe = fn.extra == "" && publication_worker_node(env, reassigned, declaration.file_id, fn.span, fn.children[len(fn.children) - 1], calls); }
+            moshi (safe) {
+                signature.worker_safe[0] = 1;
+                kaku j = 0;
+                aida (j < len(calls)) { array.push(callers[calls[j]], i); j = j + 1; }
+            }
+        }
+        moshi (signature.worker_safe[0] == 0) { array.push(pending, i); }
+        i = i + 1;
+    }
+    i = 0;
+    aida (i < len(pending)) {
+        kaku dependents = callers[pending[i]];
+        kaku j = 0;
+        aida (j < len(dependents)) {
+            kaku caller = dependents[j];
+            moshi (env.result.signatures[caller].worker_safe[0] == 1) {
+                env.result.signatures[caller].worker_safe[0] = 0;
+                array.push(pending, caller);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+waza publication_entry(pass: OwnPass, entry_id: int64) -> bool {
+    kaku id = entry_id;
+    kaku env = pass.env;
+    kaku file = pass.file_id;
+    kaku allow_factory = hai;
+    kaku first = node_at(env, file, id);
+    moshi (own_is_transfer(first)) { id = first.children[0]; }
+    sore {
+        kaku sym = publication_target(env, file, id);
+        moshi (sym >= 0 && own_is_variable(own_symbol_kind(pass, sym))) { allow_factory = iie; }
+    }
+    kaku steps = 0;
+    aida (steps <= len(env.resolved.symbols)) {
+        steps = steps + 1;
+        kaku node = node_at(env, file, id);
+        kaku kind = parser.node_kind_code(node.kind);
+        moshi (kind == 13) { id = node.children[0]; tsuzuku; }
+        moshi (kind == 33) {
+            kaku calls: []int64 = [];
+            moshi (!publication_worker_node(env, pass.reassigned, file, node.span, node.children[len(node.children) - 1], calls)) { kaesu iie; }
+            kaku i = 0;
+            aida (i < len(calls)) { moshi (env.result.signatures[calls[i]].worker_safe[0] == 0) { kaesu iie; } i = i + 1; }
+            kaesu hai;
+        }
+        moshi (kind == 22) {
+            moshi (!allow_factory) { kaesu iie; }
+            kaku symbol = publication_binding(env, pass.reassigned, file, node.children[0]);
+            kaku index = signature_of(env, symbol);
+            moshi (index < 0 || env.result.signatures[index].worker_safe[0] == 0) { kaesu iie; }
+            kaku signature = env.result.signatures[index];
+            moshi (signature.fresh_entry[0] == 0) { kaesu iie; }
+            kaku i = 1;
+            aida (i < len(node.children)) {
+                moshi (!publication_shareable(env, own_node_type(env, file, node.children[i]), [])) { kaesu iie; }
+                i = i + 1;
+            }
+            kaesu hai;
+        }
+        kaku symbol = publication_target(env, file, id);
+        moshi (symbol < 0) { kaesu iie; }
+        kaku index = signature_of(env, symbol);
+        moshi (index >= 0) { kaesu env.result.signatures[index].worker_safe[0] == 1; }
+        kaku declaration = env.resolved.symbols[symbol];
+        moshi (!own_is_variable(own_symbol_kind(pass, symbol)) || pass.reassigned[symbol] == 1 || declaration.package_path != env.resolved.package_path) { kaesu iie; }
+        file = declaration.declaration.file_id;
+        kaku binding = node_at(env, file, declaration.declaration.node_id);
+        moshi (parser.node_kind_code(binding.kind) != 14) { kaesu iie; }
+        id = binding.children[len(binding.children) - 1];
+    }
+    kaesu iie;
+}
+
+// Before the literal escapes, the factory may initialize local scalar or aggregate values.
+// Calls, stores and additional closures at this point could publish a second reference.
+waza publication_initializer(env: TypeEnvironment, file: int64, id: int64) -> bool {
+    kaku node = node_at(env, file, id);
+    kaku kind = parser.node_kind_code(node.kind);
+    moshi (kind == 22 || kind == 33 || own_is_transfer(node)) { kaesu iie; }
+    kaku i = 0;
+    aida (i < len(node.children)) {
+        moshi (!publication_initializer(env, file, node.children[i])) { kaesu iie; }
+        i = i + 1;
+    }
+    kaesu hai;
+}
+
+waza publication_factory(env: TypeEnvironment, file: int64, body_id: int64) -> bool {
+    kaku body = node_at(env, file, body_id);
+    moshi (len(body.children) == 0) { kaesu iie; }
+    kaku i = 0;
+    aida (i + 1 < len(body.children)) {
+        kaku binding = node_at(env, file, body.children[i]);
+        moshi (parser.node_kind_code(binding.kind) != 14 || !publication_initializer(env, file, binding.children[len(binding.children) - 1])) { kaesu iie; }
+        i = i + 1;
+    }
+    kaku last = node_at(env, file, body.children[i]);
+    moshi (parser.node_kind_code(last.kind) != 31 || len(last.children) != 1) { kaesu iie; }
+    kaesu parser.node_kind_code(node_at(env, file, last.children[0]).kind) == 33;
+}
+
+// These checked natives borrow their arguments for the call. Every resource result
+// is newly opened (open/open_dir/accept/reactor_open). No Mio heap alias is retained.
+waza publication_native_borrow(env: TypeEnvironment, symbol: int64) -> bool {
+    moshi (symbol < 0) { kaesu iie; }
+    kaku declaration = env.resolved.symbols[symbol];
+    moshi (resolver.symbol_kind_code(declaration.kind) != 12) { kaesu iie; }
+    kaesu declaration.package_path == "mio/sys/socket" || declaration.package_path == "mio/fs/runtime" || declaration.package_path == "mio/os/runtime";
+}
+
+waza publication_unknown_import(env: TypeEnvironment, symbol: int64) -> bool {
+    moshi (symbol < 0) { kaesu iie; }
+    kaku declaration = env.resolved.symbols[symbol];
+    kaku kind = resolver.symbol_kind_code(declaration.kind);
+    moshi (kind != 4 && kind != 5) { kaesu iie; }
+    // Bunko array operations work on their arguments and can link them. Other
+    // imported Mio functions without a local alias summary may also have globals.
+    kaesu declaration.package_path != env.resolved.package_path && declaration.package_path != "kiso/array" && declaration.package_path != "kiso/thread";
+}
+
+waza publication_dynamic_call(pass: OwnPass, node: parser.Node) -> bool {
+    kaku id = node.children[0];
+    kaku target = publication_target(pass.env, pass.file_id, id);
+    moshi (target >= 0) { kaesu iie; }
+    kaku callee = node_at(pass.env, pass.file_id, id);
+    moshi (parser.node_kind_code(callee.kind) == 23) { callee = node_at(pass.env, pass.file_id, callee.children[0]); }
+    // A variant constructor is statically known even if its node has no callable binding.
+    moshi (parser.node_kind_code(callee.kind) == 27 && enum_of(pass.env, binding_of(pass.env, pass.file_id, callee.children[0])) >= 0) { kaesu iie; }
+    kaesu hai;
+}

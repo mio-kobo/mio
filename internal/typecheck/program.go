@@ -65,6 +65,13 @@ func (c *Checker) CheckProgramIncremental(program *ast.Program, keys map[*ast.Fu
 		}
 	}
 
+	// Ownership needs expression types for the entire call graph. Cached body
+	// checks store only success, not those types or the publication effects.
+	thread := programHasThreadRuntime(program)
+	ownership := thread || programUsesTransfer(program)
+	if ownership {
+		cache = nil
+	}
 	for _, stmt := range program.Statements {
 		fn, ok := stmt.(*ast.FunctionStatement)
 		if !ok {
@@ -101,12 +108,13 @@ func (c *Checker) CheckProgramIncremental(program *ast.Program, keys map[*ast.Fu
 		}
 	}
 
-	// yuzuru 所有权转移的流敏感验证（没有 yuzuru 的程序不受任何影响）
-	if errs := c.checkOwnership(program); len(errs) > 0 {
-		if c.lenient {
-			c.errors = append(c.errors, errs...)
-		} else {
-			return stats, errs[0]
+	if ownership {
+		if errs := c.checkOwnership(program, thread); len(errs) > 0 {
+			if c.lenient {
+				c.errors = append(c.errors, errs...)
+			} else {
+				return stats, errs[0]
+			}
 		}
 	}
 

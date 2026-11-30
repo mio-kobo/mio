@@ -34,9 +34,31 @@ func (p *ownershipPass) summaryOf(sym resolver.Symbol) *ownSummary {
 		return summary
 	}
 	fn, ok := p.functions[sym]
+	if ok && nativeBorrow(fn) {
+		result := &ownSummary{}
+		p.summaries[sym] = result
+		return result
+	}
 	if !ok || fn.Native || fn.CSymbol != "" || fn.Body == nil {
 		p.summaries[sym] = nil
 		return nil
+	}
+	// Intrinsics have no type-checked body. Describe which input objects
+	// their native implementation retains; array.clone is shallow.
+	if fn.Intrinsic != "" {
+		var effects *ownSummary
+		switch fn.Intrinsic {
+		case "$array.push", "$array.append_all":
+			effects = &ownSummary{linked: [][]int{{0, 1}}}
+		case "$array.make":
+			effects = &ownSummary{resultParams: map[int]struct{}{1: {}}}
+		case "$array.clone":
+			effects = &ownSummary{resultParams: map[int]struct{}{0: {}}}
+		case "$array.with_capacity", "$array.capacity", "$array.truncate", "$array.reserve", "$data.string_to_bytes", "$data.bytes_to_string", "$data.string_byte_len":
+			effects = &ownSummary{}
+		}
+		p.summaries[sym] = effects
+		return effects
 	}
 	if p.inProgress[sym] {
 		return nil // recursion: no summary, the caller falls back to the conservative rule
@@ -119,8 +141,7 @@ func (r *summaryRecorder) observe(st *ownState, returned []resolver.Symbol) {
 // summarizable is the syntactic part of the proof (see the comment at the top of this file).
 func (p *ownershipPass) summarizable(fn *ast.FunctionStatement) bool {
 	ok := true
-	probe := &ast.Program{Statements: []ast.Statement{fn.Body}}
-	walkAllExpressions(probe, func(e ast.Expression) {
+	walkStatements(fn.Body.Statements, func(e ast.Expression) {
 		if !ok {
 			return
 		}
@@ -134,6 +155,10 @@ func (p *ownershipPass) summarizable(fn *ast.FunctionStatement) bool {
 				}
 			}
 		case *ast.CallExpression:
+			if n.Dynamic {
+				ok = false
+				return
+			}
 			if p.callSummary(n) != nil {
 				return
 			}
@@ -154,6 +179,12 @@ func (p *ownershipPass) summarizable(fn *ast.FunctionStatement) bool {
 				if kind, known := p.c.TypeOf(argument); !known || kind.IsFunction() {
 					ok = false
 				}
+			}
+		}
+	}, func(s ast.Statement) {
+		if a, isAssign := s.(*ast.AssignStatement); isAssign {
+			if sym, bound := p.c.resolver.BindingOf(a.Name); bound && p.isTopVariable(sym) {
+				ok = false
 			}
 		}
 	})
@@ -186,7 +217,7 @@ func (f *ownFunction) applyCall(call *ast.CallExpression, summary *ownSummary, s
 				linked = append(linked, perArgument[index]...)
 			}
 		}
-		f.merge(st, linked)
+		mergeGroups(st, linked)
 	}
 	var result []resolver.Symbol
 	if !f.pass.refBearing(call, resolver.Symbol{}, false) {
@@ -215,6 +246,9 @@ func calleeIdentifier(call *ast.CallExpression) *ast.Identifier {
 // function it could not summarise (it touches a global, creates or calls closures, or recurses), an indirect call, or any call that is given
 // a function value. Package and builtin functions given no function value cannot reach this program's globals.
 func (p *ownershipPass) escapingCall(call *ast.CallExpression) bool {
+	if call.Dynamic {
+		return true
+	}
 	for _, argument := range call.Arguments {
 		if kind, known := p.c.TypeOf(argument); !known || kind.IsFunction() {
 			return true

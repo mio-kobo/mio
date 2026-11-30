@@ -213,3 +213,17 @@ func TestDiagnosticsEnabledFromSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestThreadPublicationDiagnostic(t *testing.T) {
+	root, err := filepath.Abs("../../bunko")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MIO_BUNKO", root)
+	path := filepath.Join(t.TempDir(), "worker.mio")
+	source := "yobu \"kiso/thread\";\nwaza f(c: thread.Channel<[]int64>, x: []int64) -> unit {\n    thread.send(c, x);\n}"
+	d := requireSingleDiagnostic(t, analyze(t, uriFromPath(path), source), "E0705")
+	if d.Range.Start != (Position{2, 19}) {
+		t.Fatalf("unexpected payload range %+v", d.Range)
+	}
+}

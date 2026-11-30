@@ -1,7 +1,10 @@
 package typecheck_test
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"Mio/internal/diagnostic"
@@ -89,5 +92,40 @@ func TestMioTypecheckerOwnershipDifferential(t *testing.T) {
 	}
 	if rejected < 15 {
 		t.Fatalf("the Mio checker rejected only %d programs; the ownership pass is not running", rejected)
+	}
+}
+
+// The Go reference checker reads the same corpus in TestThreadPublication.
+// Check normalized byte offsets as well as the diagnostic, including through package aliases.
+func TestMioThreadPublicationDifferential(t *testing.T) {
+	root := typecheckRoot(t)
+	data, err := os.ReadFile(filepath.Join(root, "tests/threads/testdata/publication.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Name, Source, Code string
+		Offset             int
+	}
+	if err := json.Unmarshal(data, &cases); err != nil {
+		t.Fatal(err)
+	}
+	sources := make([]string, len(cases))
+	for i, c := range cases {
+		sources[i] = c.Source
+	}
+	results, _ := runMioTypecheckWithThread(t, sources, filepath.Join(root, "bunko"))
+	for i, c := range cases {
+		result := results[i]
+		if result.errors == 0 {
+			if c.Code != "" {
+				t.Errorf("%s: accepted, want %s", c.Name, c.Code)
+			}
+			continue
+		}
+		failure := result.errorDetails[0]
+		if failure.code != c.Code || failure.start < 0 || failure.end > len(c.Source) || failure.start >= failure.end || (c.Offset >= 0 && c.Offset != failure.start) {
+			t.Errorf("%s: %s at %d (%s), want %q at %d", c.Name, failure.code, failure.start, failure.detail, c.Code, c.Offset)
+		}
 	}
 }

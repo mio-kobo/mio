@@ -1,12 +1,14 @@
 package bunko
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"Mio/internal/ast"
 	"Mio/internal/lexer"
@@ -425,6 +427,15 @@ func (s *programLoader) load(importPath string, chain []string) (*packageUnit, e
 	defer delete(s.visiting, importPath)
 	loaded, err := s.loader.Load(importPath)
 	if err != nil {
+		// Explicitly registered modules and source packages keep precedence.
+		// Native-only declarations are the fallback when no package exists.
+		if (importPath == "mio/thread/runtime" || importPath == "mio/os/runtime") &&
+			(errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
+			unit := nativeRuntimeDeclarations(importPath)
+			s.loaded[importPath] = unit
+			s.nativeStatements = append(s.nativeStatements, unit.statements...)
+			return unit, nil
+		}
 		return nil, err
 	}
 	program, files, err := parseSources(loaded.Sources)

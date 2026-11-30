@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"Mio/internal/mochi"
 	"Mio/internal/stdlib"
@@ -166,5 +167,30 @@ func TestHostCallIsDenied(t *testing.T) {
 	result := execute(t, Request{Operation: OpExec, Mochi: data})
 	if result.Status != StatusRuntime || result.Stdout != "before\n" || !strings.Contains(result.Error, "host capability is not available") {
 		t.Fatalf("result=%+v", result)
+	}
+}
+
+func TestNativeThreadPublication(t *testing.T) {
+	const runtime = "yobu \"mio/thread/runtime\";\n"
+	invalid := runtime + "kaku graph=[1];\nwaza worker()->int64 {kaesu graph[0];}\nruntime.start(worker);"
+	r := execute(t, Request{Operation: OpCheck, Source: invalid})
+	if r.Status != StatusDiagnostic || len(r.Diagnostics) != 1 || r.Diagnostics[0].Code != "E0705" || r.Diagnostics[0].Line != 4 {
+		t.Fatalf("check: %+v", r)
+	}
+	valid := runtime + "waza worker()->int64 {kaesu 1;} runtime.start(worker);"
+	if checked := execute(t, Request{Operation: OpCheck, Source: valid}); checked.Status != StatusChecked {
+		t.Fatalf("check: %+v", checked)
+	}
+	if built := execute(t, Request{Operation: OpCompile, Source: valid}); built.ExitCode == 0 || len(built.Diagnostics) != 1 || !strings.Contains(built.Error, "unsupported by the reference VM") {
+		t.Fatalf("compile: %+v", built)
+	}
+}
+
+// Native signatures must not take over a host-provided source implementation.
+func TestRuntimeSourceTakesPrecedence(t *testing.T) {
+	library := fstest.MapFS{"mio/os/runtime/runtime.mio": &fstest.MapFile{Data: []byte("koukai waza pid() -> int64 {kaesu 17;}")}}
+	r := Execute(Request{Operation: OpRun, Source: `yobu "mio/os/runtime"; chant(runtime.pid());`}, library)
+	if r.Status != StatusOK || r.Stdout != "17\n" {
+		t.Fatalf("source runtime: %+v", r)
 	}
 }

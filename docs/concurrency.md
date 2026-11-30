@@ -1,9 +1,34 @@
 # Mio 2.2 native concurrency and zero-copy ownership transfer — Phase 0 specification
 
-Status: **design proposal (Phase 0)**; D-1 and D-3 were decided by the project owner (see the box below). Nothing in this document is implemented yet; "exists" below always means a
-statement about the Mio-2.2.0 tree at the time of writing (commit `4f347fd`). Language-design points that are not decided by
-the project owner are marked **DECISION NEEDED** with a recommendation and alternatives; work that does not depend on them
-proceeds.
+## Using threads in 2.2.0
+
+Linux AMD64 and macOS ARM64 implement native threads and Channels. Other AOT targets reject thread programs. `thread.start(entry)` accepts a `() -> int64` and returns a positive join handle or a negative errno. The same publication checks apply to the lower-level `mio/thread/runtime.start`.
+
+`thread.send(channel, yuzuru value)` hands over a managed graph without copying it. Use a tracked local for the operand. Arrays, Maps and records containing them need an explicit transfer. Scalars, strings, immutable records made entirely of shareable values, and Channels created by the library can be shared. Ordinary arguments, assignments and returns retain their existing aliasing semantics. An unrelated transfer elsewhere in the program has no effect on a send.
+
+A failed send returns the same graph in `back`. A successful receive yields the graph in `item`. Test the flag before reading a mutable result. To forward it, bind it to a new local. The old sending variable and any live aliases remain moved on both paths.
+
+```mio
+waza forward(source: thread.Channel<[]int64>, target: thread.Channel<[]int64>) -> int64 {
+    kaku received = thread.receive[[]int64](source);
+    moshi (received.closed) { kaesu 0; }
+    kaku item = received.item;
+    kaku result = thread.send[[]int64](target, yuzuru item);
+    moshi (!result.sent) {
+        kaku returned = result.back;
+        kaesu len(returned);
+    }
+    kaesu 0;
+}
+```
+
+The compiler reports **E0705** at a publication it cannot prove safe, a Channel constructor or storage access outside the implementation, or an unguarded mutable result field. Use `channel_new` or `channel_new_checked`. Channel storage retains a filler while empty. On a successful send or a closed receive the caller can inspect the status without obtaining a mutable reference to that filler.
+
+Workers may capture stable scalar bindings and library Channels. A factory can construct data and return a fresh entry closure that owns it, as in `tests/threads/captures.mio`. Place worker-private mutable allocations inside the worker or such a factory. Pass shared work through a Channel. A worker reaching mutable globals through a helper or calling an unknown function is rejected. Raw pointers and OS resources have no general cross-thread publication guarantee.
+
+## Original proposal at `4f347fd`
+
+The remaining sections preserve the original audit, owner decisions and implementation milestones. Each historical limitation describes the stage in which it was observed.
 
 > **Decisions recorded (project owner):**
 > * **D-1 = Option A, prefix expression.** `yuzuru expr` is an explicit prefix ownership-transfer operator (`thread.send(ch, yuzuru graph);`,
