@@ -4,7 +4,7 @@ Mio 2.2 implements nonblocking IPv4 TCP on all six native targets and provides a
 
 ## 1. Audit
 
-### 1.1 What exists
+### 1.1 What existed at the Phase A audit
 
 | area | state | where |
 |---|---|---|
@@ -67,7 +67,7 @@ Mio 2.2 implements nonblocking IPv4 TCP on all six native targets and provides a
 | Windows AMD64 | Available | Unsupported | Unsupported |
 | Windows ARM64 | Available | Unsupported | Unsupported |
 
-Native CI selects `bunko/kiso/net/tcp_async` on all six targets and runs the Reactor package and integration driver on Linux and Darwin. `bunko/kiso/reactor/threaded` is a Linux AMD64 test. A cross-built image needs execution evidence on its target for native validation. [Native test registry](../scripts/ci/native_platforms.py) · [Parity evidence](parity/README.md)
+Native CI selects `bunko/kiso/net/tcp_async` on all six targets and runs the Reactor package and integration driver on Linux and Darwin. `bunko/kiso/reactor/threaded` verifies cross-thread readiness and repeated public wake calls on Linux AMD64 and macOS ARM64. A cross-built image needs execution evidence on its target for native validation. [Native test registry](../scripts/ci/native_platforms.py) · [Parity evidence](parity/README.md)
 
 On both primary platforms, a join on an invalid, stale, concurrently claimed or self handle reports `-22`. `thread.join_checked` distinguishes an error from a worker result of `-22`. On macOS ARM64 the Channel control-block pool has a cumulative limit of 16,384 allocations per process. Use `thread.channel_new_checked` to handle `-12` after exhaustion. Existing channels remain usable. Closing or destroying a channel leaves its control block reserved until process exit.
 
