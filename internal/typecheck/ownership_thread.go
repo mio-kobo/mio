@@ -46,11 +46,16 @@ func (p *ownershipPass) binding(e ast.Expression) (resolver.Symbol, bool) {
 // Stable package names are assigned by the Bunko loader before resolution.
 // Immutable local function aliases preserve that target. Other uses of a
 // publication function as a value must not erase its checking obligation.
-func (p *ownershipPass) targetName(e ast.Expression) string {
+func (p *ownershipPass) targetBinding(e ast.Expression) (resolver.Symbol, bool) {
 	sym, ok := p.binding(e)
 	for ok && sym.Kind == resolver.SymbolVariable && !p.assigned[sym] {
 		sym, ok = p.binding(p.initial[sym])
 	}
+	return sym, ok
+}
+
+func (p *ownershipPass) targetName(e ast.Expression) string {
+	sym, ok := p.targetBinding(e)
 	if ok && sym.Kind == resolver.SymbolFunction {
 		return sym.Name
 	}
@@ -279,7 +284,7 @@ func (p *ownershipPass) safeEntry(entry ast.Expression) bool {
 			if !allowFactory {
 				return false
 			}
-			sym, _ := p.binding(n.Function)
+			sym, _ := p.targetBinding(n.Function)
 			fn := p.functions[sym]
 			if fn == nil {
 				return false
@@ -413,14 +418,15 @@ func (p *ownershipPass) workerBody(body *ast.BlockStatement, params []*ast.Ident
 			if n.EnumType != "" || n.MapCreate {
 				return
 			}
-			sym, ok := p.binding(n.Function)
-			if ok && sym.Kind == resolver.SymbolBuiltin {
-				return
-			}
+			sym, _ := p.binding(n.Function)
 			if owned[sym] && !p.assigned[sym] {
 				if _, local := p.initial[sym].(*ast.FunctionLiteral); local {
 					return
 				}
+			}
+			sym, ok := p.targetBinding(n.Function)
+			if ok && sym.Kind == resolver.SymbolBuiltin {
+				return
 			}
 			fn := p.functions[sym]
 			if fn == nil || !p.workerFunction(fn, visited) {
