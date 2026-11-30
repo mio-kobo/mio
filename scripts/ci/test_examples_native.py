@@ -71,8 +71,9 @@ class DriverTest(unittest.TestCase):
         ffi = examples.FFI_LINUX
         memory = examples.FFI_MEMORY
         with patch.object(examples, "tcp_exclusion", side_effect=lambda target: "no Winsock" if target == "windows-amd64" else None):
-            self.assertEqual(set(examples.exclusions("windows-amd64")), {*examples.TCP, ffi, memory})
+            self.assertEqual(set(examples.exclusions("windows-amd64")), {*examples.TCP, examples.TELEMETRY, ffi, memory})
             self.assertEqual(examples.exclusions("windows-amd64")[examples.TCP[0]], "no Winsock")
+            self.assertEqual(examples.exclusions("windows-amd64")[examples.TELEMETRY], "no Winsock")
             self.assertEqual(set(examples.exclusions("darwin-arm64")), {examples.PE_EXECUTION, ffi, memory})
             self.assertEqual(set(examples.exclusions("linux-amd64")), {examples.PE_EXECUTION})
         with patch.object(examples, "tcp_exclusion", return_value=None):
