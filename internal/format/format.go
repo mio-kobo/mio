@@ -94,12 +94,14 @@ func formatOnce(src []byte) ([]byte, error) {
 		bom, text = utf8BOM, text[len(utf8BOM):]
 	}
 	eol := "\n"
-	if strings.Contains(text, "\r\n") {
+	for i := 0; i < len(text); i++ {
+		if text[i] != '\r' {
+			continue
+		}
+		if i+1 == len(text) || text[i+1] != '\n' {
+			return nil, errors.New("bare carriage return in source")
+		}
 		eol = "\r\n"
-	}
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	if strings.Contains(text, "\r") {
-		return nil, errors.New("bare carriage return in source")
 	}
 	// The source must be a valid program; formatting never "fixes" errors.
 	if _, err := parser.New(lexer.New(text, token.CurrentVersion)).ParseProgram(); err != nil {
@@ -109,8 +111,7 @@ func formatOnce(src []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var b builder
-	b.eol = "\n"
+	b := builder{eol: eol}
 	depth := 0
 	for i, p := range pieces {
 		comments, err := splitGap(p.gap)
@@ -166,11 +167,7 @@ func formatOnce(src []byte) ([]byte, error) {
 			}
 		}
 	}
-	out := b.finish()
-	if eol != "\n" {
-		out = strings.ReplaceAll(out, "\n", eol)
-	}
-	return []byte(bom + out), nil
+	return []byte(bom + b.finish()), nil
 }
 
 // ---- gap handling ----
@@ -189,7 +186,10 @@ func splitGap(gap string) ([]gapComment, error) {
 	i := 0
 	for i < len(gap) {
 		switch {
-		case gap[i] == '\n':
+		case gap[i] == '\n' || gap[i] == '\r' && i+1 < len(gap) && gap[i+1] == '\n':
+			if gap[i] == '\r' {
+				i++
+			}
 			newlines++
 			blanks = 0
 			i++
@@ -197,7 +197,7 @@ func splitGap(gap string) ([]gapComment, error) {
 			blanks++
 			i++
 		case strings.HasPrefix(gap[i:], "//"):
-			end := strings.IndexByte(gap[i:], '\n')
+			end := strings.IndexAny(gap[i:], "\r\n")
 			if end < 0 {
 				end = len(gap) - i
 			}
@@ -318,22 +318,20 @@ func (b *builder) ownLineComment(newlinesBefore, level int, text string, started
 }
 
 func (b *builder) finish() string {
-	s := b.sb.String()
-	s = strings.TrimRight(s, "\n")
-	if s == "" {
-		return ""
+	if b.lineHasText {
+		b.sb.WriteString(b.eol)
 	}
-	return s + b.eol
+	return b.sb.String()
 }
 
 // ---- verification ----
 
 func verify(src, out []byte) error {
-	a, err := tokenize(strings.TrimPrefix(strings.ReplaceAll(string(src), "\r\n", "\n"), utf8BOM))
+	a, err := tokenize(strings.TrimPrefix(string(src), utf8BOM))
 	if err != nil {
 		return err
 	}
-	b, err := tokenize(strings.TrimPrefix(strings.ReplaceAll(string(out), "\r\n", "\n"), utf8BOM))
+	b, err := tokenize(strings.TrimPrefix(string(out), utf8BOM))
 	if err != nil {
 		return fmt.Errorf("internal formatter error: output does not lex: %w", err)
 	}
