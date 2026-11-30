@@ -820,10 +820,13 @@ exit "$result"
             self.assertEqual(native.summary(args), 1)  # windows-amd64 is missing: NOT_RUN, never PASS
             report = native.Report("windows-amd64", reports / "native-report-windows-amd64")
             report.check("x", "PASS", "native")
+            report.check("reference", "PASS", "reference-vm")
             report.check("mio-test", "NOT_APPLICABLE", "native", "no spawn", required=False)
             self.assertEqual(native.summary(args), 0)
             summary_text = (Path(args.output) / "native-summary.md").read_text()
             self.assertIn("optional checks", summary_text)
+            self.assertIn("| windows-amd64 | reference-vm | PASS 1 |", summary_text)
+            self.assertIn("| windows-amd64 | native | NOT_APPLICABLE 1, PASS 1 |", summary_text)
             self.assertIn("NOT_APPLICABLE (native, optional)", summary_text)
             args.run_examples = True
             self.assertEqual(native.summary(args), 1)  # examples were required but absent

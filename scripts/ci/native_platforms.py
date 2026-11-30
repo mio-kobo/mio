@@ -1904,6 +1904,7 @@ def select_reports(args):
 
 def summary(args):
     rows, overall, combined = [], "PASS", {}
+    engine_rows = []
     found = {}
     for path in sorted(Path(args.reports).rglob("report.json")):
         try:
@@ -1936,9 +1937,15 @@ def summary(args):
         if status != "PASS":
             overall = "FAIL"
         counts = {True: {}, False: {}}
+        engines = {}
         for item in data["checks"]:
             group = counts[item["required"]]
             group[item["status"]] = group.get(item["status"], 0) + 1
+            engine = engines.setdefault(item["engine"], {})
+            engine[item["status"]] = engine.get(item["status"], 0) + 1
+        for engine, statuses in sorted(engines.items()):
+            totals = ", ".join(f"{key} {value}" for key, value in sorted(statuses.items()))
+            engine_rows.append(f"| {target} | {engine} | {totals} |")
         required, optional = (", ".join(f"{key} {value}" for key, value in sorted(group.items())) or "—"
                               for group in counts.values())
         rows.append(f"| {target} | {status} | {required} | {optional} | {data['seed']['status']} |")
@@ -1951,7 +1958,8 @@ def summary(args):
     text = ["## Native verification: %s" % overall, "",
             "Stage A is go-hosted (Go reference VM runs the pure-Mio Linux lowering); the trusted Native V21 Seed is "
             "NOT_RUN. Native execution, builds and static PE checks are recorded separately.", "",
-            "| target | required gate | required checks | optional checks | seed |", "|---|---|---|---|---|", *rows, ""]
+            "| target | required gate | required checks | optional checks | seed |", "|---|---|---|---|---|", *rows, "",
+            "| target | verification engine | recorded outcomes |", "|---|---|---|", *engine_rows, ""]
     text.extend(f"- Native {name} job: {result}" for name, result in jobs.items() if result != "success")
     for target, data in combined.items():
         for item in data.get("checks", []):
