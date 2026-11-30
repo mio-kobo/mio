@@ -872,6 +872,27 @@ exit "$result"
 class ThreadBenchmarkEvidenceTests(unittest.TestCase):
     complete = "start_join,1,20000\nfan_join,1,6400\npingpong,1,20000\nmpmc,1,400000\nalloc_1,1,2000000\nalloc_2,1,4000000\nalloc_4,1,8000000\n"
 
+    def test_phase_comparison_reads_legacy_runs_and_fails_on_incomplete_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.json"
+            self.assertEqual(native.phase_comparison(path, ["alloc_4"], 1, 0)[0], "INCOMPLETE")
+            candidate = dict(status="COMPLETE", runs=[dict(status="COMPLETE", wall_s=3, timed_out=False)])
+            baseline = dict(status="PARTIAL", runs=[dict(status="PARTIAL", wall_s=120.05, timed_out=True)])
+            entry = dict(budget_s=120, contenders=dict(candidate=candidate, baseline=baseline))
+            def check(code):
+                path.write_text(json.dumps(dict(phases=dict(alloc_4=entry))))
+                return native.phase_comparison(path, ["alloc_4"], 1, code)
+            status, detail, evidence = check(1)
+            self.assertEqual((status, evidence["incomplete_phases"]), ("INCOMPLETE", {"candidate": [], "baseline": ["alloc_4"]}))
+            self.assertIn("1 censored at 120s", detail)
+            baseline["status"] = "COMPLETE"
+            self.assertEqual(check(0)[0], "INCOMPLETE")
+            entry["contenders"]["baseline"] = candidate
+            self.assertEqual(check(0)[0], "COMPLETE")
+            self.assertEqual(check(1)[0], "INCOMPLETE")
+            del entry["contenders"]["candidate"]
+            self.assertEqual(check(0)[0], "INCOMPLETE")
+
     def test_censored_times_are_observations_only(self):
         def sample(status, wall):
             return dict(status=status, timed_out=status == "PARTIAL", wall_s=wall, user_s=1, system_s=0.1)

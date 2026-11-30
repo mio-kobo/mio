@@ -997,6 +997,36 @@ def prepare_darwin_baseline(report, cli, work, baseline_sha=BASELINE_SHA, repo_r
     return result
 
 
+def phase_comparison(path, phases, repeat, code):
+    lines = []
+    incomplete = {"candidate": [], "baseline": []}
+    try:
+        data = json.loads(path.read_text())
+        for phase in phases:
+            entry = data["phases"][phase]
+            for label in incomplete:
+                contender = entry["contenders"][label]
+                status = contender["status"]
+                runs = contender.get("runs") or []
+                timeouts = sum(r["timed_out"] for r in runs)
+                completed = [r["wall_s"] for r in runs if r["status"] == "COMPLETE" and not r["timed_out"]]
+                if phase != "mpmc_probe" and (status != "COMPLETE" or len(completed) != repeat or len(runs) != repeat):
+                    incomplete[label].append(phase)
+                lines.append(f"{phase}/{label}={status} completed wall(s) {completed}, "
+                             f"{timeouts} censored at {entry['budget_s']}s")
+        comparison = "COMPLETE" if code == 0 and not any(incomplete.values()) else "INCOMPLETE"
+        evidence = dict(comparison=comparison, incomplete_phases=incomplete)
+        detail = " | ".join([comparison] + [
+            f"{label}: incomplete {', '.join(missing)}" if missing else f"{label}: complete"
+            for label, missing in incomplete.items()
+        ] + lines)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as problem:
+        comparison = "INCOMPLETE"
+        evidence = dict(comparison=comparison)
+        detail = f"invalid or incomplete benchmark report: {problem}"
+    return comparison, detail, evidence
+
+
 def darwin_thread_phases(report, cli, work):
     """Evidence only (non-required): every benchmark phase of benchmarks/threads/efficiency.mio built and run as its own process with its own budget
     (scripts/ci/thread_bench.py), plus the 10 s mpmc_probe that reports per-worker counts. Unlike darwin-thread-bench, an unfinished mpmc cannot hide
@@ -1008,7 +1038,8 @@ def darwin_thread_phases(report, cli, work):
     # reports, raw stdout/stderr of every run (failed and timed-out ones too), samples and symbol maps.
     phases = ["start_join", "fan_join", "pingpong", "alloc_1", "alloc_2", "alloc_4", "alloc_s1", "alloc_s4", "mpmc_probe", "mpmc_long"]
     phases_dir = report.logs / "thread-phases"
-    argv = [sys.executable, ROOT / "scripts/ci/thread_bench.py", "--mio", str(cli), "--target", "darwin-arm64", "--repeat", "4", "--budget", "120",
+    repeat = 4
+    argv = [sys.executable, ROOT / "scripts/ci/thread_bench.py", "--mio", str(cli), "--target", "darwin-arm64", "--repeat", str(repeat), "--budget", "120",
             "--sample-after", "25", "--symbols", "--output", str(phases_dir)]
     baseline = prepare_darwin_baseline(report, cli, work, BASELINE_SHA)
     report.check("darwin-thread-phases-baseline", "PASS" if baseline["ok"] else "FAIL", "native",
@@ -1027,32 +1058,7 @@ def darwin_thread_phases(report, cli, work):
     for phase in phases:
         argv += ["--phase", phase]
     code, out, err, seconds = run(report, "darwin-thread-phases-run", argv, timeout=6600)
-    lines = []
-    incomplete = {"candidate": [], "baseline": []}
-    try:
-        data = json.loads((phases_dir / "report.json").read_text())
-        for phase in phases:
-            entry = data["phases"][phase]
-            for label in incomplete:
-                contender = entry["contenders"][label]
-                status = contender["status"]
-                runs = contender.get("runs") or []
-                timeouts = sum(bool(r.get("timed_out")) for r in runs)
-                if phase != "mpmc_probe" and (status != "COMPLETE" or len(runs) != 4):
-                    incomplete[label].append(phase)
-                completed = [r["wall_s"] for r in runs if r["status"] == "COMPLETE"]
-                lines.append(f"{phase}/{label}={status} completed wall(s) {completed}, "
-                             f"{timeouts} censored at {entry['budget_s']}s")
-        comparison = "COMPLETE" if code == 0 and not any(incomplete.values()) else "INCOMPLETE"
-        evidence = dict(comparison=comparison, incomplete_phases=incomplete)
-        detail = " | ".join([comparison] + [
-            f"{label}: incomplete {', '.join(missing)}" if missing else f"{label}: complete"
-            for label, missing in incomplete.items()
-        ] + lines)
-    except (OSError, ValueError, KeyError, TypeError) as problem:
-        comparison = "INCOMPLETE"
-        evidence = dict(comparison=comparison)
-        detail = f"invalid or incomplete benchmark report: {problem}"
+    comparison, detail, evidence = phase_comparison(phases_dir / "report.json", phases, repeat, code)
     report.check("darwin-thread-phases", "PASS" if comparison == "COMPLETE" else "FAIL",
                  "native", detail[:9000], required=False, **evidence)
     darwin_thread_start_repeat(report, cli, Path(work) / "start-repeat", base_cli)
