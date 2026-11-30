@@ -822,6 +822,9 @@ exit "$result"
             report.check("x", "PASS", "native")
             report.check("mio-test", "NOT_APPLICABLE", "native", "no spawn", required=False)
             self.assertEqual(native.summary(args), 0)
+            summary_text = (Path(args.output) / "native-summary.md").read_text()
+            self.assertIn("optional checks", summary_text)
+            self.assertIn("NOT_APPLICABLE (native, optional)", summary_text)
             args.run_examples = True
             self.assertEqual(native.summary(args), 1)  # examples were required but absent
             args.run_examples = False
@@ -868,6 +871,18 @@ exit "$result"
 
 class ThreadBenchmarkEvidenceTests(unittest.TestCase):
     complete = "start_join,1,20000\nfan_join,1,6400\npingpong,1,20000\nmpmc,1,400000\nalloc_1,1,2000000\nalloc_2,1,4000000\nalloc_4,1,8000000\n"
+
+    def test_censored_times_are_observations_only(self):
+        def sample(status, wall):
+            return dict(status=status, timed_out=status == "PARTIAL", wall_s=wall, user_s=1, system_s=0.1)
+        runs = [sample("COMPLETE", 3), sample("PARTIAL", 120.04), sample("FAIL", 1)]
+        result = thread_bench.completion_statistics(runs, 120)
+        self.assertEqual(result["completed_wall_s"]["values"], [3])
+        self.assertEqual(result["wall_s"]["values"], [3, 120.04, 1])
+        self.assertEqual((result["timeout_count"], result["failed_count"], result["completed_count"]), (1, 1, 1))
+        result = thread_bench.completion_statistics(runs[1:], 120)
+        self.assertEqual(result["completed_wall_s"], {})
+        self.assertEqual(result["timeout_lower_bound_s"], 120)
 
     def status(self, code, output):
         class Evidence:

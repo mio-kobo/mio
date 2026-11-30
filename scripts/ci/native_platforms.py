@@ -1028,18 +1028,33 @@ def darwin_thread_phases(report, cli, work):
         argv += ["--phase", phase]
     code, out, err, seconds = run(report, "darwin-thread-phases-run", argv, timeout=6600)
     lines = []
+    incomplete = {"candidate": [], "baseline": []}
     try:
         data = json.loads((phases_dir / "report.json").read_text())
-        for phase, entry in data["phases"].items():
-            for label, contender in entry["contenders"].items():
+        for phase in phases:
+            entry = data["phases"][phase]
+            for label in incomplete:
+                contender = entry["contenders"][label]
+                status = contender["status"]
                 runs = contender.get("runs") or []
-                # A run cut off at the budget is a censored observation: its wall time is a lower bound (">"), never an exact duration.
-                lines.append("%s/%s=%s wall%s cpu%s" % (phase, label[:4], contender.get("status"),
-                             [(">%s(censored)" if r.get("status") == "PARTIAL" else "%s") % r.get("wall_s") for r in runs],
-                             [round(r.get("user_s", 0) + r.get("system_s", 0), 1) for r in runs]))
-    except (OSError, ValueError, KeyError) as problem:
-        lines.append("no report: %s" % problem)
-    report.check("darwin-thread-phases", "PASS" if code == 0 else "FAIL", "native", " | ".join(lines)[:9000], required=False)
+                timeouts = sum(bool(r.get("timed_out")) for r in runs)
+                if phase != "mpmc_probe" and (status != "COMPLETE" or len(runs) != 4):
+                    incomplete[label].append(phase)
+                completed = [r["wall_s"] for r in runs if r["status"] == "COMPLETE"]
+                lines.append(f"{phase}/{label}={status} completed wall(s) {completed}, "
+                             f"{timeouts} censored at {entry['budget_s']}s")
+        comparison = "COMPLETE" if code == 0 and not any(incomplete.values()) else "INCOMPLETE"
+        evidence = dict(comparison=comparison, incomplete_phases=incomplete)
+        detail = " | ".join([comparison] + [
+            f"{label}: incomplete {', '.join(missing)}" if missing else f"{label}: complete"
+            for label, missing in incomplete.items()
+        ] + lines)
+    except (OSError, ValueError, KeyError, TypeError) as problem:
+        comparison = "INCOMPLETE"
+        evidence = dict(comparison=comparison)
+        detail = f"invalid or incomplete benchmark report: {problem}"
+    report.check("darwin-thread-phases", "PASS" if comparison == "COMPLETE" else "FAIL",
+                 "native", detail[:9000], required=False, **evidence)
     darwin_thread_start_repeat(report, cli, Path(work) / "start-repeat", base_cli)
     darwin_pthread_burst(report, Path(work) / "pthread-burst")
 
@@ -1891,7 +1906,7 @@ def summary(args):
         path = found.get(target)
         if path is None:
             overall = "FAIL"
-            rows.append("| %s | NOT_RUN | report missing (job failed before writing it or was not scheduled) | NOT_RUN |" % target)
+            rows.append("| %s | NOT_RUN | report missing | — | NOT_RUN |" % target)
             combined[target] = dict(status="NOT_RUN")
             continue
         data = json.loads(path.read_text())
@@ -1910,11 +1925,13 @@ def summary(args):
         data["status"] = status
         if status != "PASS":
             overall = "FAIL"
-        counts = {}
+        counts = {True: {}, False: {}}
         for item in data["checks"]:
-            counts[item["status"]] = counts.get(item["status"], 0) + 1
-        rows.append("| %s | %s | %s | %s |" % (target, status,
-                    ", ".join("%s %d" % kv for kv in sorted(counts.items())), data["seed"]["status"]))
+            group = counts[item["required"]]
+            group[item["status"]] = group.get(item["status"], 0) + 1
+        required, optional = (", ".join(f"{key} {value}" for key, value in sorted(group.items())) or "—"
+                              for group in counts.values())
+        rows.append(f"| {target} | {status} | {required} | {optional} | {data['seed']['status']} |")
     jobs = {name: result for name, variable in (("linux", "NATIVE_LINUX_JOB_RESULT"), ("follower", "NATIVE_FOLLOWER_JOB_RESULT"),
                                    ("linux-arm64", "NATIVE_LINUX_ARM64_JOB_RESULT"), ("darwin-amd64", "NATIVE_DARWIN_AMD64_JOB_RESULT"),
                                    ("windows-arm64", "NATIVE_WINDOWS_ARM64_JOB_RESULT"))
@@ -1924,12 +1941,12 @@ def summary(args):
     text = ["## Native verification: %s" % overall, "",
             "Stage A is go-hosted (Go reference VM runs the pure-Mio Linux lowering); the trusted Native V21 Seed is "
             "NOT_RUN. Native execution, builds and static PE checks are recorded separately.", "",
-            "| target | status | checks | seed |", "|---|---|---|---|", *rows, ""]
+            "| target | required gate | required checks | optional checks | seed |", "|---|---|---|---|---|", *rows, ""]
     text.extend(f"- Native {name} job: {result}" for name, result in jobs.items() if result != "success")
     for target, data in combined.items():
         for item in data.get("checks", []):
             if item["status"] != "PASS":
-                text.append("- %s `%s` %s (%s): %s" % (target, item["name"], item["status"], item["engine"], item["reason"]))
+                text.append("- %s `%s` %s (%s, %s): %s" % (target, item["name"], item["status"], item["engine"], "required" if item["required"] else "optional", item["reason"]))
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     (output / "native-summary.json").write_text(json.dumps(dict(status=overall, jobs=jobs, targets=combined), indent=2) + "\n")
