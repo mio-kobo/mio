@@ -304,6 +304,8 @@ func TestMioResolverErrorDifferential(t *testing.T) {
 		"kaku value = 0; kaesu;",
 		"waza bad() -> unit { nukeru; }",
 		"waza bad() -> unit { tsuzuku; }",
+		"waza bad() -> unit { aida (hai) { kaku callback = waza () -> unit { nukeru; }; nukeru; } }",
+		"waza bad() -> unit { aida (hai) { kaku callback = waza () -> unit { tsuzuku; }; nukeru; } }",
 	}
 	actual := runMioResolver(t, sources)
 	for index, source := range sources {
