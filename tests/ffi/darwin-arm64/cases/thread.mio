@@ -1,17 +1,33 @@
 yobu "kiso/thread";
+
 waza pid() -> int32 = c "getpid";
 waza sleep_us(us: uint32) -> int32 = c "usleep";
-waza worker() -> int64 {
+
+waza allocate(gate: thread.Channel<int64>) -> int64 {
+    thread.receive[int64](gate);
+    kaku sum = 0;
+    kaku i = 0;
+    aida (i < 64) {
+        kaku values = [i, i + 1];
+        sum = sum + values[0];
+        i = i + 1;
+    }
+    kaesu sum;
+}
+
+// A fixed C declaration has no inferred cross-thread effects. Call it on the
+// owner and retain a live heap root across the blocking C ABI transition.
+waza exercise() -> bool {
+    kaku gate = thread.channel_new[int64](1, 0);
+    kaku handle = thread.start(waza () -> int64 { kaesu allocate(gate); });
+    moshi (handle <= 0) { thread.destroy[int64](gate); kaesu iie; }
     kaku values = [1234, 5678];
-    moshi (sleep_us(10000) != int32(0)) { kaesu -1; }
-    kaesu values[0] + int64(pid());
+    kaku before = pid();
+    kaku sent = thread.send[int64](gate, 1);
+    kaku slept = sleep_us(10000);
+    kaku sum = thread.join(handle);
+    thread.destroy[int64](gate);
+    kaesu sent.sent && slept == int32(0) && pid() == before && values[0] == 1234 && values[1] == 5678 && sum == 2016;
 }
-kaku handle = thread.start(worker);
-kaku sum = 0;
-kaku i = 0;
-aida (i < 64) {
-    kaku values = [i, i + 1];
-    sum = sum + values[0];
-    i = i + 1;
-}
-chant(thread.join(handle) == 1234 + int64(pid()) && sum == 2016);
+
+chant(exercise());
