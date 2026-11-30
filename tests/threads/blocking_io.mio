@@ -1,0 +1,50 @@
+// The driver holds the worker in a kernel wait until the allocating mutator prints its checksum.
+yobu "kiso/thread";
+yobu "kiso/fs";
+yobu "kiso/os";
+yobu "kiso/array";
+
+waza endpoint(writing: bool) -> fs.FileResult {
+    moshi (writing) { kaesu fs.open_write("/dev/stderr"); }
+    kaesu fs.open_read("/dev/stdin");
+}
+
+waza worker(mode: string, ready: thread.Channel<int64>) -> int64 {
+    moshi (mode == "read" || mode == "write") {
+        kaku writing = mode == "write";
+        kaku opened = endpoint(writing);
+        kaku file = opened.file;
+        moshi (file == mu) { thread.close[int64](ready); kaesu -1; }
+        kaku bytes = array.make[uint8](1048576, uint8(77));
+        thread.send[int64](ready, 1);
+        kaku result = 0;
+        moshi (writing) {
+            kaku out = fs.write(file, bytes, 0, len(bytes));
+            moshi (out.error == mu) { result = out.count; }
+        } sore {
+            kaku got = fs.read(file, bytes, 0, 1);
+            moshi (got.count == 1 && got.error == mu) { result = int64(bytes[0]); }
+        }
+        fs.close(file);
+        kaesu result;
+    }
+    thread.send[int64](ready, 1);
+    moshi (mode == "poll") { kaesu os.stdin_wait(-1); }
+    kaesu os.spawn("/bin/sh", ["sh", "-c", "read answer"]);
+}
+
+waza run(mode: string) -> unit {
+    kaku ready = thread.channel_new[int64](1, 0);
+    kaku handle = thread.start(waza () -> int64 { kaesu worker(mode, ready); });
+    moshi (handle <= 0 || thread.receive[int64](ready).closed) { os.exit(1); }
+    kaku count = 0;
+    aida (count < 20000) {
+        kaku junk = array.make[int64](512, count);
+        count = junk[511] + 1;
+    }
+    chant(count);
+    chant(thread.join(handle));
+    thread.destroy[int64](ready);
+}
+
+run(os.arguments()[1]);

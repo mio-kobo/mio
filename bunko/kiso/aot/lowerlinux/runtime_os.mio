@@ -138,11 +138,14 @@ waza emit_os_runtime(code: x86_64.Assembler) -> unit {
     // struct pollfd: fd=0 (low int32), events=POLLIN (next int16).
     x86_64.mov_ri(code, x86_64.rax, 4294967296);
     x86_64.mov_store(code, x86_64.rsp, 0, x86_64.rax);
-    x86_64.mov_rr(code, x86_64.rdx, x86_64.rdi);
+    x86_64.mov_store(code, x86_64.rsp, 8, x86_64.rdi);
+    blocking_enter(code, iie, 0, 0);
+    x86_64.mov_load(code, x86_64.rdx, x86_64.rsp, 8);
     x86_64.mov_rr(code, x86_64.rdi, x86_64.rsp);
     x86_64.mov_ri(code, x86_64.rsi, 1);
     x86_64.mov_eax_imm(code, 7);
     x86_64.syscall(code);
+    blocking_leave(code);
     x86_64.add_ri(code, x86_64.rsp, 16);
     x86_64.ret(code);
     x86_64.label(code, "rt.os_stdin_wait.invalid");
@@ -458,12 +461,15 @@ waza emit_os_spawn(code: x86_64.Assembler) -> unit {
     x86_64.jcc(code, x86_64.cc_e, "rt.os_spawn.child");
     x86_64.add_ri(code, x86_64.rsp, 24);
     x86_64.sub_ri(code, x86_64.rsp, 16);
-    x86_64.mov_rr(code, x86_64.rdi, x86_64.rax);
+    x86_64.mov_store(code, x86_64.rsp, 8, x86_64.rax);
+    blocking_enter(code, iie, 0, 0);
+    x86_64.mov_load(code, x86_64.rdi, x86_64.rsp, 8);
     x86_64.mov_rr(code, x86_64.rsi, x86_64.rsp);
     x86_64.mov_ri(code, x86_64.rdx, 0);
     x86_64.mov_ri(code, x86_64.r10, 0);
     x86_64.mov_eax_imm(code, 61);
     x86_64.syscall(code);
+    blocking_leave(code);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_l, "rt.os_spawn.wait_failed");
     x86_64.mov_load(code, x86_64.rax, x86_64.rsp, 0);
@@ -571,12 +577,14 @@ waza emit_os_spawn_test(code: x86_64.Assembler) -> unit {
     // parent: wait for the child, retrying when interrupted
     x86_64.mov_store(code, x86_64.rbp, -64, x86_64.rax);
     x86_64.label(code, "rt.os_spawn_test.wait");
+    blocking_enter(code, hai, 0, 0);
     x86_64.mov_load(code, x86_64.rdi, x86_64.rbp, -64);
     x86_64.lea(code, x86_64.rsi, x86_64.rbp, -72);
     x86_64.mov_ri(code, x86_64.rdx, 0);
     x86_64.mov_ri(code, x86_64.r10, 0);
     x86_64.mov_eax_imm(code, 61);
     x86_64.syscall(code);
+    blocking_leave(code);
     x86_64.cmp_ri(code, x86_64.rax, -4);
     x86_64.jcc(code, x86_64.cc_e, "rt.os_spawn_test.wait");
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
