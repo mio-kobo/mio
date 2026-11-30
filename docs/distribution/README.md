@@ -56,7 +56,10 @@ release ID, asset ID, asset name and SHA-256.
 * `native-v21` is the reviewed seed for the v2.1.x maintenance line
   (`2.1.1 <= version < 2.2.0`).
 * `gf4` is retained only for the historical v2.1.0 evidence format.
-* A future minor or major line (for example 2.2.0 or 3.0.0) has no profile until
+* Mio 2.2.0 has a separate reviewed `native-v21` entry. List the registered ranges with
+  `python3 scripts/distribution/bootstrap.py --list` or select a stable release with
+  `--version 2.2.0`. The two options are mutually exclusive.
+* Later releases (including 2.2.1 and 3.0.0) have no profile until
   a maintainer registers one. The workflow then fails closed with an actionable
   error instead of trusting an unverified binary. Registering a new profile
   requires adding the immutable seed pins and a reviewed version range; it is a
@@ -74,7 +77,7 @@ the seed-derived hashes to its own native B/C/D before writing an archive.
 
 ## Core and Full distribution
 
-Every release target produces two native variants:
+The stable packaging targets are `darwin-arm64`, `linux-amd64` and `windows-amd64`. Each produces two native variants:
 
 * **Core**: the native Mio compiler without embedded Bunko. `kiso/` imports need
   an external Bunko tree supplied with `--bunko-root`, `MIO_BUNKO` or an

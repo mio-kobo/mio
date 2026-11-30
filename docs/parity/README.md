@@ -2,7 +2,7 @@
 
 Generated from `docs/parity/matrix.json` by `scripts/ci/parity_matrix.py render`; do not edit by hand.
 
-Evidence: https://github.com/mio-kobo/mio/actions/runs/42969371443, head `d265bb0`. PR #72 head after merging Mio-2.2.0; Mio-2.2.0 at 94316df additionally contains the async session's reactor (#75): its CI evidence is its own PR run; darwin-arm64 groups I, J and K cite their own run 43166577034 (PR #92 head c5b3b54, macos-15)
+Evidence: https://github.com/mio-kobo/mio/actions/runs/42969371443, head `d265bb0`. PR #72 head after merging Mio-2.2.0; Mio-2.2.0 at 94316df additionally contains the async session's reactor (#75): its CI evidence is its own PR run; darwin-arm64 groups I, J and K cite their own run 43166577034 (PR #92 head c5b3b54, macos-15). Group D covers compiler variants. Stable archives ship for darwin-arm64, linux-amd64 and windows-amd64.
 
 Only **VALIDATED_BY_CI** counts toward parity (native execution on that platform). UNSUPPORTED, NOT_RUN, IN_PROGRESS and BLOCKED never do.
 
@@ -11,7 +11,7 @@ Only **VALIDATED_BY_CI** counts toward parity (native execution on that platform
 | A native compiler build | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
 | B native CLI | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
 | C self-hosting fixed point | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
-| D Full and Core distributions | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
+| D Full and Core compiler validation | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
 | E runtime ABI | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
 | F GC correctness | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
 | G memory management and root tracking | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |

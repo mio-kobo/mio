@@ -1,6 +1,12 @@
 # Mio 2.2.0 stabilization ledger
 
-Base commit for every entry: `dcae4c111101f6af95d48c08d1510433475ae762` (origin/Mio-2.2.0, 2026-11-12).
+## Status at `86d3e4a759b8`
+
+Linux AMD64 socket and Reactor waits publish their roots across blocking calls (`14f1fa8`, `socket_gc_progress`). Native formatting and LSP rename are present (`8bef70f`, `f09ef37`). Channel allocation failure is reported by `channel_new_checked` (`57aa911`). The 2.2.0 bootstrap profile selects native-v21. The six-platform native run at this revision passed all required checks. Its optional Darwin thread phase comparison failed. [Native run and reports](https://github.com/mio-kobo/mio/actions/runs/46159941414)
+
+## Original audit
+
+Base commit for the following historical entries: `dcae4c111101f6af95d48c08d1510433475ae762` (origin/Mio-2.2.0, 2026-11-12).
 Evidence classes: **executed** = observed by running the code on linux-amd64 (native compiler built from CI artifact run 43171006972, or the Go
 reference frontend); **static** = read from source only, not run. Statuses: CONFIRMED, ALREADY_FIXED, NOT_REPRODUCED, DESIGN_DECISION.
 Platforms other than linux-amd64 were not available locally; their cells say NOT_RUN unless CI evidence is cited in the PR.

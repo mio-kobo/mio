@@ -5,7 +5,7 @@ Every operation returns immediately; an operation that cannot make progress repo
 called again later. Nothing in this package waits, sleeps or spins: deciding *when* to retry is the job of a reactor
 (see [docs/async-networking.md](../../../../docs/async-networking.md), phase B).
 
-Status: **linux-amd64 only** (Implemented, tested locally with native loopback sockets). On other targets the primitives fail closed (an `Other` error at run time, never a silent success); CI reports NOT_RUN there.
+Nonblocking IPv4 TCP is available on all six native AOT targets. Linux uses epoll and macOS uses kqueue for Reactor readiness. Windows callers can poll the nonblocking API directly. [Platform support and native test coverage](../../../../docs/async-networking.md#16-current-platform-support-and-limits)
 
 ```mio
 yobu "kiso/array";

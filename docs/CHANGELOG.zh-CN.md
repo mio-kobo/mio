@@ -4,6 +4,10 @@
 
 # 更新日志
 
+## 2.2.0 — 未发布
+
+- 发行预检可用 `bootstrap.py --list` 列出自举配置，2.2.0 使用已登记的 native-v21。正式 Core 和 Full 包面向 macOS ARM64、Linux AMD64、Windows AMD64。六个 AOT 目标都实现了非阻塞 TCP；Reactor 在 Linux 和 macOS 上可用，原生线程与 Channel 在 Linux AMD64 和 macOS ARM64 上可用。
+
 ## 2.1.1 — 未发布
 
 - **Full** 现为内嵌完整 Bunko 标准库的单个自包含原生编译器。无需外部 `bunko/` 目录，可立即使用全部 `kiso/...` 导入，并可单独复制到其他目录或兼容的电脑。

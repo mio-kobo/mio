@@ -68,11 +68,11 @@ brew install mio-kobo/mio/mio-core
 
 #### Debian / Ubuntu (APT)
 
-1. Download the signing key and verify its fingerprint:
+1. Download the signing key and compare its full fingerprint with the one published by the maintainer through a separate trusted channel:
 
 ```bash
 curl -fsSLo mio-archive-keyring.gpg \
-  [https://mio-kobo.github.io/mio-apt/mio-archive-keyring.gpg](https://mio-kobo.github.io/mio-apt/mio-archive-keyring.gpg)
+  https://mio-kobo.github.io/mio-apt/mio-archive-keyring.gpg
 
 gpg --show-keys --with-fingerprint mio-archive-keyring.gpg
 ```
@@ -82,7 +82,7 @@ gpg --show-keys --with-fingerprint mio-archive-keyring.gpg
 ```bash
 sudo install -m 644 -D mio-archive-keyring.gpg /etc/apt/keyrings/mio.gpg
 
-printf '%s\n' 'deb [arch=amd64 signed-by=/etc/apt/keyrings/mio.gpg] [https://mio-kobo.github.io/mio-apt](https://mio-kobo.github.io/mio-apt) stable main' \
+printf '%s\n' 'deb [arch=amd64 signed-by=/etc/apt/keyrings/mio.gpg] https://mio-kobo.github.io/mio-apt stable main' \
   | sudo tee /etc/apt/sources.list.d/mio.list
 
 sudo apt update

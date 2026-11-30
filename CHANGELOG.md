@@ -6,6 +6,8 @@
 
 ## 2.2.0 — Unreleased
 
+- Release preparation can list bootstrap profiles with `bootstrap.py --list`. Core and Full release archives target macOS ARM64, Linux AMD64 and Windows AMD64.
+
 - Both frontends reject use of a nullable value when its earlier non-null proof can be invalidated on a loop backedge. A direct non-null loop guard still narrows the value in the body.
 - On Linux AMD64, the native collector can run while another thread blocks in TCP connect, accept, read, write or Reactor poll. References used by the pending system call remain rooted until the thread rejoins the running mutators.
 - On macOS ARM64 and Linux AMD64, an invalid, stale, concurrently claimed or self-join handle returns `-22`. Use `thread.join_checked` to distinguish a join error from a worker that returned `-22`.

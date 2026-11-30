@@ -2,7 +2,7 @@
 
 **Mio's native testing framework is the primary testing mechanism. External tools and other programming languages are permitted for supplementary testing and independent cross-validation only.**
 
-本分支为 `Mio-2.1`。普通模块、标准库、Core、AOT 和 GC 首先使用 Mio 原生测试；关键模块再运行具有独立判断能力的检查。Go 参考实现及 Python/Shell 仅用于补充测试、交叉验证和基础设施自检。框架不支持的类型应记录限制，不能因外部语言方便而替换 Mio 测试。
+本分支为 `Mio-2.2.0`。普通模块、标准库、Core、AOT 和 GC 首先使用 Mio 原生测试；关键模块再运行具有独立判断能力的检查。Go 参考实现及 Python/Shell 仅用于补充测试、交叉验证和基础设施自检。框架不支持的类型应记录限制，不能因外部语言方便而替换 Mio 测试。
 
 ## 结构
 
@@ -14,7 +14,7 @@ scripts/ci/
   verify_native.py            独立原生输出、ABI、GC 遥测
   release_isolation.py        发布源码与包清单隔离检查
   test.sh                     quality 基础设施检查
-  native_platforms.py         三平台 Native 验证驱动（.github/workflows/native.yml）
+  native_platforms.py         六平台 Native 验证驱动（.github/workflows/native.yml）
 tests/runtime-abi/run.py       Runtime ABI 契约（RA-1）与 VM/Native 差分语料的逐目标运行器
 tests/ffi/darwin-arm64/run.py    Darwin ARM64 C ABI 的 Clang fixture 与实际链接执行
 selfhost/cli/test.sh           core：Mio 测试 → 独立原生验证
@@ -185,7 +185,9 @@ PR workflow 的 `Mio CI / required`（Supplementary CI Gate；名称保持不变
 
 Quick / Full / Release 三级设计、原架构审计、资源对比和管理员部署清单见 [三级 CI 调度审计](ci-scheduling-audit.md)。本地 actionlint 1.7.7 需显式兼容已受 GitHub 支持的 concurrency.queue；不能把未经兼容的 raw lint 失败写成 PASS。
 
-## 三平台 Native 验证（native.yml）
+## Native 验证（native.yml）
+
+2.2.0 的 native.yml 汇总六个原生目标。以下三平台描述记录了最初的工作流。正式安装包仍以三平台 distribution 工作流为准。报告的 required 字段决定门禁；可选性能实验的 FAIL、SKIP 和 NOT_RUN 仍需单独查看。[六平台矩阵](parity/README.md)
 
 `.github/workflows/native.yml`（PR、`runtime-abi/**` push、手动，以及 Full 的 `native` job）运行 `scripts/ci/native_platforms.py`，每项检查记录 engine：`native`（原生 Mio 镜像在该 runner 上执行）、`reference`（Go 参考 VM）、`go-hosted`（Stage A 引导主机）、`host`（runner 自身检查）、`native-build`（本机编译）、`cross-build`（交叉编译）和 `pe-static`（PE 导入表检查）。状态为 PASS / FAIL / SKIP / NOT_RUN / NOT_APPLICABLE，只有 PASS 计为通过；必需检查非 PASS 时 `Native / required` 失败。
 
