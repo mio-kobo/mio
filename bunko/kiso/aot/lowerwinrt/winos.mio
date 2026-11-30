@@ -48,6 +48,8 @@ koukai teisu import_startup_info = 27;
 koukai teisu import_peek_pipe = 28;
 koukai teisu import_file_type = 29;
 koukai teisu import_sleep = 30;
+koukai teisu import_get_console_mode = 31;
+koukai teisu import_write_console = 32;
 koukai teisu io_failure_exit = 111;
 koukai teisu heap_reserve = 8589934592;
 koukai teisu heap_first_commit = 16777216;
@@ -127,7 +129,7 @@ waza emit_win_exit(code: x86_64.Assembler, ctx: WinContext) -> unit {
     close_frame(code, ctx, begin, 0);
 }
 
-// rt.write: rcx = fd (1 or 2), rdx = pointer, r8 = length. Writes everything to the inherited synchronous handle;
+// rt.write: rcx = fd (1 or 2), rdx = UTF-8 pointer, r8 = length. Writes everything to the inherited synchronous handle;
 // any failure, zero progress or oversized count exits with 111. Preserves rsi, rdi, rbx (nonvolatile); clobbers the rest.
 // Frame after realignment: [0,32) shadow, +32 fifth argument, +40 bytes written, +48 handle, +56 cursor, +64 remaining.
 waza emit_win_write(code: x86_64.Assembler, ctx: WinContext) -> unit {
@@ -147,6 +149,13 @@ waza emit_win_write(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.cmp_ri(code, x86_64.rax, -1);
     x86_64.jcc(code, x86_64.cc_e, "rt.write.failure");
     x86_64.mov_store(code, x86_64.rsp, 48, x86_64.rax);
+    x86_64.mov_rr(code, x86_64.rcx, x86_64.rax);
+    x86_64.lea(code, x86_64.rdx, x86_64.rsp, 40);
+    import_call(code, ctx, import_get_console_mode);
+    x86_64.zero_extend_eax(code);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.write.console");
+    // Redirection to files and pipes keeps the original UTF-8 bytes.
     x86_64.label(code, "rt.write.again");
     x86_64.mov_load(code, x86_64.r8, x86_64.rsp, 64);
     x86_64.test_rr(code, x86_64.r8, x86_64.r8);
@@ -173,9 +182,101 @@ waza emit_win_write(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.add_rr(code, x86_64.rdx, x86_64.rax);
     x86_64.mov_store(code, x86_64.rsp, 56, x86_64.rdx);
     x86_64.jmp(code, "rt.write.again");
+    x86_64.label(code, "rt.write.console");
+    x86_64.mov_load(code, x86_64.rcx, x86_64.rsp, 48);
+    x86_64.mov_load(code, x86_64.rdx, x86_64.rsp, 56);
+    x86_64.mov_load(code, x86_64.r8, x86_64.rsp, 64);
+    x86_64.call(code, "rt.console_write");
     x86_64.label(code, "rt.write.done");
     emit_epilogue(code);
     x86_64.label(code, "rt.write.failure");
+    x86_64.mov_ri(code, x86_64.rcx, io_failure_exit);
+    x86_64.call(code, "rt.exit");
+    close_frame(code, ctx, begin, 0);
+}
+
+// rt.console_write: rcx = console handle, rdx = UTF-8 pointer, r8 = byte count.
+// Convert up to 512 bytes at a time in a stack buffer, independently of the console's output code page.
+// After shadow space and stack arguments, locals are: +48 count written, +56 handle, +64 UTF-8 cursor,
+// +72 UTF-8 bytes left, +80 chunk bytes, +88 UTF-16 cursor, +96 UTF-16 units left, +112 UTF-16 buffer.
+waza emit_win_console_write(code: x86_64.Assembler, ctx: WinContext) -> unit {
+    kaku chunk = 512;
+    kaku begin = open_frame(code, "rt.console_write", 0);
+    x86_64.and_ri(code, x86_64.rsp, -16);
+    x86_64.sub_ri(code, x86_64.rsp, 112 + chunk * 2);
+    x86_64.mov_store(code, x86_64.rsp, 56, x86_64.rcx);
+    x86_64.mov_store(code, x86_64.rsp, 64, x86_64.rdx);
+    x86_64.mov_store(code, x86_64.rsp, 72, x86_64.r8);
+    x86_64.label(code, "rt.console_write.next");
+    x86_64.mov_load(code, x86_64.r9, x86_64.rsp, 72);
+    x86_64.test_rr(code, x86_64.r9, x86_64.r9);
+    x86_64.jcc(code, x86_64.cc_e, "rt.console_write.done");
+    x86_64.mov_load(code, x86_64.r8, x86_64.rsp, 64);
+    x86_64.cmp_ri(code, x86_64.r9, chunk);
+    x86_64.jcc(code, x86_64.cc_be, "rt.console_write.convert");
+    x86_64.mov_ri(code, x86_64.r9, chunk);
+    // If the next chunk would start on a UTF-8 continuation byte, move the boundary back to its lead byte.
+    x86_64.label(code, "rt.console_write.boundary");
+    x86_64.mov_rr(code, x86_64.rax, x86_64.r8);
+    x86_64.add_rr(code, x86_64.rax, x86_64.r9);
+    x86_64.mov_load8(code, x86_64.rax, x86_64.rax, 0);
+    x86_64.and_ri(code, x86_64.rax, 192);
+    x86_64.cmp_ri(code, x86_64.rax, 128);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.console_write.convert");
+    x86_64.sub_ri(code, x86_64.r9, 1);
+    x86_64.cmp_ri(code, x86_64.r9, chunk - 3);
+    x86_64.jcc(code, x86_64.cc_a, "rt.console_write.boundary");
+    x86_64.label(code, "rt.console_write.convert");
+    x86_64.mov_store(code, x86_64.rsp, 80, x86_64.r9);
+    x86_64.mov_ri(code, x86_64.rcx, 65001);
+    x86_64.mov_ri(code, x86_64.rdx, 0);
+    x86_64.lea(code, x86_64.rax, x86_64.rsp, 112);
+    x86_64.mov_store(code, x86_64.rsp, 32, x86_64.rax);
+    x86_64.mov_store(code, x86_64.rsp, 88, x86_64.rax);
+    x86_64.mov_ri(code, x86_64.rax, chunk);
+    x86_64.mov_store(code, x86_64.rsp, 40, x86_64.rax);
+    import_call(code, ctx, import_multibyte);
+    x86_64.zero_extend_eax(code);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_e, "rt.console_write.failure");
+    x86_64.mov_store(code, x86_64.rsp, 96, x86_64.rax);
+    x86_64.label(code, "rt.console_write.flush");
+    x86_64.mov_load(code, x86_64.rcx, x86_64.rsp, 56);
+    x86_64.mov_load(code, x86_64.rdx, x86_64.rsp, 88);
+    x86_64.mov_load(code, x86_64.r8, x86_64.rsp, 96);
+    x86_64.lea(code, x86_64.r9, x86_64.rsp, 48);
+    x86_64.mov_ri(code, x86_64.rax, 0);
+    x86_64.mov_store(code, x86_64.rsp, 32, x86_64.rax);
+    import_call(code, ctx, import_write_console);
+    x86_64.zero_extend_eax(code);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_e, "rt.console_write.failure");
+    x86_64.mov_load32(code, x86_64.rax, x86_64.rsp, 48);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_e, "rt.console_write.failure");
+    x86_64.mov_load(code, x86_64.r8, x86_64.rsp, 96);
+    x86_64.cmp_rr(code, x86_64.rax, x86_64.r8);
+    x86_64.jcc(code, x86_64.cc_a, "rt.console_write.failure");
+    x86_64.jcc(code, x86_64.cc_e, "rt.console_write.advance");
+    x86_64.sub_rr(code, x86_64.r8, x86_64.rax);
+    x86_64.mov_store(code, x86_64.rsp, 96, x86_64.r8);
+    x86_64.shl_ri(code, x86_64.rax, 1);
+    x86_64.mov_load(code, x86_64.rdx, x86_64.rsp, 88);
+    x86_64.add_rr(code, x86_64.rdx, x86_64.rax);
+    x86_64.mov_store(code, x86_64.rsp, 88, x86_64.rdx);
+    x86_64.jmp(code, "rt.console_write.flush");
+    x86_64.label(code, "rt.console_write.advance");
+    x86_64.mov_load(code, x86_64.rax, x86_64.rsp, 80);
+    x86_64.mov_load(code, x86_64.rdx, x86_64.rsp, 64);
+    x86_64.add_rr(code, x86_64.rdx, x86_64.rax);
+    x86_64.mov_store(code, x86_64.rsp, 64, x86_64.rdx);
+    x86_64.mov_load(code, x86_64.r8, x86_64.rsp, 72);
+    x86_64.sub_rr(code, x86_64.r8, x86_64.rax);
+    x86_64.mov_store(code, x86_64.rsp, 72, x86_64.r8);
+    x86_64.jmp(code, "rt.console_write.next");
+    x86_64.label(code, "rt.console_write.done");
+    emit_epilogue(code);
+    x86_64.label(code, "rt.console_write.failure");
     x86_64.mov_ri(code, x86_64.rcx, io_failure_exit);
     x86_64.call(code, "rt.exit");
     close_frame(code, ctx, begin, 0);
@@ -1169,6 +1270,7 @@ waza emit_win_runtime(code: x86_64.Assembler, ctx: WinContext) -> unit {
     emit_win_syscall(code, ctx);
     emit_win_exit(code, ctx);
     emit_win_write(code, ctx);
+    emit_win_console_write(code, ctx);
     emit_win_virtual_alloc(code, ctx);
     emit_win_commit(code, ctx);
     emit_win_init(code, ctx);

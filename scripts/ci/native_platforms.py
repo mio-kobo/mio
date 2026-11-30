@@ -278,6 +278,8 @@ def cli_checks(report, cli, target, work):
         return report.check("cli-i18n-" + name, "PASS" if not problems else "FAIL", "native",
                             "" if not problems else brief(", ".join(problems)), detail=brief(text))
     check("japanese", ["--lang", "ja-JP", "help"], contains=("使用方法", "コマンド"), absent=(ansi,), env={"NO_COLOR": None, "CI": None})
+    check("chinese-build", ["--lang", "zh-CN", "--color=never", "help", "build"],
+          contains=("从 Mio 源码构建原生可执行文件", "mio build <source>"), absent=(ansi,))
     check("region-fallback", ["--lang", "fr-CA", "help", "build"], contains=("Construire", "mio build <source>"), absent=(ansi,))
     check("explicit-color", ["--color=always", "--theme=dark", "help"], contains=(ansi,), env={"NO_COLOR": "1", "TERM": "xterm-256color"})
     check("no-color", ["--color=never", "help"], absent=(ansi,), env={"NO_COLOR": None, "CI": None})
