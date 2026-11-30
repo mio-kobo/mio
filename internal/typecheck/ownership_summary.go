@@ -217,7 +217,7 @@ func (f *ownFunction) applyCall(call *ast.CallExpression, summary *ownSummary, s
 				linked = append(linked, perArgument[index]...)
 			}
 		}
-		mergeGroups(st, linked)
+		f.link(st, linked)
 	}
 	var result []resolver.Symbol
 	if !f.pass.refBearing(call, resolver.Symbol{}, false) {

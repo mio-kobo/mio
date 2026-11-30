@@ -405,7 +405,7 @@ func (f *ownFunction) statement(stmt ast.Statement, st *ownState) *ownState {
 		f.expression(n.Target.Index, st)
 		value := f.expression(n.Value, st)
 		// Storing a reference into an element makes the container and the stored value one alias group.
-		mergeGroups(st, append(target, value...))
+		f.link(st, append(target, value...))
 	case *ast.ExpressionStatement:
 		f.expression(n.Expr, st)
 	case *ast.ReturnStatement:
@@ -542,7 +542,7 @@ func (f *ownFunction) expression(e ast.Expression, st *ownState) []resolver.Symb
 			f.escape(st, args)
 		}
 		// A callee may store one argument inside another: everything passed to one call becomes one alias group.
-		mergeGroups(st, args)
+		f.link(st, args)
 		if !f.pass.refBearing(n, resolver.Symbol{}, false) {
 			return nil
 		}
@@ -707,9 +707,23 @@ func (f *ownFunction) assignFrom(sym resolver.Symbol, value ast.Expression, sour
 	if !f.pass.refBearing(value, sym, true) {
 		return
 	}
-	mergeGroups(st, append([]resolver.Symbol{sym}, sources...))
+	f.link(st, append([]resolver.Symbol{sym}, sources...))
 	if wasEscaped {
 		f.escape(st, []resolver.Symbol{sym})
+	}
+}
+
+// link preserves publication for the entire graph, even if its global binding
+// or the alias through which the graph previously escaped is later rebound.
+func (f *ownFunction) link(st *ownState, syms []resolver.Symbol) {
+	mergeGroups(st, syms)
+	for _, sym := range syms {
+		_, escaped := st.escaped[sym]
+		_, reached := f.pass.reached[sym]
+		if escaped || reached && f.pass.isTopVariable(sym) {
+			f.escape(st, []resolver.Symbol{sym})
+			return
+		}
 	}
 }
 

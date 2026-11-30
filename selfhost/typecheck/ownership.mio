@@ -97,6 +97,15 @@ waza own_merge(state: OwnState, symbols: []int64) -> unit {
         index = index + 1;
     }
     moshi (involved[representative] == 1) { state.group[representative] = representative; }
+    // Escape belongs to the graph even after a binding elsewhere is reassigned.
+    index = 0;
+    aida (index < count) {
+        moshi (state.group[index] == representative && state.escaped[index] == 1) {
+            own_escape(state, [index]);
+            kaesu;
+        }
+        index = index + 1;
+    }
 }
 
 // Remove one symbol from its alias group (the remaining members keep one group).
@@ -377,7 +386,10 @@ waza own_use(pass: OwnPass, function: OwnFunction, node_id: int64, state: OwnSta
             own_report(pass, "E0702", node_id, string.concat(name, " is used after ownership transfer"));
         }
     }
-    moshi (own_ref_bearing(pass, node_id, symbol)) { kaesu [symbol]; }
+    moshi (own_ref_bearing(pass, node_id, symbol)) {
+        moshi (kind == 2 && pass.reached[symbol] == 1) { own_escape(state, [symbol]); }
+        kaesu [symbol];
+    }
     kaesu none;
 }
 
@@ -474,6 +486,7 @@ waza own_assign(pass: OwnPass, function: OwnFunction, symbol: int64, value_id: i
     own_leave(state, symbol);
     moshi (!own_ref_bearing(pass, value_id, symbol)) { kaesu; }
     state.escaped[symbol] = was_escaped;
+    moshi (own_symbol_kind(pass, symbol) == 2 && pass.reached[symbol] == 1) { state.escaped[symbol] = 1; }
     kaku all: []int64 = [symbol];
     array.append_all(all, inherited);
     own_merge(state, all);
