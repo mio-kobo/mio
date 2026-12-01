@@ -21,16 +21,16 @@ teisu max_alignment = 1048576;
 koukai kata Buffer { ticket: Ticket; error: string; }
 
 // root_slot/root_id: the owned or borrowed allocation this buffer lives in (itself for roots).
-kata BufferSlot { id: int64; bits: int64; length: int64; writable: bool; owned: bool; borrowed: bool; root_slot: int64; root_id: int64; }
+kata BufferSlot { id: int64; bits: int64; length: int64; alignment: int64; writable: bool; owned: bool; borrowed: bool; root_slot: int64; root_id: int64; }
 
 kaku buffers: []BufferSlot = [];
 kaku free_buffers: []int64 = [];
 kaku live_owned_count: int64 = 0;
 
-waza dead_slot() -> BufferSlot { kaesu BufferSlot { id: 0, bits: 0, length: 0, writable: iie, owned: iie, borrowed: iie, root_slot: -1, root_id: 0 }; }
+waza dead_slot() -> BufferSlot { kaesu BufferSlot { id: 0, bits: 0, length: 0, alignment: 0, writable: iie, owned: iie, borrowed: iie, root_slot: -1, root_id: 0 }; }
 waza failed_buffer(error: string) -> Buffer { set_call_error(error); kaesu Buffer { ticket: no_ticket(), error: error }; }
 
-waza new_buffer_slot(bits: int64, length: int64, writable: bool, owned: bool, borrowed: bool, root_slot: int64, root_id: int64) -> Buffer {
+waza new_buffer_slot(bits: int64, length: int64, alignment: int64, writable: bool, owned: bool, borrowed: bool, root_slot: int64, root_id: int64) -> Buffer {
     kaku id = fresh_id();
     kaku slot = 0;
     moshi (len(free_buffers) > 0) {
@@ -43,7 +43,7 @@ waza new_buffer_slot(bits: int64, length: int64, writable: bool, owned: bool, bo
     kaku root = root_slot;
     kaku rid = root_id;
     moshi (root < 0) { root = slot; rid = id; }
-    buffers[slot] = BufferSlot { id: id, bits: bits, length: length, writable: writable, owned: owned, borrowed: borrowed, root_slot: root, root_id: rid };
+    buffers[slot] = BufferSlot { id: id, bits: bits, length: length, alignment: alignment, writable: writable, owned: owned, borrowed: borrowed, root_slot: root, root_id: rid };
     moshi (owned) { live_owned_count = live_owned_count + 1; }
     set_call_error("");
     kaesu Buffer { ticket: Ticket { slot: slot, id: id }, error: "" };
@@ -125,9 +125,9 @@ waza at_offset(slot: int64, offset: int64) -> cptr { kaesu pointer_at(buffers[sl
 // ---------------------------------------------------------------------------------------------------
 // Allocation
 
-waza allocated(pointer: cptr, size: int64) -> Buffer {
+waza allocated(pointer: cptr, size: int64, alignment: int64) -> Buffer {
     moshi (pointer == cptr(0)) { kaesu failed_buffer(string.concat("E_FFI_NOMEM cannot allocate ", string.concat(int_text(size), " bytes"))); }
-    kaesu new_buffer_slot(address_bits(pointer), size, hai, hai, iie, -1, 0);
+    kaesu new_buffer_slot(address_bits(pointer), size, alignment, hai, hai, iie, -1, 0);
 }
 
 waza size_error(size: int64) -> string {
@@ -142,7 +142,7 @@ koukai waza alloc(size: int64) -> Buffer {
     moshi (problem != "") { kaesu failed_buffer(problem); }
     kaku request = size;
     moshi (request == 0) { request = 1; }
-    kaesu allocated(native_malloc(request), size);
+    kaesu allocated(native_malloc(request), size, 0);
 }
 
 // alloc_zeroed returns an owned buffer whose bytes are all zero.
@@ -151,7 +151,7 @@ koukai waza alloc_zeroed(size: int64) -> Buffer {
     moshi (problem != "") { kaesu failed_buffer(problem); }
     kaku request = size;
     moshi (request == 0) { request = 1; }
-    kaesu allocated(native_calloc(request), size);
+    kaesu allocated(native_calloc(request), size, 0);
 }
 
 // alloc_aligned returns an owned buffer whose address is a multiple of alignment (a power of two, 8 to 1 MiB).
@@ -165,7 +165,7 @@ koukai waza alloc_aligned(size: int64, alignment: int64) -> Buffer {
     }
     kaku request = size;
     moshi (request == 0) { request = 1; }
-    kaesu allocated(native_aligned(alignment, request), size);
+    kaesu allocated(native_aligned(alignment, request), size, alignment);
 }
 
 // free releases an owned buffer and invalidates every view of it. Freeing twice, freeing a view or freeing borrowed
@@ -182,8 +182,8 @@ koukai waza free(buffer: Buffer) -> string {
     kaesu "";
 }
 
-// resize changes the size of an owned buffer (realloc). On success the old handle and its views are stale and the
-// returned buffer replaces them; on failure the old buffer is unchanged and the result has an error.
+// resize preserves the requested alignment of an owned buffer. On success the returned buffer replaces the original
+// handle and invalidates its views. On allocation failure the original buffer and views remain live.
 koukai waza resize(buffer: Buffer, size: int64) -> Buffer {
     kaku slot = buffer_slot(buffer);
     moshi (slot < 0) { kaesu failed_buffer(stale_reason(buffer)); }
@@ -193,10 +193,22 @@ koukai waza resize(buffer: Buffer, size: int64) -> Buffer {
     moshi (problem != "") { kaesu failed_buffer(problem); }
     kaku request = size;
     moshi (request == 0) { request = 1; }
-    kaku moved = native_realloc(pointer_at(entry.bits), request);
+    kaku original = pointer_at(entry.bits);
+    kaku moved = cptr(0);
+    moshi (entry.alignment == 0) {
+        moved = native_realloc(original, request);
+    } sore {
+        moved = native_aligned(entry.alignment, request);
+        moshi (moved != cptr(0)) {
+            kaku retained = entry.length;
+            moshi (size < retained) { retained = size; }
+            native_move(moved, original, retained);
+            native_free(original);
+        }
+    }
     moshi (moved == cptr(0)) { kaesu failed_buffer(string.concat("E_FFI_NOMEM cannot resize to ", string.concat(int_text(size), " bytes"))); }
     drop_slot(slot);
-    kaesu new_buffer_slot(address_bits(moved), size, hai, hai, iie, -1, 0);
+    kaesu new_buffer_slot(address_bits(moved), size, entry.alignment, hai, hai, iie, -1, 0);
 }
 
 // UNSAFE. unsafe_borrow wraps foreign memory the caller asserts is valid for length bytes for as long as the handle
@@ -205,7 +217,7 @@ koukai waza unsafe_borrow(pointer: cptr, length: int64, writable: bool) -> Buffe
     moshi (!native_ready()) { kaesu failed_buffer("E_FFI_STATE the libc memory functions are unavailable"); }
     moshi (pointer == cptr(0)) { kaesu failed_buffer("E_FFI_NULL cannot borrow a null pointer"); }
     moshi (length < 0 || length > max_buffer) { kaesu failed_buffer(string.concat("E_FFI_SIZE invalid buffer size ", int_text(length))); }
-    kaesu new_buffer_slot(address_bits(pointer), length, writable, iie, hai, -1, 0);
+    kaesu new_buffer_slot(address_bits(pointer), length, 0, writable, iie, hai, -1, 0);
 }
 
 // slice returns a view of length bytes at offset; it has the writability of buffer and dies with its root.
@@ -213,7 +225,7 @@ koukai waza slice(buffer: Buffer, offset: int64, length: int64) -> Buffer {
     kaku slot = access(buffer, offset, length, iie);
     moshi (slot < 0) { kaesu failed_buffer(last_error()); }
     kaku entry = buffers[slot];
-    kaesu new_buffer_slot(entry.bits + offset, length, entry.writable, iie, iie, entry.root_slot, entry.root_id);
+    kaesu new_buffer_slot(entry.bits + offset, length, 0, entry.writable, iie, iie, entry.root_slot, entry.root_id);
 }
 
 // read_only returns a view of the whole buffer that refuses every write.
@@ -221,7 +233,7 @@ koukai waza read_only(buffer: Buffer) -> Buffer {
     kaku slot = access(buffer, 0, 0, iie);
     moshi (slot < 0) { kaesu failed_buffer(last_error()); }
     kaku entry = buffers[slot];
-    kaesu new_buffer_slot(entry.bits, entry.length, iie, iie, iie, entry.root_slot, entry.root_id);
+    kaesu new_buffer_slot(entry.bits, entry.length, 0, iie, iie, iie, entry.root_slot, entry.root_id);
 }
 
 // release drops a view or a borrowed buffer. An owned buffer must be freed instead.
