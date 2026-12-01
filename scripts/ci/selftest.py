@@ -953,6 +953,22 @@ class ThreadBenchmarkEvidenceTests(unittest.TestCase):
             self.assertTrue(result["timed_out"], result)
             self.assertIsNone(result["exit"])
 
+    @unittest.skipUnless(hasattr(os, "wait4"), "requires POSIX child accounting")
+    def test_late_reap_is_not_a_completed_sample(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "image"
+            image.write_text("#!/bin/sh\nexit 0\n")
+            image.chmod(0o755)
+            wait4 = os.wait4
+            with patch.object(thread_bench.os, "wait4") as wait, \
+                 patch.object(thread_bench.time, "monotonic", side_effect=[0.0, 0.05, 0.25, 0.26]), \
+                 patch.object(thread_bench.time, "sleep"):
+                # The next poll runs after the simulated deadline.
+                wait.side_effect = lambda pid, options: (0, 0, None) if wait.call_count == 1 else wait4(pid, 0)
+                result = thread_bench.run_once(image, 0.2)
+            self.assertTrue(result["timed_out"], result)
+            self.assertIsNone(result["exit"])
+
     def test_phase_comparison_reads_legacy_runs_and_fails_on_incomplete_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "report.json"

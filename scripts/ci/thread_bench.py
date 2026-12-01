@@ -101,9 +101,11 @@ def run_once(image, budget, sample_after=0, sample_path=None):
         sampler, sampled, timed_out = None, None, False
         while True:
             pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
-            if pid:
-                break
             elapsed = time.monotonic() - start
+            if pid:
+                # wait4 does not say when the child exited between polls.
+                timed_out = elapsed >= budget
+                break
             if elapsed >= budget:
                 timed_out = True
                 try:
@@ -237,7 +239,7 @@ def judge(phase, result):
     """COMPLETE / PARTIAL / FAIL plus the measurement (ms, work) of a complete run."""
     rows = parse(result["stdout"])
     if result["timed_out"]:
-        return "PARTIAL", None, "budget exceeded (censored: the true duration is longer than the budget); partial output %r" % result["stdout"][:200]
+        return "PARTIAL", None, "completion was not observed within the budget; output %r" % result["stdout"][:200]
     if result["exit"] != 0:
         decoded = decode_runtime_status(result["exit"])
         return "FAIL", None, "exit %s stderr %r%s" % (result["exit"], result["stderr"][:120], " [%s]" % decoded if decoded else "")
