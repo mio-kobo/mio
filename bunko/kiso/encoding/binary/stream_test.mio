@@ -33,3 +33,38 @@ waza test_reader_writer_ranges_and_copy() -> unit {
     testing.expect(writer_offset(limited) == 0, "failed length-prefixed write is atomic");
     testing.expect(writer_patch_u32_be(limited, 2, uint32(1)) != mu, "patch range checked");
 }
+
+waza test_writer_can_append_its_own_data() -> unit {
+    kaku raw = writer(4);
+    testing.expect(writer_write_bytes(raw, [1, 2]) == mu, "write source bytes");
+    testing.expect(writer_write_bytes(raw, raw.data) == mu, "append existing bytes");
+    kaku data = writer_bytes(raw);
+    testing.expect(len(data) == 4 && data[0] == uint8(1) && data[1] == uint8(2) &&
+        data[2] == uint8(1) && data[3] == uint8(2), "append copies only the original bytes");
+}
+
+waza test_writer_can_prefix_its_own_data() -> unit {
+    kaku output = writer(8);
+    testing.expect(writer_write_bytes(output, [1, 2]) == mu, "write source bytes");
+    testing.expect(writer_write_length_prefixed(output, output.data) == mu, "append existing bytes with a length prefix");
+    kaku data = writer_bytes(output);
+    testing.expect(len(data) == 8 && data[0] == uint8(1) && data[1] == uint8(2) &&
+        read_u32_be(data, 2).value == uint32(2) && data[6] == uint8(1) && data[7] == uint8(2),
+        "length prefix and copied bytes describe the original data");
+}
+
+waza test_truncated_u64_patches_keep_existing_bytes() -> unit {
+    kaku output = writer(8);
+    testing.expect(writer_write_u64_be(output, U64 { high: uint32(1), low: uint32(2) }) == mu, "write existing bytes");
+    kaku replacement = U64 { high: uint32(3), low: uint32(4) };
+    testing.expect(writer_patch_u64_be(output, 1, replacement) != mu, "truncated big-endian patch");
+    testing.expect(read_u32_be(output.data, 0).value == uint32(1) && read_u32_be(output.data, 4).value == uint32(2),
+        "rejected big-endian patch preserves bytes");
+    testing.expect(writer_patch_u64_le(output, 1, replacement) != mu, "truncated little-endian patch");
+    testing.expect(read_u32_be(output.data, 0).value == uint32(1) && read_u32_be(output.data, 4).value == uint32(2),
+        "rejected little-endian patch preserves bytes");
+    testing.expect(writer_patch_u64_le(output, 0, replacement) == mu, "little-endian patch fits exactly");
+    kaku wide = reader_read_u64_le(reader(output.data));
+    testing.expect(wide.error == mu && wide.value.high == replacement.high && wide.value.low == replacement.low,
+        "little-endian patch writes both words");
+}

@@ -2,7 +2,7 @@
 
 ## Using threads in 2.2.0
 
-Linux AMD64 and macOS ARM64 implement native threads and Channels. Other AOT targets reject thread programs. `thread.start(entry)` accepts a `() -> int64` and returns a positive join handle or a negative errno. The same publication checks apply to the lower-level `mio/thread/runtime.start`.
+Linux AMD64 and macOS ARM64 implement native threads and Channels. Other AOT targets reject native thread operations during compilation with `UNSUPPORTED_THREADS_TARGET`. `thread.start(entry)` accepts a `() -> int64` and returns a positive join handle or a negative errno. The same publication checks apply to the lower-level `mio/thread/runtime.start`.
 
 `thread.send(channel, yuzuru value)` hands over a managed graph without copying it. Use a tracked local for the operand. Arrays, Maps and records containing them need an explicit transfer. Scalars, strings, immutable records made entirely of shareable values, and Channels created by the library can be shared. Ordinary arguments, assignments and returns retain their existing aliasing semantics. An unrelated transfer elsewhere in the program has no effect on a send.
 

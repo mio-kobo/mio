@@ -470,12 +470,27 @@ waza emit_os_spawn(code: x86_64.Assembler) -> unit {
     x86_64.jcc(code, x86_64.cc_e, "rt.os_spawn.child");
     x86_64.add_ri(code, x86_64.rsp, 24);
     x86_64.sub_ri(code, x86_64.rsp, 16);
-    prepare_wait_argument(code, x86_64.rdi, x86_64.rax);
+    // Keep the runtime bytes stable for programs with no reachable spawn call.
+    kaku retry = x86_64.label_offset(code, "uses_os_spawn") >= 0;
+    moshi (retry) {
+        // Keep the same child PID across blk_enter and interrupted waits.
+        // The managed roots stay published for the entire wait.
+        x86_64.mov_store(code, x86_64.rsp, 8, x86_64.rax);
+        blocking_enter(code, iie, 0, 0);
+        x86_64.label(code, "rt.os_spawn.wait");
+        x86_64.mov_load(code, x86_64.rdi, x86_64.rsp, 8);
+    } sore {
+        prepare_wait_argument(code, x86_64.rdi, x86_64.rax);
+    }
     x86_64.mov_rr(code, x86_64.rsi, x86_64.rsp);
     x86_64.mov_ri(code, x86_64.rdx, 0);
     x86_64.mov_ri(code, x86_64.r10, 0);
     x86_64.mov_eax_imm(code, 61);
     x86_64.syscall(code);
+    moshi (retry) {
+        x86_64.cmp_ri(code, x86_64.rax, -4);
+        x86_64.jcc(code, x86_64.cc_e, "rt.os_spawn.wait");
+    }
     blocking_leave(code);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_l, "rt.os_spawn.wait_failed");

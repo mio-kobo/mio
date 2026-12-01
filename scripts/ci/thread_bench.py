@@ -162,12 +162,15 @@ def parse(out):
     rows = {}
     for line in out.splitlines():
         parts = line.split(",")
-        if len(parts) != 3:
+        if len(parts) != 3 or parts[0] in rows:
             return None
         try:
-            rows[parts[0]] = (int(parts[1]), int(parts[2]))
+            elapsed, work = int(parts[1]), int(parts[2])
         except ValueError:
             return None
+        if elapsed < 0 or work < 0:
+            return None
+        rows[parts[0]] = (elapsed, work)
     return rows
 
 
@@ -234,15 +237,18 @@ def judge(phase, result):
         return "COMPLETE", rows, ""
     _, name, work, _ = PHASES[phase]
     if phase == "mpmc_probe":
-        probe = rows.get("mpmc_probe")
-        workers = sorted(n for n in rows if n != "mpmc_probe")
-        if probe is None or len(workers) != 8:
-            return "FAIL", None, "probe lines missing: %r" % list(rows)
-        sent = sum(rows[n][0] for n in workers if n.startswith("probe_producer"))
-        if sent != probe[1]:
-            return "FAIL", None, "delivered %d != sent %d" % (probe[1], sent)
+        producers = {f"probe_producer_{i}" for i in range(4)}
+        consumers = {f"probe_consumer_{i}" for i in range(4)}
+        workers = producers | consumers
+        if rows.keys() != workers | {name} or any(rows[n][1] != 0 for n in workers):
+            return "FAIL", None, "wrong probe worker lines: %r" % rows
+        sent = sum(rows[n][0] for n in producers)
+        received = sum(rows[n][0] for n in consumers)
+        delivered = rows[name][1]
+        if sent != delivered or received != delivered:
+            return "FAIL", None, "delivered %d, sent %d, received %d" % (delivered, sent, received)
         return "COMPLETE", rows, ""
-    if set(rows) != {name} or rows[name][1] != work or rows[name][0] < 0:
+    if rows.keys() != {name} or rows[name][1] != work:
         return "FAIL", None, "wrong output %r (expected one line %s with work %d)" % (rows, name, work)
     return "COMPLETE", rows, ""
 

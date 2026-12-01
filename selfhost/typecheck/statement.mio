@@ -140,11 +140,21 @@ waza check_statement(env: TypeEnvironment, file_id: int64, node_id: int64) -> un
         kaku condition_type = check_expression(env, file_id, node.children[0]);
         moshi (condition_type != builtin_type(env, "bool")) { add_type_error(env, TypeErrorKind.TypeMismatch(), "E0301", file_id, node.children[0], builtin_type(env, "bool"), condition_type, "if condition must be bool"); }
         kaku narrowing = condition_narrowing(env, file_id, node.children[0]);
-        check_block_with_fact(env, file_id, node.children[1], narrowing, narrowing.true_non_nil);
-        moshi (len(node.children) > 2) { check_block_with_fact(env, file_id, node.children[2], narrowing, !narrowing.true_non_nil); }
-        moshi (narrowing.valid && len(node.children) == 2 && !narrowing.true_non_nil && block_always_returns(env, file_id, node.children[1])) {
-            kaku declared = declared_symbol_type(env, narrowing.symbol_id);
-            moshi (type_kind_code(env.result.types[declared].kind) == 16) { add_fact(env, narrowing.symbol_id, env.result.types[declared].element); }
+        kaku consequence_preserved = check_block_with_fact(env, file_id, node.children[1], narrowing, narrowing.true_non_nil);
+        kaku alternative_preserved = hai;
+        kaku alternative_returns = iie;
+        moshi (len(node.children) > 2) {
+            alternative_preserved = check_block_with_fact(env, file_id, node.children[2], narrowing, !narrowing.true_non_nil);
+            alternative_returns = narrowing.valid && block_always_returns(env, file_id, node.children[2]);
+        }
+        moshi (narrowing.valid) {
+            kaku consequence_returns = block_always_returns(env, file_id, node.children[1]);
+            // Only the non-null branch reaches this point, and its guard still holds.
+            moshi ((!narrowing.true_non_nil && consequence_returns && !alternative_returns && alternative_preserved) ||
+                (narrowing.true_non_nil && alternative_returns && !consequence_returns && consequence_preserved)) {
+                kaku declared = declared_symbol_type(env, narrowing.symbol_id);
+                add_fact(env, narrowing.symbol_id, env.result.types[declared].element);
+            }
         }
         kaesu;
     }
@@ -158,11 +168,15 @@ waza check_statement(env: TypeEnvironment, file_id: int64, node_id: int64) -> un
         env.loop_depth[0] = env.loop_depth[0] - 1;
         kaesu;
     }
-    moshi (kind == 20 || kind == 21) { moshi (env.loop_depth[0] == 0) { add_type_error(env, TypeErrorKind.InvalidReturn(), "E0308", file_id, node_id, 0, 0, "loop control outside loop"); } kaesu; }
     moshi (kind == 31) {
         kaku expected = builtin_type(env, "unit"); moshi (len(env.return_types) > 0) { expected = env.return_types[len(env.return_types) - 1]; }
         kaku actual = builtin_type(env, "unit"); moshi (len(node.children) > 0) { actual = expected_expression(env, file_id, node.children[0], expected); }
         moshi (!is_assignable(env.result, expected, actual)) { add_type_error(env, TypeErrorKind.InvalidReturn(), "E0308", file_id, node_id, expected, actual, "return type mismatch"); }
+        sore {
+            moshi (len(node.children) > 0 && expected == builtin_type(env, "unit")) {
+                add_type_error(env, TypeErrorKind.InvalidReturn(), "E0308", file_id, node_id, expected, actual, "unit function cannot return a value");
+            }
+        }
         kaesu;
     }
     moshi (kind == 32) { check_function_statement(env, file_id, node_id); kaesu; }

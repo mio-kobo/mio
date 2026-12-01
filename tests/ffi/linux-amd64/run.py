@@ -170,6 +170,10 @@ def verify(report, mio, reference, baseline):
             if build("exit", exit_image, gc_options):
                 report.run(f"{cc}-exit-run", [exit_image], status=3, stdout=b"C stdio flushed\n")
 
+        interrupt_fixture = out / "spawn_interrupt.o"
+        if report.run(f"{cc}-object-spawn-interrupt", [cc, *flags, "-c", HERE / "fixtures/spawn_interrupt.c", "-o", interrupt_fixture]):
+            run_program("spawn-interrupt", f"{cc}-spawn-interrupt", options=["--link", interrupt_fixture], expected=b"0\n23\n1\n")
+
         if cc == compilers[0] and all(all_obj):
             inspect_elf(report, mio, build, run_program, all_obj, have_shared, shared, shared_dir)
 

@@ -40,6 +40,25 @@ waza test_nullable_narrowing() -> unit {
     testing.expect(len(invalid.errors) > 0, "nullable value requires narrowing");
 }
 
+waza test_nullable_narrowing_after_branch_returns() -> unit {
+    kaku consequence_returns = check_source("waza use(value: int64?) -> int64 { moshi (value == mu) { kaesu 0; } sore {} kaesu value + 1; }");
+    testing.expect(len(consequence_returns.errors) == 0, "the nil consequence returns before the join");
+    kaku alternative_returns = check_source("waza use(value: int64?) -> int64 { moshi (value != mu) {} sore { kaesu 0; } kaesu value + 1; }");
+    testing.expect(len(alternative_returns.errors) == 0, "the nil alternative returns before the join");
+    kaku reassigned = check_source("waza use(value: int64?) -> int64 { moshi (value != mu) { value = mu; } sore { kaesu 0; } kaesu value + 1; }");
+    testing.expect(len(reassigned.errors) > 0, "the surviving branch must preserve the guard fact");
+}
+
+waza test_unit_return_expression_rejected_during_typechecking() -> unit {
+    kaku invalid = check_source("waza work() -> unit {} waza wrapper() -> unit { kaesu work(); }");
+    testing.expect(len(invalid.errors) == 1, "returning a unit expression reports one type diagnostic");
+    moshi (len(invalid.errors) == 1) {
+        testing.expect(invalid.errors[0].code == "E0308" && invalid.errors[0].detail == "unit function cannot return a value", "the checker diagnoses the return expression before code generation");
+    }
+    kaku valid = check_source("waza work() -> unit {} waza wrapper() -> unit { work(); kaesu; }");
+    testing.expect(len(valid.errors) == 0, "a separate unit call and bare return type-check");
+}
+
 waza test_invalid_instantiated_container_types() -> unit {
     kaku arrays = check_source("waza empty<T>() -> []T { kaku values: []T=[]; kaesu values; } kaku values=empty[unit]();");
     testing.expect(len(arrays.errors)>0, "generic substitution cannot construct an array of unit");

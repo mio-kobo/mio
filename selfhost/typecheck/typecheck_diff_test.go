@@ -1040,3 +1040,51 @@ func TestNullableLoopNarrowing(t *testing.T) {
 		}
 	}
 }
+
+func TestNullableBranchNarrowing(t *testing.T) {
+	cases := []struct {
+		name       string
+		body       string
+		wantReject bool
+	}{
+		{"nil consequence returns", "moshi (value == mu) { kaesu 0; } sore {} kaesu value + 1;", false},
+		{"nil alternative returns", "moshi (value != mu) {} sore { kaesu 0; } kaesu value + 1;", false},
+		{"nil consequence returns without an alternative", "moshi (value == mu) { kaesu 0; } kaesu value + 1;", false},
+		{"both branches continue", "moshi (value == mu) {} sore {} kaesu value + 1;", true},
+		{"assignment in surviving alternative clears the fact", "moshi (value == mu) { kaesu 0; } sore { value = mu; } kaesu value + 1;", true},
+		{"assignment in surviving consequence clears the fact", "moshi (value != mu) { value = mu; } sore { kaesu 0; } kaesu value + 1;", true},
+	}
+	sources := make([]string, len(cases))
+	for index, item := range cases {
+		sources[index] = "waza use(value: int64?) -> int64 { " + item.body + " }"
+	}
+	actual, _ := runMioTypecheck(t, sources)
+	for index, item := range cases {
+		t.Run(item.name, func(t *testing.T) {
+			if rejected := runGoTypecheck(sources[index]) != nil; rejected != item.wantReject {
+				t.Errorf("Go reject=%v, want %v", rejected, item.wantReject)
+			}
+			if rejected := actual[index].errors != 0; rejected != item.wantReject {
+				t.Errorf("Mio reject=%v, want %v", rejected, item.wantReject)
+			}
+		})
+	}
+}
+
+func TestUnitReturnExpression(t *testing.T) {
+	sources := []string{
+		"waza work() -> unit {} waza wrapper() -> unit { kaesu work(); }",
+		"waza work() -> unit {} waza wrapper() -> unit { work(); kaesu; }",
+		"waza work() -> unit {} kaku wrapper = waza () -> unit { kaesu work(); };",
+	}
+	actual, _ := runMioTypecheck(t, sources)
+	for index, source := range sources {
+		wantReject := index != 1
+		if rejected := runGoTypecheck(source) != nil; rejected != wantReject {
+			t.Errorf("%s: Go reject=%v, want %v", source, rejected, wantReject)
+		}
+		if rejected := actual[index].errors != 0; rejected != wantReject {
+			t.Errorf("%s: Mio reject=%v, want %v", source, rejected, wantReject)
+		}
+	}
+}

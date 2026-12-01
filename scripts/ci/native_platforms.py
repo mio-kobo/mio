@@ -85,7 +85,7 @@ class Report:
         self.exec_prefix = []
         self.require_seed = require_seed
         self.data = dict(schema_version=1, suite="native-platforms", target=target,
-                         source_sha=os.environ.get("GITHUB_SHA") or git("rev-parse", "HEAD"),
+                         source_sha=source_revision(),
                          runner=dict(os=os.environ.get("RUNNER_OS", ""), arch=os.environ.get("RUNNER_ARCH", ""),
                                      name=os.environ.get("RUNNER_NAME", ""), image=os.environ.get("ImageOS", ""),
                                      image_version=os.environ.get("ImageVersion", ""),
@@ -126,6 +126,10 @@ def git(*args):
         return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return ""
+
+
+def source_revision():
+    return git("rev-parse", "HEAD") or os.environ.get("GITHUB_SHA", "")
 
 
 def run(report, label, argv, cwd=ROOT, stdin=None, timeout=1800, env=None):
@@ -713,7 +717,7 @@ def reactor_checks(report, cli, target, work):
 
 
 def thread_checks(report, cli, target, work):
-    """OS threads registered with the collector exist on linux-amd64 only; every other target must reject them (never run them single-threaded)."""
+    """Check supported thread execution or the target's explicit compile-time rejection."""
     if target == "linux-amd64":
         code, out, err, seconds = run(report, "linux-thread-gc", [sys.executable, ROOT / "tests/threads/run.py", "--mio", str(cli)], timeout=3600)
         executed = "execution: NOT_RUN" not in out + err
@@ -729,19 +733,18 @@ def thread_checks(report, cli, target, work):
     # darwin-thread-programs. Every other target must still reject any thread program.
     if target == "darwin-arm64":
         return report.check("thread-natives-fail-closed", "NOT_APPLICABLE", "native", "", required=False, note="darwin-arm64 implements the thread natives; see darwin-thread-programs")
-    partial = False
-    program = "basic.mio"
     label = "thread-natives-fail-closed"
     image = Path(work) / ("thread-program" + EXE.get(target, ""))
     Path(work).mkdir(parents=True, exist_ok=True)
-    built, reason, _ = cli_build(report, "thread-natives-build", cli, str(ROOT / "tests/threads" / program), target, image)
-    if not built:
-        return report.check(label, "PASS", "native", "", note="rejected at compile time: " + brief(reason, 120))
-    code, out, err, _ = run(report, "thread-natives-run", [image], cwd=work, timeout=120)
-    silently_ran = code == 0 and (partial or out.startswith("hai\n7\n"))
-    report.check(label, "FAIL" if silently_ran else "PASS", "native",
-                 "a program that needs threads/channels ran on a target without them" if silently_ran else "",
-                 note="rejected at run time (exit %s)" % code)
+    code, out, err, _ = run(report, "thread-natives-build", [
+        cli, "build", ROOT / "tests/threads/basic.mio", "--target=" + target,
+        "-o", image, "--lang", "en-US", "--verbose",
+    ], timeout=CLI_BUILD_TIMEOUT)
+    if code == 1 and not image.exists() and "E_LOWER UNSUPPORTED_THREADS_TARGET" in err:
+        return report.check(label, "PASS", "native", "", note="rejected at compile time: " + brief(err, 120))
+    problem = ("thread compiler produced an unexpected image" if image.exists() else
+               "missing unsupported-thread diagnostic (exit %s): %s" % (code, brief(err or out)))
+    return report.check(label, "FAIL", "native", problem)
 
 
 def darwin_worker_baseline(report, cli, work):
@@ -1905,6 +1908,8 @@ def select_reports(args):
 def summary(args):
     rows, overall, combined = [], "PASS", {}
     engine_rows = []
+    expected_source = source_revision()
+    expected_run = os.environ.get("GITHUB_RUN_ID")
     found = {}
     for path in sorted(Path(args.reports).rglob("report.json")):
         try:
@@ -1922,6 +1927,17 @@ def summary(args):
             continue
         data = json.loads(path.read_text())
         combined[target] = data
+        evidence_errors = []
+        if not expected_source or data.get("source_sha") != expected_source:
+            evidence_errors.append("report source %r does not match checkout %r"
+                                   % (data.get("source_sha"), expected_source))
+        if expected_run and data.get("run", {}).get("id") != expected_run:
+            evidence_errors.append("report does not belong to workflow run %s" % expected_run)
+        if not any(item["required"] for item in data["checks"]):
+            evidence_errors.append("report contains no required checks")
+        if evidence_errors:
+            data["checks"].append(dict(name="report-evidence", status="FAIL", engine="host",
+                                       required=True, reason=". ".join(evidence_errors)))
         if args.run_examples:
             checks = {item["name"]: item for item in data["checks"]}
             excluded = examples_native.exclusions(target)

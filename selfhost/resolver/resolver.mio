@@ -211,6 +211,7 @@ waza resolve_function(state: ResolverState, file_id: int64, node_id: int64, lite
     kaku node = node_at(state, file_id, node_id);
     kaku previous_function = state.current_function[0];
     kaku previous_depth = state.function_depth[0];
+    kaku previous_loop_depth = state.loop_depth[0];
     kaku function_symbol = -1;
     moshi (!literal) { function_symbol = resolve_local(state, state.current_scope[0], node.text); }
     sore {
@@ -232,6 +233,7 @@ waza resolve_function(state: ResolverState, file_id: int64, node_id: int64, lite
     kaku parent = enter_scope(state, scope_kind);
     state.current_function[0] = function_symbol;
     state.function_depth[0] = previous_depth + 1;
+    state.loop_depth[0] = 0;
     kaku type_count = 0;
     kaku parameter_count = node.integer;
     moshi (!literal) {
@@ -254,6 +256,7 @@ waza resolve_function(state: ResolverState, file_id: int64, node_id: int64, lite
     resolve_statements(state, file_id, node_at(state, file_id, body_id).children, iie);
     state.current_function[0] = previous_function;
     state.function_depth[0] = previous_depth;
+    state.loop_depth[0] = previous_loop_depth;
     leave_scope(state, parent);
 }
 
@@ -412,13 +415,16 @@ waza resolve_statement(state: ResolverState, file_id: int64, node_id: int64) -> 
     }
     moshi (kind == 20 || kind == 21) {
         moshi (state.loop_depth[0] == 0) {
-            add_error(state, ResolveErrorKind.InvalidControlFlow(), file_id, node_id, node.text, invalid_ref());
+            kaku keyword = "nukeru";
+            moshi (kind == 21) { keyword = "tsuzuku"; }
+            add_error(state, ResolveErrorKind.InvalidControlFlow(), file_id, node_id, keyword, invalid_ref());
         }
         kaesu;
     }
     moshi (kind == 31) {
         moshi (state.function_depth[0] == 0) {
-            add_error(state, ResolveErrorKind.InvalidControlFlow(), file_id, node_id, node.text, invalid_ref());
+            add_error(state, ResolveErrorKind.InvalidControlFlow(), file_id, node_id, "kaesu", invalid_ref());
+            kaesu;
         }
         moshi (len(node.children) > 0) { resolve_expression(state, file_id, node.children[0]); }
         kaesu;

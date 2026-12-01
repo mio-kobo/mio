@@ -65,6 +65,10 @@ class FormatterTests(unittest.TestCase):
              "/* 前置 */\nwaza f(\n    a: int64,\n    b: int64\n) -> unit { chant(\"mio  \", a + b); }\n".encode()),
             (b"kata Box{\nvalue:int64;\n}\nsentaku State{\nReady;\n}",
              b"kata Box {\n    value: int64;\n}\nsentaku State {\n    Ready;\n}\n"),
+            (b"kaku x=1;\nkaku y=2;\r\n",
+             b"kaku x = 1;\r\nkaku y = 2;\r\n"),
+            (b"// heading\r\n/* first\nsecond\r\nthird */\nkaku x=1;\n",
+             b"// heading\r\n/* first\nsecond\r\nthird */\r\nkaku x = 1;\r\n"),
         ]
         for source, expected in cases:
             self.both(source, expected, "--no-organize-imports")

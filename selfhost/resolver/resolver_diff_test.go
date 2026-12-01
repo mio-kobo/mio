@@ -237,6 +237,8 @@ func runGoResolver(source string) normalizedResolve {
 			result.errorKind = 0
 		} else if strings.Contains(err.Error(), "E0202") {
 			result.errorKind = 1
+		} else if strings.Contains(err.Error(), "E0203") || strings.Contains(err.Error(), "E0204") {
+			result.errorKind = 8
 		}
 		var structured *diagnostic.Diagnostic
 		if errors.As(err, &structured) {
@@ -299,6 +301,11 @@ func TestMioResolverErrorDifferential(t *testing.T) {
 	sources := []string{
 		"kaku value = missing;",
 		"waza bad(value: int64, value: int64) -> int64 { kaesu value; }",
+		"kaku value = 0; kaesu;",
+		"waza bad() -> unit { nukeru; }",
+		"waza bad() -> unit { tsuzuku; }",
+		"waza bad() -> unit { aida (hai) { kaku callback = waza () -> unit { nukeru; }; nukeru; } }",
+		"waza bad() -> unit { aida (hai) { kaku callback = waza () -> unit { tsuzuku; }; nukeru; } }",
 	}
 	actual := runMioResolver(t, sources)
 	for index, source := range sources {

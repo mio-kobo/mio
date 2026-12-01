@@ -46,6 +46,11 @@ func TestGolden(t *testing.T) {
 			"kaku x = 1;\r\nkaku y = 2;\r\n",
 		},
 		{
+			"mixed line endings inside comments are preserved",
+			"// heading\r\n/* first\nsecond\r\nthird */\nkaku x=1;\n",
+			"// heading\r\n/* first\nsecond\r\nthird */\r\nkaku x = 1;\r\n",
+		},
+		{
 			"BOM is kept",
 			"\xef\xbb\xbfkaku x=1;\n",
 			"\xef\xbb\xbfkaku x = 1;\n",

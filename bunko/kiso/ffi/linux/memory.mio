@@ -49,12 +49,20 @@ waza new_buffer_slot(bits: int64, length: int64, writable: bool, owned: bool, bo
     kaesu Buffer { ticket: Ticket { slot: slot, id: id }, error: "" };
 }
 
-// The slot of a live buffer whose root is still live, or -1.
-waza buffer_slot(buffer: Buffer) -> int64 {
+// The handle can release its own slot after its root becomes stale.
+waza buffer_ticket_slot(buffer: Buffer) -> int64 {
     kaku slot = buffer.ticket.slot;
     moshi (buffer.error != "" || slot < 0 || slot >= len(buffers)) { kaesu -1; }
+    kaku id = buffers[slot].id;
+    moshi (id == 0 || id != buffer.ticket.id) { kaesu -1; }
+    kaesu slot;
+}
+
+// The slot of a live buffer whose root is still live, or -1.
+waza buffer_slot(buffer: Buffer) -> int64 {
+    kaku slot = buffer_ticket_slot(buffer);
+    moshi (slot < 0) { kaesu -1; }
     kaku entry = buffers[slot];
-    moshi (entry.id != buffer.ticket.id || entry.id == 0) { kaesu -1; }
     moshi (entry.root_slot < 0 || entry.root_slot >= len(buffers) || buffers[entry.root_slot].id != entry.root_id) { kaesu -1; }
     kaesu slot;
 }
@@ -218,7 +226,7 @@ koukai waza read_only(buffer: Buffer) -> Buffer {
 
 // release drops a view or a borrowed buffer. An owned buffer must be freed instead.
 koukai waza release_buffer(buffer: Buffer) -> string {
-    kaku slot = buffer_slot(buffer);
+    kaku slot = buffer_ticket_slot(buffer);
     moshi (slot < 0) { kaku reason = stale_reason(buffer); set_call_error(reason); kaesu reason; }
     moshi (buffers[slot].owned) { set_call_error("E_FFI_OWNER an owned buffer is released with free"); kaesu "E_FFI_OWNER an owned buffer is released with free"; }
     // a borrowed root takes its views with it
