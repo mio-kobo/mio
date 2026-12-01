@@ -383,7 +383,7 @@ func (c *Checker) checkExpression(expr ast.Expression) (result Kind, err error) 
 
 			// 基础非空类型继续使用原有相等规则
 			switch left {
-			case KindInt8, KindInt16, KindInt32, KindInt, KindUint8, KindUint16, KindUint32, KindFloat32, KindFloat, KindBool, KindString, KindCPtr, KindUint64:
+			case KindInt8, KindInt16, KindInt32, KindInt, KindUint8, KindUint16, KindUint32, KindFloat32, KindFloat, KindBool, KindString, KindCPtr, KindUint64, KindResource:
 				return KindBool, nil
 
 			default:
