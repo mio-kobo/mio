@@ -868,6 +868,21 @@ exit "$result"
             report.save()
             self.assertEqual(native.summary(args), 1)
 
+    def test_distribution_native_summary_requires_successful_follower_jobs(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(native, "source_revision", return_value="a" * 40):
+            root = Path(directory)
+            reports = root / "reports"
+            for target in ("linux-amd64", "darwin-arm64", "windows-amd64"):
+                report = native.Report(target, reports / ("native-report-" + target))
+                report.check("native-execution", "PASS", "native")
+            args = type("Args", (), dict(reports=reports, output=root / "out", run_examples=False, targets=""))
+            for job_result in ("success", "failure", "cancelled", "skipped"):
+                with self.subTest(job_result=job_result), patch.dict(
+                    os.environ, NATIVE_LINUX_JOB_RESULT="success", NATIVE_DARWIN_ARM64_JOB_RESULT=job_result,
+                    NATIVE_WINDOWS_AMD64_JOB_RESULT="success",
+                ):
+                    self.assertEqual(native.summary(args), 0 if job_result == "success" else 1)
+
     def test_native_operation_ids_are_unique(self):
         """Socket, thread and (future) async native operations share one id space: a duplicate would silently dispatch to the wrong routine."""
         import re
@@ -922,6 +937,21 @@ exit "$result"
 
 class ThreadBenchmarkEvidenceTests(unittest.TestCase):
     complete = "start_join,1,20000\nfan_join,1,6400\npingpong,1,20000\nmpmc,1,400000\nalloc_1,1,2000000\nalloc_2,1,4000000\nalloc_4,1,8000000\n"
+
+    @unittest.skipUnless(hasattr(os, "wait4"), "requires POSIX child accounting")
+    def test_slow_sampling_cannot_hide_a_benchmark_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image = root / "image"
+            image.write_text("#!/bin/sh\nexec sleep 0.6\n")
+            image.chmod(0o755)
+            sampler = root / "sampler"
+            sampler.write_text("#!/bin/sh\nexec sleep 0.8\n")
+            sampler.chmod(0o755)
+            with patch.object(thread_bench, "SAMPLE", sampler):
+                result = thread_bench.run_once(image, 0.3, 0.05, root / "sample.txt")
+            self.assertTrue(result["timed_out"], result)
+            self.assertIsNone(result["exit"])
 
     def test_phase_comparison_reads_legacy_runs_and_fails_on_incomplete_evidence(self):
         with tempfile.TemporaryDirectory() as directory:

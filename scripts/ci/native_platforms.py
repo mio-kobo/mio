@@ -1965,10 +1965,16 @@ def summary(args):
         required, optional = (", ".join(f"{key} {value}" for key, value in sorted(group.items())) or "—"
                               for group in counts.values())
         rows.append(f"| {target} | {status} | {required} | {optional} | {data['seed']['status']} |")
-    jobs = {name: result for name, variable in (("linux", "NATIVE_LINUX_JOB_RESULT"), ("follower", "NATIVE_FOLLOWER_JOB_RESULT"),
-                                   ("linux-arm64", "NATIVE_LINUX_ARM64_JOB_RESULT"), ("darwin-amd64", "NATIVE_DARWIN_AMD64_JOB_RESULT"),
-                                   ("windows-arm64", "NATIVE_WINDOWS_ARM64_JOB_RESULT"))
-            if (result := os.environ.get(variable))}
+    job_variables = {
+        "linux": "NATIVE_LINUX_JOB_RESULT",
+        "follower": "NATIVE_FOLLOWER_JOB_RESULT",
+        "darwin-arm64": "NATIVE_DARWIN_ARM64_JOB_RESULT",
+        "windows-amd64": "NATIVE_WINDOWS_AMD64_JOB_RESULT",
+        "linux-arm64": "NATIVE_LINUX_ARM64_JOB_RESULT",
+        "darwin-amd64": "NATIVE_DARWIN_AMD64_JOB_RESULT",
+        "windows-arm64": "NATIVE_WINDOWS_ARM64_JOB_RESULT",
+    }
+    jobs = {name: os.environ[variable] for name, variable in job_variables.items() if variable in os.environ}
     if any(result != "success" for result in jobs.values()):
         overall = "FAIL"
     text = ["## Native verification: %s" % overall, "",

@@ -87,6 +87,9 @@ def build(mio, call, target, work, label, bunko_root, phase=None, symbols=False,
     return image, ""
 
 
+SAMPLE = Path("/usr/bin/sample")
+
+
 def run_once(image, budget, sample_after=0, sample_path=None):
     """Run one image under a budget with per-child resource usage from wait4 (user/system CPU, peak RSS, context switches of THIS process only, exact for
     runs that are killed at the budget too). The child gets its own process group so the budget kill reaches it. A run still alive after sample_after
@@ -95,7 +98,7 @@ def run_once(image, budget, sample_after=0, sample_path=None):
     start = time.monotonic()
     with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
         proc = subprocess.Popen([str(image)], stdout=out_f, stderr=err_f, start_new_session=True)
-        sampled, timed_out, status, usage = None, False, None, None
+        sampler, sampled, timed_out = None, None, False
         while True:
             pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
             if pid:
@@ -103,20 +106,31 @@ def run_once(image, budget, sample_after=0, sample_path=None):
             elapsed = time.monotonic() - start
             if elapsed >= budget:
                 timed_out = True
-                os.killpg(proc.pid, signal.SIGKILL)
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 _, status, usage = os.wait4(proc.pid, 0)
                 break
-            if sample_after and sampled is None and elapsed >= sample_after and sample_path and Path("/usr/bin/sample").exists():
-                taken = subprocess.run(["/usr/bin/sample", str(proc.pid), "3", "1", "-mayDie", "-file", str(sample_path)], capture_output=True, text=True, timeout=120)
-                sampled = taken.returncode == 0 and Path(sample_path).is_file()
-                continue
+            if sample_after and sampler is None and sampled is None and elapsed >= sample_after and sample_path and SAMPLE.is_file():
+                try:
+                    sampler = subprocess.Popen(
+                        [str(SAMPLE), str(proc.pid), "3", "1", "-mayDie", "-file", str(sample_path)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
+                except OSError:
+                    sampled = False
             time.sleep(0.005)
         wall = time.monotonic() - start
-        proc.returncode = 0
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        if sampler is not None:
+            if sampler.poll() is None:
+                sampler.kill()
+            sampled = sampler.wait() == 0 and Path(sample_path).is_file()
         out_f.seek(0)
         err_f.seek(0)
         out, err = out_f.read().decode(errors="replace"), err_f.read().decode(errors="replace")
-    code = None if timed_out else os.waitstatus_to_exitcode(status)
+    code = None if timed_out else proc.returncode
     scale = 1024 if platform.system() == "Linux" else 1   # ru_maxrss is KiB on Linux, bytes on macOS
     return dict(exit=code, timed_out=timed_out, wall_s=round(wall, 3), user_s=round(usage.ru_utime, 3), system_s=round(usage.ru_stime, 3), stdout=out,
                 stderr=err[-2000:], stderr_full=err, sampled=sampled, maxrss_bytes=usage.ru_maxrss * scale,

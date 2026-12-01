@@ -36,6 +36,15 @@ def triggers(document):
 
 
 class WorkflowYamlTests(unittest.TestCase):
+    def test_distribution_native_summary_receives_all_native_job_results(self):
+        summary = load('distribution-pr.yml')['jobs']['summary']
+        step = next(step for step in summary['steps'] if 'native_platforms.py summary' in step.get('run', ''))
+        self.assertEqual(step.get('env'), {
+            'NATIVE_LINUX_JOB_RESULT': '${{ needs.linux.result }}',
+            'NATIVE_DARWIN_ARM64_JOB_RESULT': '${{ needs.follower-darwin-arm64.result }}',
+            'NATIVE_WINDOWS_AMD64_JOB_RESULT': '${{ needs.follower-windows-amd64.result }}',
+        })
+
     def test_every_workflow_is_valid_yaml_with_triggers_and_jobs(self):
         paths = sorted(WORKFLOWS.glob('*.yml'))
         self.assertTrue(paths)
