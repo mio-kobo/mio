@@ -938,6 +938,30 @@ exit "$result"
 class ThreadBenchmarkEvidenceTests(unittest.TestCase):
     complete = "start_join,1,20000\nfan_join,1,6400\npingpong,1,20000\nmpmc,1,400000\nalloc_1,1,2000000\nalloc_2,1,4000000\nalloc_4,1,8000000\n"
 
+    def test_instrumented_summary_checks_missing_and_incomplete_evidence(self):
+        for bad_probe in (None, "PARTIAL", "missing"):
+            with self.subTest(bad_probe=bad_probe), tempfile.TemporaryDirectory() as directory:
+                report = native.Report("darwin-arm64", Path(directory) / "native")
+                if bad_probe != "missing":
+                    path = report.logs / "thread-observe" / "report.json"
+                    path.parent.mkdir()
+                    phases = {
+                        phase: {"contenders": {
+                            label: {"status": "COMPLETE", "runs": [
+                                {"status": "COMPLETE", "observation": {"gc.gc_count": 1}},
+                            ]}
+                            for label in ("observed", "observed-noretention")
+                        }}
+                        for phase in ("alloc_1", "alloc_2", "pingpong", "mpmc_probe")
+                    }
+                    if bad_probe:
+                        probe = phases["mpmc_probe"]["contenders"]["observed"]
+                        probe.update(status=bad_probe, runs=[{"status": bad_probe}])
+                    path.write_text(json.dumps({"phases": phases}))
+                with patch.object(native, "run", return_value=(0, "", "", 0)):
+                    native.darwin_thread_observe(report, Path("mio"), Path(directory) / "work")
+                self.assertEqual(report.checks[-1]["status"], "FAIL" if bad_probe else "PASS")
+
     @unittest.skipUnless(hasattr(os, "wait4"), "requires POSIX child accounting")
     def test_slow_sampling_cannot_hide_a_benchmark_timeout(self):
         with tempfile.TemporaryDirectory() as directory:
