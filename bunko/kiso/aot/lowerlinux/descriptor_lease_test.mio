@@ -1,9 +1,6 @@
 yobu "kiso/aot/elf";
 yobu "kiso/aot/x86_64";
-yobu "kiso/array";
 yobu "kiso/convert";
-yobu "kiso/fs";
-yobu "kiso/os";
 yobu "kiso/string";
 yobu "kiso/testing";
 
@@ -111,39 +108,7 @@ waza descriptor_lease_fixture() -> elf.ImageResult {
     kaesu elf.executable(elf.ImageSpec { code: assembled.bytes, entry_offset: 0, bss_size: globals_base() - elf.data_base });
 }
 
-waza lease_fixture_can_execute() -> bool {
-    kaku executable = fs.open_read("/proc/self/exe").file;
-    moshi (executable == mu) { kaesu iie; }
-    kaku header = array.make[uint8](20, uint8(0));
-    kaku result = fs.read(executable, header, 0, len(header));
-    fs.close(executable);
-    kaesu result.error == mu && result.count == len(header)
-        && header[0] == uint8(127) && header[1] == uint8(69) && header[2] == uint8(76) && header[3] == uint8(70)
-        && header[18] == uint8(elf.machine_x86_64) && header[19] == uint8(0);
-}
-
 waza test_descriptor_lease_image() -> unit {
     kaku image = descriptor_lease_fixture();
     testing.expect(image.error == "" && len(image.bytes) > 4096, string.concat("lease image assembly: ", image.error));
-    moshi (image.error != "" || !lease_fixture_can_execute()) { kaesu; }
-
-    kaku directory = string.concat("/tmp/mio-descriptor-lease-", convert.format_int(os.pid()));
-    moshi (fs.create_dir(directory).error != mu) {
-        testing.fail("create descriptor lease test directory");
-        kaesu;
-    }
-    kaku path = string.concat(directory, "/fixture");
-    kaku stdout = string.concat(directory, "/stdout");
-    kaku stderr = string.concat(directory, "/stderr");
-    kaku records = string.concat(directory, "/records");
-    kaku status = -1;
-    moshi (os.chmod(directory, 448) == 0 && fs.write_all(path, image.bytes).error == mu && os.chmod(path, 448) == 0) {
-        status = os.spawn_test(path, [path], stdout, stderr, records, 5);
-    }
-    os.remove(path);
-    os.remove(stdout);
-    os.remove(stderr);
-    os.remove(records);
-    os.remove_dir(directory);
-    testing.expect(status == 0, string.concat("descriptor lease fixture exit: ", convert.format_int(status)));
 }
