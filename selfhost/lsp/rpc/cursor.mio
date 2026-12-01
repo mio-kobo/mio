@@ -71,6 +71,23 @@ kata CallCursor {
     callee: int64;
     argument: int64;
 }
+waza call_callee(tokens: []lexer.Token, opening: int64) -> int64 {
+    kaku callee = opening - 1;
+    // Generic type applications end in a bracket before the call's parenthesis.
+    moshi (callee >= 0 && lexer.token_kind_code(tokens[callee].kind) == 29) {
+        kaku depth = 1;
+        callee = callee - 1;
+        aida (callee >= 0 && depth>0) {
+            kaku code = lexer.token_kind_code(tokens[callee].kind);
+            moshi (code == 29) { depth = depth + 1; }
+            moshi (code == 28) { depth = depth - 1; }
+            callee = callee - 1;
+        }
+    }
+    moshi (callee<0 || lexer.token_kind_code(tokens[callee].kind) != 2) { kaesu -1; }
+    moshi (callee>0 && lexer.token_kind_code(tokens[callee - 1].kind) == 32) { kaesu -1; }
+    kaesu callee;
+}
 waza call_cursor(tokens: []lexer.Token, offset: int64) -> CallCursor? {
     kaku opens: []int64 = [];
     kaku arguments: []int64 = [];
@@ -113,27 +130,12 @@ waza call_cursor(tokens: []lexer.Token, offset: int64) -> CallCursor? {
         }
         at = at + 1;
     }
-    moshi (len(opens) == 0) {
-        kaesu mu;
+    // A grouped expression can sit inside the active argument of a call.
+    kaku top = len(opens) - 1;
+    aida (top >= 0) {
+        kaku callee = call_callee(tokens, opens[top]);
+        moshi (callee >= 0) { kaesu CallCursor { callee: callee, argument: arguments[top] }; }
+        top = top - 1;
     }
-    kaku opening = opens[len(opens) - 1];
-    kaku callee = opening - 1;
-    // Generic type applications end in a bracket before the call's parenthesis.
-    moshi (callee >= 0 && lexer.token_kind_code(tokens[callee].kind) == 29) {
-        kaku depth = 1;
-        callee = callee - 1;
-        aida (callee >= 0 && depth>0) {
-            kaku code = lexer.token_kind_code(tokens[callee].kind);
-            moshi (code == 29) {
-                depth = depth + 1;
-            }
-            moshi (code == 28) {
-                depth = depth - 1;
-            }
-            callee = callee - 1;
-        }
-    }
-    moshi (callee<0 || lexer.token_kind_code(tokens[callee].kind) != 2) { kaesu mu; }
-    moshi (callee>0) { moshi (lexer.token_kind_code(tokens[callee - 1].kind) == 32) { kaesu mu; } }
-    kaesu CallCursor { callee: callee, argument: arguments[len(arguments) - 1] };
+    kaesu mu;
 }
