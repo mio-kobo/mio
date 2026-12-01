@@ -87,21 +87,22 @@ def check_fs_handle_cleanup(image):
         resource.setrlimit(resource.RLIMIT_NOFILE, (needed, hard))
 
     failures = []
-    for kind in ("directory", "file", "iteration"):
+    for kind in ("directory", "file", "iteration", "iteration-interrupted"):
         if kind == "file" and hard != resource.RLIM_INFINITY and hard < needed:
             print(f"fs_handle_cleanup file: SKIP (RLIMIT_NOFILE hard limit {hard} below {needed})")
             continue
         setup = raise_file_limit if kind == "file" and soft != resource.RLIM_INFINITY and soft < needed else None
         command = [image, kind]
-        if kind == "iteration":
+        if kind in ("iteration", "iteration-interrupted"):
             strace = shutil.which("strace")
             if strace is None:
-                print("fs_handle_cleanup iteration: SKIP (strace not installed)")
+                print(f"fs_handle_cleanup {kind}: SKIP (strace not installed)")
                 continue
             # The initial descriptor count uses two getdents64 calls, one
             # for the entries and one for EOF. Fail the next enumeration.
+            errno = "EINTR" if kind == "iteration-interrupted" else "EIO"
             command = [strace, "-qq", "-o", os.devnull, "-e", "trace=getdents64",
-                       "-e", "inject=getdents64:error=EIO:when=3", *command]
+                       "-e", f"inject=getdents64:error={errno}:when=3", *command]
         try:
             result = subprocess.run(command, capture_output=True, timeout=120, preexec_fn=setup)
         except subprocess.TimeoutExpired:
