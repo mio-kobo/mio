@@ -701,6 +701,17 @@ func TestMioParserDifferentialCorpus(t *testing.T) {
 	t.Logf("定向语料：有效 %d，非法 %d", valid, invalid)
 }
 
+func TestIndexAndTypeApplicationDisambiguation(t *testing.T) {
+	corpus := [][]byte{
+		[]byte(`values[(position)]; values[[1][0]]; values[INDEX] = 42;`),
+		[]byte(`callbacks[(0)](42); rows[[(0)][0]].field;`),
+		[]byte(`accept[(int64) -> int64](callback); accept[[]int64]([42]); Box[(int64)] { value: 42 };`),
+	}
+	if valid, invalid := compareCorpus(t, corpus); valid != len(corpus) || invalid != 0 {
+		t.Fatalf("valid=%d invalid=%d, want all %d forms to parse", valid, invalid, len(corpus))
+	}
+}
+
 // 测试固定种子的表达式 AST 差分
 func TestMioParserDifferentialRandomExpressions(t *testing.T) {
 	random := rand.New(rand.NewSource(20261016))
