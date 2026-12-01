@@ -28,6 +28,8 @@ Workers may capture stable scalar bindings and library Channels. A factory can c
 
 A stable local alias of a boundary function can be called directly. Storing the boundary function in a container, or passing it to an unknown indirect caller, is rejected when the checker cannot establish its effect. An unconstrained generic wrapper cannot publish an arbitrary mutable `T`. Give the wrapper a concrete payload type and transfer its local at the send site. External C functions require an independently established worker-safe call path. See [Darwin FFI](darwin-ffi-abi.md).
 
+On Linux AMD64, threaded native filesystem, TCP and Reactor calls hold a generation-checked lease on each descriptor they use. Close retires the handle immediately, so later calls report a closed handle. Calls already in progress keep using the original descriptor until they return through ordinary I/O completion, a wake or a timeout where the operation supports one. The final lease closes the descriptor and releases its slot for reuse. A deferred close reports successful retirement, while an immediate close can report a kernel error.
+
 ## Original proposal at `4f347fd`
 
 The remaining sections preserve the original audit, owner decisions and implementation milestones. Each historical limitation describes the stage in which it was observed.
