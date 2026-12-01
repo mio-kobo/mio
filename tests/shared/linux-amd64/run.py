@@ -175,7 +175,7 @@ def main():
         return 2
     libs = out / "lib"
     libs.mkdir(parents=True)
-    base = ["--bunko-root", args.bunko_root]
+    base = ["--bunko-root", args.bunko_root, "--lang=en-US"]
 
     # ---- A. independent libraries and B. the aggregate, built individually from real module directories
     sizes = {}

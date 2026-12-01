@@ -634,13 +634,14 @@ def mio_test_protocol(report, cli, work):
         'waza test_also_good() -> unit { testing.expect(hai, "ok"); }\n'
         'waza test_failed() -> unit { testing.fail("explicit failure"); }\n'
         'waza test_skipped() -> unit { testing.skip("not on this host"); }\n')
-    code, out, err, _ = run(report, "mio-test-protocol-all", [cli, "test", "mixed"], cwd=project)
+    command = [cli, "test", "mixed", "--lang=en-US"]
+    code, out, err, _ = run(report, "mio-test-protocol-all", command, cwd=project)
     text = out + err
     ok = (code != 0 and "Tests complete: 2 passed, 2 failed" in text and "FAIL: test_bad" in text and
           "assertion failed: one is not two" in text and "PASS: test_good" in text and "PASS: test_also_good" in text and
           "FAIL: test_failed" in text and "explicit failure" in text and "Tests skipped: 1" in text and
           "PASS: test_skipped" not in text)
-    code2, out2, err2, _ = run(report, "mio-test-protocol-filter", [cli, "test", "mixed", "--run=good"], cwd=project)
+    code2, out2, err2, _ = run(report, "mio-test-protocol-filter", [*command, "--run=good"], cwd=project)
     ok2 = code2 == 0 and "Tests complete: 2 passed, 0 failed" in out2 + err2 and "test_bad" not in out2 + err2
     report.check("mio-test-protocol", "PASS" if ok and ok2 else "FAIL", "native",
                  "" if ok and ok2 else "unexpected result: %s | %s" % (brief(text), brief(out2 + err2)))
