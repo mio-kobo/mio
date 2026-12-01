@@ -54,6 +54,9 @@ func TestSubcommandHelpIsDistinctAndLocalized(t *testing.T) {
 	if !strings.Contains(test.String(), "mio test <directory") || !strings.Contains(test.String(), "--run=<regexp>") {
 		t.Fatalf("test help = %q", test.String())
 	}
+	if !strings.Contains(test.String(), "--format=<format>") {
+		t.Fatalf("test help does not document the parsed format option: %q", test.String())
+	}
 }
 
 func TestUnknownHelpCommand(t *testing.T) {

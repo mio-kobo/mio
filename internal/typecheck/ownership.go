@@ -154,6 +154,7 @@ func (c *Checker) checkOwnership(program *ast.Program, thread bool) []error {
 		consts:   map[resolver.Symbol]struct{}{},
 		reached:  map[resolver.Symbol]struct{}{},
 		captured: map[resolver.Symbol]struct{}{},
+		assigned: map[resolver.Symbol]bool{},
 
 		functions:  map[resolver.Symbol]*ast.FunctionStatement{},
 		summaries:  map[resolver.Symbol]*ownSummary{},
@@ -173,10 +174,10 @@ func (c *Checker) checkOwnership(program *ast.Program, thread bool) []error {
 			}
 		}
 	}
+	p.scanReach(program)
 	if p.thread {
 		p.indexBoundaryUses(program)
 	}
-	p.scanReach(program)
 	// Top-level code is analysed as one straight-line "function"; each function body is analysed on its own.
 	top := &ownFunction{pass: p, declared: map[resolver.Symbol]struct{}{}, params: map[resolver.Symbol]struct{}{}}
 	state := newOwnState()
@@ -219,12 +220,14 @@ func (p *ownershipPass) function(parameters []*ast.Identifier, body *ast.BlockSt
 		return
 	}
 	f := &ownFunction{pass: p, declared: map[resolver.Symbol]struct{}{}, params: map[resolver.Symbol]struct{}{}}
+	state := newOwnState()
 	for _, parameter := range parameters {
 		if sym, ok := p.c.resolver.BindingOf(parameter); ok {
 			f.params[sym] = struct{}{}
+			p.incomingParameter(state, sym)
 		}
 	}
-	f.block(body, newOwnState())
+	f.block(body, state)
 }
 
 // scanReach records (a) top-level variables referenced from inside any function and (b) variables referenced from inside a function literal.
@@ -284,6 +287,9 @@ func (p *ownershipPass) scanReach(program *ast.Program) {
 			visitExpr(n.Value, ld, inF, own)
 		case *ast.AssignStatement:
 			note(n.Name, ld, inF, own)
+			if sym, bound := p.c.resolver.BindingOf(n.Name); bound {
+				p.assigned[sym] = true
+			}
 			visitExpr(n.Value, ld, inF, own)
 		case *ast.IndexAssignStatement:
 			visitExpr(n.Target, ld, inF, own)
@@ -654,7 +660,7 @@ func (f *ownFunction) transfer(n *ast.TransferExpression, st *ownState) {
 		_, escaped := st.escaped[member]
 		_, global := f.pass.c.globals[member]
 		_, captured := f.pass.captured[member]
-		if escaped || f.isParam(member) || captured || (global && member != sym) {
+		if escaped || f.isParam(member) && !f.pass.assigned[member] || captured || (global && member != sym) {
 			invalid("它可能已被全局变量或分析无法看到的代码持有", "不要把该值传给会保存它的函数，或在转移前重新创建它")
 			return
 		}

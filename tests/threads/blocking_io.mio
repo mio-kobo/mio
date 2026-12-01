@@ -34,6 +34,11 @@ waza worker(mode: string, path: string, ready: thread.Channel<int64>) -> int64 {
     }
     thread.send[int64](ready, 1);
     moshi (mode == "poll") { kaesu os.stdin_wait(-1); }
+    moshi (mode == "directory") {
+        kaku entries = fs.read_dir("/proc/self/fd");
+        moshi (entries.error != mu || len(entries.entries) == 0) { kaesu -1; }
+        kaesu 1;
+    }
     kaesu os.spawn("/bin/sh", ["sh", "-c", "read answer"]);
 }
 
@@ -41,7 +46,7 @@ waza run(mode: string, path: string) -> unit {
     kaku ready = thread.channel_new[int64](1, 0);
     kaku handle = thread.start(waza () -> int64 { kaesu worker(mode, path, ready); });
     moshi (handle <= 0 || thread.receive[int64](ready).closed) { os.exit(1); }
-    moshi (mode == "open" && os.stdin_wait(-1) != 1) { os.exit(1); }
+    moshi ((mode == "open" || mode == "directory") && os.stdin_wait(-1) != 1) { os.exit(1); }
     kaku count = 0;
     aida (count < 20000) {
         kaku junk = array.make[int64](512, count);

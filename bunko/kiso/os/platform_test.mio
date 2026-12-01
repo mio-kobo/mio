@@ -3,6 +3,7 @@ yobu "kiso/fs";
 yobu "kiso/string";
 yobu "kiso/convert";
 yobu "kiso/bytes";
+yobu "kiso/array";
 
 waza scratch(name: string) -> string {
     kaku root = "/tmp";
@@ -76,4 +77,86 @@ waza test_process_errors() -> unit {
     testing.expect(spawn_test(missing, [missing], "a", "b", "c", 0) == 126, "a zero CPU budget is a setup failure (126)");
     testing.expect(spawn_test(missing, [missing], "a", "b", "c", 3601) == 126, "more than 3600 seconds is a setup failure (126)");
     testing.expect(stdin_wait(-2) == -22 && stdin_wait(2147483648) == -22, "invalid stdin timeouts are -EINVAL");
+}
+
+waza test_canonical_path_with_many_open_files() -> unit {
+    // Linux AMD64 needs a three-digit descriptor for the regression. Use a
+    // portable count elsewhere, including Windows ARM64's 64-entry table.
+    kaku count = 32;
+    moshi (linux_image_machine() == 62) { count = 110; }
+    kaku directory = scratch("canonical-open-files");
+    kaku created = fs.create_dir(directory);
+    testing.expect(created.error == mu, "create the scratch directory");
+    moshi (created.error != mu) { kaesu; }
+    kaku file = string.concat(directory, "/entry");
+    testing.expect(fs.write_all(file, [65]).error == mu, "create the file to resolve");
+    kaku expected = canonical_path(file);
+    testing.expect(expected != mu, "resolve the file before opening handles");
+    kaku held: []fs.File = [];
+    aida (len(held) < count) {
+        kaku opened = fs.open_read(file).file;
+        moshi (opened != mu) { array.push(held, opened); }
+        sore { nukeru; }
+    }
+    testing.expect(len(held) == count, "hold the requested number of independent file handles");
+    testing.expect(canonical_path(file) == expected, "opening more files does not change the canonical path");
+    aida (len(held) > 0) {
+        fs.close(held[len(held) - 1]);
+        array.truncate(held, len(held) - 1);
+    }
+    testing.expect(remove(file) == 0 && remove_dir(directory) == 0, "cleanup");
+}
+
+waza linux_image_machine() -> int64 {
+    kaku executable = fs.open_read("/proc/self/exe").file;
+    moshi (executable == mu) { kaesu 0; }
+    kaku header = array.make[uint8](20, uint8(0));
+    kaku result = fs.read(executable, header, 0, len(header));
+    fs.close(executable);
+    // ELF magic and little-endian e_machine.
+    moshi (result.error == mu && result.count == len(header)
+        && header[0] == uint8(127) && header[1] == uint8(69)
+        && header[2] == uint8(76) && header[3] == uint8(70)
+        && header[5] == uint8(1)) { kaesu int64(header[18]) + 256 * int64(header[19]); }
+    kaesu 0;
+}
+
+waza test_canonical_path_in_nested_directories() -> unit {
+    kaku root = scratch("canonical-long");
+    kaku created = fs.create_dir(root);
+    testing.expect(created.error == mu, "create the scratch directory");
+    moshi (created.error != mu) { kaesu; }
+    kaku absolute_root = canonical_path(root);
+    testing.expect(absolute_root != mu, "resolve the scratch directory");
+    kaku machine = linux_image_machine();
+    kaku long_path = machine == 62 || machine == 183;
+    kaku part = "/child";
+    kaku depth = 4;
+    // Linux AMD64 and ARM64 can retry a full procfs readlink with more space.
+    moshi (long_path) {
+        part = "/012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
+        depth = 14;
+    }
+    kaku nested: []string = [root];
+    kaku suffix = "";
+    aida (len(nested) < depth) {
+        kaku next = string.concat(nested[len(nested) - 1], part);
+        kaku added = fs.create_dir(next);
+        moshi (added.error != mu) { nukeru; }
+        array.push(nested, next);
+        suffix = string.concat(suffix, part);
+    }
+    kaku deepest = nested[len(nested) - 1];
+    testing.expect(len(nested) == depth, "create all nested directories");
+    moshi (long_path) {
+        testing.expect(string.byte_len(deepest) > 1024, "create a path beyond the initial buffer size");
+    }
+    moshi (absolute_root != mu) {
+        kaku expected: string? = string.concat(absolute_root, suffix);
+        testing.expect(canonical_path(deepest) == expected, "resolve the complete long path");
+    }
+    aida (len(nested) > 0) {
+        testing.expect(remove_dir(nested[len(nested) - 1]) == 0, "remove the scratch directory");
+        array.truncate(nested, len(nested) - 1);
+    }
 }

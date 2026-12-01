@@ -2,23 +2,23 @@
 import os
 from pathlib import Path
 import selectors
+import shutil
 import signal
 import subprocess
 import tempfile
 import time
 
 
-def waited_in_open(process):
+def waited_in_syscall(process, number):
     deadline = time.monotonic() + 30
     tasks = Path(f"/proc/{process.pid}/task")
+    prefix = f"{number} ".encode()
     while process.poll() is None and time.monotonic() < deadline:
         for task in tasks.iterdir():
             if task.name == str(process.pid):
                 continue
             try:
-                # Linux AMD64's raw open syscall is 2. The worker sends
-                # readiness before opening its FIFO and has no other open.
-                if (task / "syscall").read_bytes().startswith(b"2 "):
+                if (task / "syscall").read_bytes().startswith(prefix):
                     return True
             except FileNotFoundError:
                 continue
@@ -33,7 +33,8 @@ def check_fifo_open(image):
         with subprocess.Popen([str(Path(image).resolve()), "open", str(path)], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as process:
             try:
-                if not waited_in_open(process):
+                # The worker sends readiness before its only open call.
+                if not waited_in_syscall(process, 2):
                     return ["open: worker did not reach the FIFO open within 30 seconds"]
                 process.stdin.write(b"\n")
                 process.stdin.flush()
@@ -59,8 +60,43 @@ def check_fifo_open(image):
     return []
 
 
+def check_directory_read(image):
+    strace = shutil.which("strace")
+    if strace is None:
+        print("blocking_io directory: SKIP (strace not installed)")
+        return []
+    with tempfile.TemporaryDirectory() as directory:
+        trace = Path(directory) / "getdents.trace"
+        # Keep Popen's PID as the Mio process so /proc can identify the worker.
+        command = [strace, "-Dfqq", "-o", str(trace), "-e", "trace=getdents64,write",
+                   "-e", "inject=getdents64:delay_enter=10s:when=1", str(Path(image).resolve()), "directory"]
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              start_new_session=True) as process:
+            try:
+                if not waited_in_syscall(process, 217):
+                    return ["directory: worker did not reach getdents64 within 30 seconds"]
+                output, errors = process.communicate(b"\n", timeout=30)
+                if (process.returncode, output, errors) != (0, b"20000\n1\n", b""):
+                    return [f"directory: exit {process.returncode}, stdout {output!r}, stderr {errors!r}"]
+                # A successful allocation alone is insufficient: prove it
+                # completed before the delayed getdents64 call returned.
+                calls = trace.read_text()
+                checksum = calls.find('write(1, "20000\\n"')
+                refill = calls.find("(DELAYED)")
+                if checksum < 0 or refill < 0 or checksum >= refill:
+                    return ["directory: allocator checksum did not precede the delayed getdents64 result"]
+            except (OSError, subprocess.TimeoutExpired) as error:
+                return [f"directory: {error}"]
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+    return []
+
+
 def check(image):
     problems = check_fifo_open(image)
+    problems.extend(check_directory_read(image))
     for mode, expected in (("read", 81), ("write", 1048576), ("poll", 1), ("spawn", 0)):
         with subprocess.Popen([str(Path(image).resolve()), mode], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as process:

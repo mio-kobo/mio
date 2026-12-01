@@ -38,6 +38,25 @@ bunko_matrix = load("ci_bunko_matrix", HERE / "bunko_matrix.py")
 
 
 class ContractTests(unittest.TestCase):
+    def test_mio_test_protocol_pins_the_locale_of_its_text_oracle(self):
+        all_tests = ("Tests complete: 2 passed, 2 failed\nTests skipped: 1\n"
+                     "FAIL: test_bad\nassertion failed: one is not two\n"
+                     "PASS: test_good\nPASS: test_also_good\nFAIL: test_failed\nexplicit failure\n")
+        filtered = "Tests complete: 2 passed, 0 failed\n"
+
+        def run_test(report, label, command, **kwargs):
+            if "--lang=en-US" not in command:
+                return 1, "测试完成", "", 0
+            if "--run=good" in command:
+                return 0, filtered, "", 0
+            return 1, all_tests, "", 0
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(native, "run", side_effect=run_test):
+            root = Path(directory)
+            report = native.Report("linux-amd64", root / "report")
+            native.mio_test_protocol(report, "mio", root / "work")
+            self.assertEqual(report.checks[-1]["status"], "PASS")
+
     def test_native_cli_version_matches_checkout_or_distribution(self):
         cases = (
             (None, "2.2.0-dev", "PASS"),

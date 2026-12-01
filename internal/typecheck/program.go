@@ -220,7 +220,7 @@ func (c *Checker) checkStatement(stmt ast.Statement) error {
 			)
 		}
 
-		if symbol.Kind != resolver.SymbolVariable {
+		if symbol.Kind != resolver.SymbolVariable && symbol.Kind != resolver.SymbolParameter {
 			return fmt.Errorf(
 				"cannot assign to %s %q",
 				symbol.Kind,

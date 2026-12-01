@@ -1,14 +1,59 @@
 package typecheck
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
+	"Mio/internal/ast"
 	"Mio/internal/lexer"
 	"Mio/internal/parser"
 	"Mio/internal/resolver"
 	"Mio/internal/token"
 )
+
+func TestOwnershipSummaryUsesIncomingParameterIdentity(t *testing.T) {
+	cases := []struct {
+		name, source string
+		result       map[int]struct{}
+		linked       [][]int
+	}{
+		{"fresh result", "waza f(x: []int64) -> []int64 { x = [1]; kaesu x; }", map[int]struct{}{}, nil},
+		{"saved input", "waza f(x: []int64) -> []int64 { kaku saved = x; x = [1]; kaesu saved; }", map[int]struct{}{0: {}}, nil},
+		{"rebound to a second input", "waza f(x: []int64, y: []int64) -> []int64 { x = y; kaesu x; }", map[int]struct{}{1: {}}, nil},
+		{"store before rebinding", "waza f(x: [][]int64, y: []int64) -> unit { x[0] = y; x = [[1]]; }", map[int]struct{}{}, [][]int{{0, 1}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l, err := lexer.NewChecked(tc.source, token.CurrentVersion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			program, err := parser.New(l).ParseProgram()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := resolver.New()
+			if err := r.ResolveProgram(program); err != nil {
+				t.Fatal(err)
+			}
+			checker := NewWithResolver(r)
+			if err := checker.CheckProgram(program); err != nil {
+				t.Fatal(err)
+			}
+			pass := ownershipPass{
+				c: checker, assigned: map[resolver.Symbol]bool{},
+				reached: map[resolver.Symbol]struct{}{}, captured: map[resolver.Symbol]struct{}{},
+			}
+			pass.scanReach(program)
+			fn := program.Statements[0].(*ast.FunctionStatement)
+			summary := pass.summarize(fn)
+			if summary == nil || !reflect.DeepEqual(summary.resultParams, tc.result) || !reflect.DeepEqual(summary.linked, tc.linked) {
+				t.Fatalf("summary = %+v, want result %v and links %v", summary, tc.result, tc.linked)
+			}
+		})
+	}
+}
 
 // checkCurrent runs lexer, parser, resolver and checker at the current language version (where yuzuru is reserved).
 func checkCurrent(input string) error {

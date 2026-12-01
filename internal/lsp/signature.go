@@ -164,6 +164,7 @@ func incompleteCallContext(text string, offset int) (string, int, int, bool) {
 		tokens = append(tokens, current)
 	}
 	openIndex := -1
+	calleeIndex := -1
 	depth := 0
 	for index := len(tokens) - 1; index >= 0; index-- {
 		switch tokens[index].Type {
@@ -171,7 +172,11 @@ func incompleteCallContext(text string, offset int) (string, int, int, bool) {
 			depth++
 		case token.LParen:
 			if depth == 0 {
-				openIndex = index
+				// 分组括号可以位于仍待补全的外层调用中。
+				if callee := incompleteCallCallee(tokens, index); callee >= 0 {
+					openIndex = index
+					calleeIndex = callee
+				}
 			} else {
 				depth--
 			}
@@ -180,34 +185,7 @@ func incompleteCallContext(text string, offset int) (string, int, int, bool) {
 			break
 		}
 	}
-	if openIndex <= 0 {
-		return "", 0, 0, false
-	}
-	calleeIndex := openIndex - 1
-	// 跳过显式类型实参 `ident[T](...)`。
-	for calleeIndex >= 0 && tokens[calleeIndex].Type == token.RBracket {
-		opened := -1
-		bracketDepth := 0
-		for index := calleeIndex; index >= 0; index-- {
-			switch tokens[index].Type {
-			case token.RBracket:
-				bracketDepth++
-			case token.LBracket:
-				bracketDepth--
-				if bracketDepth == 0 {
-					opened = index
-				}
-			}
-			if opened >= 0 {
-				break
-			}
-		}
-		if opened <= 0 {
-			return "", 0, 0, false
-		}
-		calleeIndex = opened - 1
-	}
-	if calleeIndex < 0 || tokens[calleeIndex].Type != token.Ident {
+	if openIndex < 0 {
 		return "", 0, 0, false
 	}
 	active := 0
@@ -231,4 +209,38 @@ func incompleteCallContext(text string, offset int) (string, int, int, bool) {
 		}
 	}
 	return tokens[calleeIndex].Literal, tokens[calleeIndex].Start.Offset, active, true
+}
+
+func incompleteCallCallee(tokens []token.Token, openIndex int) int {
+	calleeIndex := openIndex - 1
+	// 跳过显式类型实参 `ident[T](...)`。
+	for calleeIndex >= 0 && tokens[calleeIndex].Type == token.RBracket {
+		opened := -1
+		bracketDepth := 0
+		for index := calleeIndex; index >= 0; index-- {
+			switch tokens[index].Type {
+			case token.RBracket:
+				bracketDepth++
+			case token.LBracket:
+				bracketDepth--
+				if bracketDepth == 0 {
+					opened = index
+				}
+			}
+			if opened >= 0 {
+				break
+			}
+		}
+		if opened <= 0 {
+			return -1
+		}
+		calleeIndex = opened - 1
+	}
+	if calleeIndex < 0 || tokens[calleeIndex].Type != token.Ident {
+		return -1
+	}
+	if calleeIndex > 0 && tokens[calleeIndex-1].Type == token.Function {
+		return -1
+	}
+	return calleeIndex
 }

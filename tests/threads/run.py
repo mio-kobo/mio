@@ -77,6 +77,37 @@ NEGATIVE = {"reject_use_after_send": "E0702", "reject_alias_send": "E0704", "rej
 STRESS_SKIPPED = {"alloc_lock", "reclaim", "lifecycle_cycles", "creation_limit", "shutdown_active"}   # stress collects on every allocation: 19 GiB of garbage (reclaim) or thousands of threads would take far too long
 
 
+def check_descriptor_lease(mio, bunko_root, work):
+    # Build the same private emitter used by the reference-VM unit test, with a
+    # native entry point that writes its ELF image into this temporary directory.
+    source = work / "descriptor-lease-source"
+    source.mkdir()
+    lowering = Path(bunko_root) / "kiso/aot/lowerlinux"
+    fixture = lowering / "descriptor_lease_test.mio"
+    for path in sorted(lowering.glob("*.mio")):
+        if not path.name.endswith("_test.mio"):
+            shutil.copy2(path, source)
+    shutil.copy2(fixture, source / "descriptor_lease_fixture.mio")
+    shutil.copy2(HERE / "descriptor_lease.mio", source / "main.mio")
+
+    generator = work / "descriptor-lease-generator"
+    image = work / "descriptor-lease"
+    try:
+        for label, command, timeout in (
+            ("build", [mio, "build", str(source), "--target=linux-amd64", "--bunko-root", bunko_root, "-o", str(generator)], 900),
+            ("generate", [generator, image], 30),
+            ("execute", [image], 5),
+        ):
+            if label == "execute":
+                image.chmod(0o700)
+            result = subprocess.run(command, capture_output=True, timeout=timeout)
+            if result.returncode or (label == "execute" and (result.stdout or result.stderr)):
+                return f"{label}: exit={result.returncode} stdout={result.stdout[-400:]!r} stderr={result.stderr[-400:]!r}"
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"{label}: {error}"
+    return ""
+
+
 def check_fs_handle_cleanup(image):
     import resource
 
@@ -87,21 +118,22 @@ def check_fs_handle_cleanup(image):
         resource.setrlimit(resource.RLIMIT_NOFILE, (needed, hard))
 
     failures = []
-    for kind in ("directory", "file", "iteration"):
+    for kind in ("directory", "file", "iteration", "iteration-interrupted"):
         if kind == "file" and hard != resource.RLIM_INFINITY and hard < needed:
             print(f"fs_handle_cleanup file: SKIP (RLIMIT_NOFILE hard limit {hard} below {needed})")
             continue
         setup = raise_file_limit if kind == "file" and soft != resource.RLIM_INFINITY and soft < needed else None
         command = [image, kind]
-        if kind == "iteration":
+        if kind in ("iteration", "iteration-interrupted"):
             strace = shutil.which("strace")
             if strace is None:
-                print("fs_handle_cleanup iteration: SKIP (strace not installed)")
+                print(f"fs_handle_cleanup {kind}: SKIP (strace not installed)")
                 continue
             # The initial descriptor count uses two getdents64 calls, one
             # for the entries and one for EOF. Fail the next enumeration.
+            errno = "EINTR" if kind == "iteration-interrupted" else "EIO"
             command = [strace, "-qq", "-o", os.devnull, "-e", "trace=getdents64",
-                       "-e", "inject=getdents64:error=EIO:when=3", *command]
+                       "-e", f"inject=getdents64:error={errno}:when=3", *command]
         try:
             result = subprocess.run(command, capture_output=True, timeout=120, preexec_fn=setup)
         except subprocess.TimeoutExpired:
@@ -124,6 +156,11 @@ def main():
     failures = []
     from blocking_io import check as check_blocking_io
     with tempfile.TemporaryDirectory() as work:
+        problem = check_descriptor_lease(args.mio, args.bunko_root, Path(work))
+        if problem:
+            failures.append(f"descriptor_lease: {problem}")
+        else:
+            print("descriptor_lease: PASS")
         for mode in ([], ["--gc-stress"]):
             image = Path(work) / "blocking-io"
             built = subprocess.run([args.mio, "build", str(HERE / "blocking_io.mio"), "--target=linux-amd64",

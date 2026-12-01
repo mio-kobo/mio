@@ -1,0 +1,114 @@
+yobu "kiso/aot/elf";
+yobu "kiso/aot/x86_64";
+yobu "kiso/convert";
+yobu "kiso/string";
+yobu "kiso/testing";
+
+waza lease_test_failure(step: int64) -> string { kaesu string.concat("lease.fail.", convert.format_int(step)); }
+
+waza lease_test_expect(code: x86_64.Assembler, expected: int64, step: int64) -> unit {
+    x86_64.cmp_ri(code, x86_64.rax, expected);
+    x86_64.jcc(code, x86_64.cc_ne, lease_test_failure(step));
+}
+
+waza lease_test_call(code: x86_64.Assembler, slot: int64, routine: string) -> unit {
+    x86_64.mov_load(code, x86_64.rdi, x86_64.rsp, slot);
+    x86_64.mov_ri(code, x86_64.rsi, 0);
+    x86_64.call(code, routine);
+}
+
+waza lease_test_alloc(code: x86_64.Assembler) -> unit {
+    // eventfd2(0, 0) creates a private descriptor without a peer or a file.
+    x86_64.mov_ri(code, x86_64.rdi, 0);
+    x86_64.mov_ri(code, x86_64.rsi, 0);
+    x86_64.mov_eax_imm(code, 290);
+    x86_64.syscall(code);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_l, lease_test_failure(1));
+    x86_64.mov_store(code, x86_64.rsp, 0, x86_64.rax);
+    x86_64.mov_rr(code, x86_64.rdi, x86_64.rax);
+    x86_64.mov_ri(code, x86_64.rsi, 1);
+    x86_64.call(code, "rt.fs_alloc");
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_e, lease_test_failure(2));
+}
+
+waza lease_test_fd(code: x86_64.Assembler, expected: int64, step: int64) -> unit {
+    x86_64.mov_load(code, x86_64.rdi, x86_64.rsp, 0);
+    x86_64.mov_ri(code, x86_64.rsi, 1); // F_GETFD
+    x86_64.mov_eax_imm(code, 72); // fcntl
+    x86_64.syscall(code);
+    lease_test_expect(code, expected, step);
+}
+
+waza descriptor_lease_fixture() -> elf.ImageResult {
+    kaku code = x86_64.assembler();
+    x86_64.label(code, "mutators");
+    x86_64.sub_ri(code, x86_64.rsp, 24);
+    lease_test_alloc(code);
+    x86_64.mov_store(code, x86_64.rsp, 8, x86_64.rax);
+    lease_test_call(code, 8, "rt.fd_acquire");
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_e, lease_test_failure(3));
+    x86_64.mov_store(code, x86_64.rsp, 16, x86_64.rax);
+    lease_test_call(code, 8, "rt.fd_acquire");
+    x86_64.mov_load(code, x86_64.rdx, x86_64.rsp, 16);
+    x86_64.cmp_rr(code, x86_64.rax, x86_64.rdx);
+    x86_64.jcc(code, x86_64.cc_ne, lease_test_failure(4));
+
+    lease_test_call(code, 8, "rt.fd_retire");
+    lease_test_expect(code, 0, 5);
+    lease_test_call(code, 8, "rt.fd_acquire");
+    lease_test_expect(code, 0, 6);
+    lease_test_fd(code, 0, 7);
+    lease_test_call(code, 16, "rt.fd_release");
+    lease_test_fd(code, 0, 8);
+    lease_test_call(code, 16, "rt.fd_release");
+    lease_test_fd(code, -9, 9); // EBADF only after the final release.
+    lease_test_call(code, 8, "rt.fd_retire");
+    lease_test_expect(code, fd_already_closed, 10);
+
+    lease_test_alloc(code);
+    x86_64.mov_store(code, x86_64.rsp, 16, x86_64.rax);
+    x86_64.mov_load(code, x86_64.rdx, x86_64.rsp, 8);
+    x86_64.cmp_rr(code, x86_64.rax, x86_64.rdx);
+    x86_64.jcc(code, x86_64.cc_e, lease_test_failure(11));
+    x86_64.and_ri(code, x86_64.rax, 65535);
+    x86_64.and_ri(code, x86_64.rdx, 65535);
+    x86_64.cmp_rr(code, x86_64.rax, x86_64.rdx);
+    x86_64.jcc(code, x86_64.cc_ne, lease_test_failure(12));
+    lease_test_call(code, 8, "rt.fd_acquire");
+    lease_test_expect(code, 0, 13);
+    lease_test_call(code, 16, "rt.fd_retire");
+    lease_test_expect(code, 0, 14);
+    lease_test_fd(code, -9, 15);
+    emit_exit(code, 0);
+
+    kaku step = 1;
+    aida (step <= 15) {
+        x86_64.label(code, lease_test_failure(step));
+        emit_exit(code, step);
+        step = step + 1;
+    }
+    // This standalone image tests descriptor state. The threaded program
+    // suite exercises blocking transitions with real registered mutators.
+    x86_64.label(code, "rt.blk_enter");
+    x86_64.ret(code);
+    x86_64.label(code, "rt.blk_leave");
+    x86_64.ret(code);
+    emit_fs_support(code);
+    emit_descriptor_leases(code);
+    kaku status = 0;
+    aida (status <= 7) {
+        emit_string_object(code, message_label(status), message_for(status));
+        status = status + 1;
+    }
+    kaku assembled = x86_64.assemble(code);
+    moshi (assembled.error != "") { kaesu elf.ImageResult { bytes: [], error: assembled.error }; }
+    kaesu elf.executable(elf.ImageSpec { code: assembled.bytes, entry_offset: 0, bss_size: globals_base() - elf.data_base });
+}
+
+waza test_descriptor_lease_image() -> unit {
+    kaku image = descriptor_lease_fixture();
+    testing.expect(image.error == "" && len(image.bytes) > 4096, string.concat("lease image assembly: ", image.error));
+}
