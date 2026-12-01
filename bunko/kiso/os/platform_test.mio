@@ -80,7 +80,10 @@ waza test_process_errors() -> unit {
 }
 
 waza test_canonical_path_with_many_open_files() -> unit {
-    // On Linux this keeps the next file descriptor above 99.
+    // Linux AMD64 needs a three-digit descriptor for the regression. Use a
+    // portable count elsewhere, including Windows ARM64's 64-entry table.
+    kaku count = 32;
+    moshi (linux_image_machine() == 62) { count = 110; }
     kaku directory = scratch("canonical-open-files");
     kaku created = fs.create_dir(directory);
     testing.expect(created.error == mu, "create the scratch directory");
@@ -90,12 +93,12 @@ waza test_canonical_path_with_many_open_files() -> unit {
     kaku expected = canonical_path(file);
     testing.expect(expected != mu, "resolve the file before opening handles");
     kaku held: []fs.File = [];
-    aida (len(held) < 110) {
+    aida (len(held) < count) {
         kaku opened = fs.open_read(file).file;
         moshi (opened != mu) { array.push(held, opened); }
         sore { nukeru; }
     }
-    testing.expect(len(held) == 110, "hold 110 independent file handles");
+    testing.expect(len(held) == count, "hold the requested number of independent file handles");
     testing.expect(canonical_path(file) == expected, "opening more files does not change the canonical path");
     aida (len(held) > 0) {
         fs.close(held[len(held) - 1]);
@@ -104,17 +107,18 @@ waza test_canonical_path_with_many_open_files() -> unit {
     testing.expect(remove(file) == 0 && remove_dir(directory) == 0, "cleanup");
 }
 
-waza uses_linux_amd64_path_runtime() -> bool {
+waza linux_image_machine() -> int64 {
     kaku executable = fs.open_read("/proc/self/exe").file;
-    moshi (executable == mu) { kaesu iie; }
+    moshi (executable == mu) { kaesu 0; }
     kaku header = array.make[uint8](20, uint8(0));
     kaku result = fs.read(executable, header, 0, len(header));
     fs.close(executable);
-    // ELF magic and little-endian e_machine == EM_X86_64.
-    kaesu result.error == mu && result.count == len(header)
+    // ELF magic and little-endian e_machine.
+    moshi (result.error == mu && result.count == len(header)
         && header[0] == uint8(127) && header[1] == uint8(69)
         && header[2] == uint8(76) && header[3] == uint8(70)
-        && header[18] == uint8(62) && header[19] == uint8(0);
+        && header[5] == uint8(1)) { kaesu int64(header[18]) + 256 * int64(header[19]); }
+    kaesu 0;
 }
 
 waza test_canonical_path_in_nested_directories() -> unit {
@@ -124,10 +128,11 @@ waza test_canonical_path_in_nested_directories() -> unit {
     moshi (created.error != mu) { kaesu; }
     kaku absolute_root = canonical_path(root);
     testing.expect(absolute_root != mu, "resolve the scratch directory");
-    kaku long_path = uses_linux_amd64_path_runtime();
+    kaku machine = linux_image_machine();
+    kaku long_path = machine == 62 || machine == 183;
     kaku part = "/child";
     kaku depth = 4;
-    // Linux AMD64 reads procfs directly. The F_GETPATH adapters have a 1024-byte buffer.
+    // Linux AMD64 and ARM64 can retry a full procfs readlink with more space.
     moshi (long_path) {
         part = "/012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
         depth = 14;

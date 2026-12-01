@@ -463,6 +463,7 @@ waza emit_process_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, 
 // contents, opening a compiler process, or blocking on a FIFO. The caller's
 // precise-rooted byte buffer has at least Darwin PATH_MAX (1024) bytes.
 waza emit_real_path_runtime(code: arm64.Assembler) -> unit {
+    kaku linux = arm64.assembler_label_word(code, "linux_abi") >= 0;
     arm64.assembler_label(code, "nativeos_real_path");
     enter(code);
     emit(code, arm64.sub_imm_x(31, 31, 64, iie));
@@ -523,23 +524,28 @@ waza emit_real_path_runtime(code: arm64.Assembler) -> unit {
     emit(code, arm64.str_x(0, 31, 32));
     bits(code, 1, 50);
     emit(code, arm64.ldr_x(2, 31, 8));
+    // The Linux adapter accepts the managed buffer's capacity and returns
+    // readlinkat's byte count, including a full buffer that Bunko can retry.
+    moshi (linux) { emit(code, arm64.ldr_x(3, 31, 48)); }
     bits(code, 16, 92);
     emit(code, arm64.svc(128));
     arm64.assembler_b_cond(code, 2, "nativeos_real_path_fcntl_error");
-    emit(code, arm64.ldr_x(10, 31, 8));
-    bits(code, 9, 0);
-    arm64.assembler_label(code, "nativeos_real_path_measure");
-    emit(code, arm64.add_x(11, 10, 9));
-    emit(code, arm64.ldrb_w(11, 11, 0));
-    arm64.assembler_cbz_x(code, 11, "nativeos_real_path_measured");
-    emit(code, arm64.add_imm_x(9, 9, 1, iie));
-    emit(code, arm64.cmp_imm_x(9, 1024, iie));
-    arm64.assembler_b_cond(code, 3, "nativeos_real_path_measure");
-    bits(code, 0, 5);
-    emit(code, arm64.sub_x(0, 31, 0));
-    arm64.assembler_b(code, "nativeos_real_path_close");
-    arm64.assembler_label(code, "nativeos_real_path_measured");
-    mov(code, 0, 9);
+    moshi (!linux) {
+        emit(code, arm64.ldr_x(10, 31, 8));
+        bits(code, 9, 0);
+        arm64.assembler_label(code, "nativeos_real_path_measure");
+        emit(code, arm64.add_x(11, 10, 9));
+        emit(code, arm64.ldrb_w(11, 11, 0));
+        arm64.assembler_cbz_x(code, 11, "nativeos_real_path_measured");
+        emit(code, arm64.add_imm_x(9, 9, 1, iie));
+        emit(code, arm64.cmp_imm_x(9, 1024, iie));
+        arm64.assembler_b_cond(code, 3, "nativeos_real_path_measure");
+        bits(code, 0, 5);
+        emit(code, arm64.sub_x(0, 31, 0));
+        arm64.assembler_b(code, "nativeos_real_path_close");
+        arm64.assembler_label(code, "nativeos_real_path_measured");
+        mov(code, 0, 9);
+    }
     arm64.assembler_b(code, "nativeos_real_path_close");
     arm64.assembler_label(code, "nativeos_real_path_fcntl_error");
     emit(code, arm64.sub_x(0, 31, 0));
