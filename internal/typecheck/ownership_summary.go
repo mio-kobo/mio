@@ -29,6 +29,18 @@ type summaryRecorder struct {
 	pairs      [][2]int
 }
 
+// A writable parameter slot can detach from the value passed by the caller.
+// Keep a separate alias-group member for that value until the function returns.
+func (p *ownershipPass) incomingParameter(state *ownState, parameter resolver.Symbol) resolver.Symbol {
+	if !p.assigned[parameter] || !p.refBearing(nil, parameter, true) {
+		return parameter
+	}
+	incoming := resolver.Symbol{ID: parameter.ID}
+	state.escaped[incoming] = struct{}{}
+	mergeGroups(state, []resolver.Symbol{parameter, incoming})
+	return incoming
+}
+
 func (p *ownershipPass) summaryOf(sym resolver.Symbol) *ownSummary {
 	if summary, done := p.summaries[sym]; done {
 		return summary
@@ -76,16 +88,17 @@ func (p *ownershipPass) summarize(fn *ast.FunctionStatement) *ownSummary {
 	}
 	recorder := &summaryRecorder{resultHits: map[int]struct{}{}}
 	f := &ownFunction{pass: p, declared: map[resolver.Symbol]struct{}{}, params: map[resolver.Symbol]struct{}{}, recorder: recorder}
+	state := newOwnState()
 	for _, parameter := range fn.Parameters {
 		sym, ok := p.c.resolver.BindingOf(parameter)
 		if !ok {
 			return nil
 		}
 		f.params[sym] = struct{}{}
-		recorder.parameters = append(recorder.parameters, sym)
+		recorder.parameters = append(recorder.parameters, p.incomingParameter(state, sym))
 	}
 	p.quiet++
-	end := f.block(fn.Body, newOwnState())
+	end := f.block(fn.Body, state)
 	p.quiet--
 	if !end.dead {
 		recorder.observe(end, nil)

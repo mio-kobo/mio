@@ -64,7 +64,6 @@ func (p *ownershipPass) targetName(e ast.Expression) string {
 
 func (p *ownershipPass) indexBoundaryUses(program *ast.Program) {
 	p.initial = map[resolver.Symbol]ast.Expression{}
-	p.assigned = map[resolver.Symbol]bool{}
 	p.boundaryUses = map[*ast.Identifier]bool{}
 	mark := func(e ast.Expression) {
 		if id, ok := ungroup(e).(*ast.Identifier); ok {
@@ -81,11 +80,6 @@ func (p *ownershipPass) indexBoundaryUses(program *ast.Program) {
 			sym, ok := p.c.resolver.BindingOf(n.Name)
 			if ok {
 				p.initial[sym] = n.Value
-			}
-		case *ast.AssignStatement:
-			sym, ok := p.c.resolver.BindingOf(n.Name)
-			if ok {
-				p.assigned[sym] = true
 			}
 		}
 	})
