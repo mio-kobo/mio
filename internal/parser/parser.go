@@ -671,25 +671,12 @@ func (p *Parser) parseArrayLiteral() (ast.Expression, error) {
 func (p *Parser) parseIndexExpression(left ast.Expression) (ast.Expression, error) {
 	_, identifier := left.(*ast.Identifier)
 	_, field := left.(*ast.FieldExpression)
-	if (identifier || field) && p.typeArgumentStartsAtPeek() {
-		args := make([]*ast.TypeRef, 0, 1)
-		for {
-			arg, err := p.parseTypeRef()
-			if err != nil {
-				return nil, err
+	if identifier || field {
+		args := p.tryTypeArguments()
+		if args != nil {
+			if p.peekToken.Type != token.LBrace {
+				return &ast.TypeApplyExpression{Function: left, Args: args, Range: ast.Span{Start: left.Span().Start, End: p.curToken.End}}, nil
 			}
-			args = append(args, arg)
-			if p.peekToken.Type != token.Comma {
-				break
-			}
-			p.nextToken()
-		}
-		if p.peekToken.Type != token.RBracket {
-			return nil, p.expected("']'", " after type arguments", p.peekToken)
-		}
-		p.nextToken()
-		switch p.peekToken.Type {
-		case token.LBrace:
 			if named, ok := left.(*ast.Identifier); ok {
 				return p.parseStructLiteralWithArgs(named, args)
 			}
@@ -700,10 +687,6 @@ func (p *Parser) parseIndexExpression(left ast.Expression) (ast.Expression, erro
 				}
 			}
 			return nil, fmt.Errorf("invalid generic struct literal target")
-		case token.LParen, token.Dot:
-			return &ast.TypeApplyExpression{Function: left, Args: args, Range: ast.Span{Start: left.Span().Start, End: p.curToken.End}}, nil
-		default:
-			return nil, fmt.Errorf("explicit type arguments must be followed by a call, variant, or struct literal")
 		}
 	}
 	p.nextToken()
@@ -720,6 +703,36 @@ func (p *Parser) parseIndexExpression(left ast.Expression) (ast.Expression, erro
 		Index: index,
 		Range: ast.Span{Start: left.Span().Start, End: p.curToken.End},
 	}, nil
+}
+
+// A type argument list must parse completely and lead into a call, variant, or literal.
+func (p *Parser) tryTypeArguments() []*ast.TypeRef {
+	if !p.typeArgumentStartsAtPeek() {
+		return nil
+	}
+	current, peek, lex := p.curToken, p.peekToken, *p.l
+	args := make([]*ast.TypeRef, 0, 1)
+	for {
+		arg, err := p.parseTypeRef()
+		if err != nil {
+			break
+		}
+		args = append(args, arg)
+		if p.peekToken.Type == token.RBracket {
+			p.nextToken()
+			switch p.peekToken.Type {
+			case token.LBrace, token.LParen, token.Dot:
+				return args
+			}
+			break
+		}
+		if p.peekToken.Type != token.Comma {
+			break
+		}
+		p.nextToken()
+	}
+	p.curToken, p.peekToken, *p.l = current, peek, lex
+	return nil
 }
 
 func (p *Parser) typeArgumentStartsAtPeek() bool {

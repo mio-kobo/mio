@@ -334,20 +334,20 @@ func (c *Checker) checkStatement(stmt ast.Statement) error {
 		}
 
 		symbol, nonNilWhenTrue, canNarrow := c.conditionNarrowing(n.Condition)
-		consequenceVersion := c.factVersions[symbol]
-		if err := c.checkBlockWithNarrowing(n.Consequence, symbol, canNarrow && nonNilWhenTrue); err != nil {
+		writes := make(map[resolver.Symbol]uint64)
+		consequenceUnchanged, err := c.checkBranch(n.Consequence, symbol, canNarrow && nonNilWhenTrue, writes)
+		if err != nil {
 			return err
 		}
-		consequenceUnchanged := c.factVersions[symbol] == consequenceVersion
 
 		alternativeUnchanged := true
 		if n.Alternative != nil {
-			alternativeVersion := c.factVersions[symbol]
-			if err := c.checkBlockWithNarrowing(n.Alternative, symbol, canNarrow && !nonNilWhenTrue); err != nil {
+			alternativeUnchanged, err = c.checkBranch(n.Alternative, symbol, canNarrow && !nonNilWhenTrue, writes)
+			if err != nil {
 				return err
 			}
-			alternativeUnchanged = c.factVersions[symbol] == alternativeVersion
 		}
+		c.mergeBranchWrites(writes)
 		if canNarrow {
 			if blockAlwaysReturns(n.Consequence) && n.Alternative == nil && !nonNilWhenTrue {
 				c.narrowings[symbol] = c.types[symbol].NonNullable()
@@ -416,6 +416,7 @@ func (c *Checker) checkStatement(stmt ast.Statement) error {
 			bindings[parameter] = args[i]
 		}
 		seen := make(map[string]struct{})
+		writes := make(map[resolver.Symbol]uint64)
 		for armIndex := range n.Arms {
 			arm := &n.Arms[armIndex]
 			variantIndex := -1
@@ -445,10 +446,11 @@ func (c *Checker) checkStatement(stmt ast.Statement) error {
 				}
 				c.types[symbol] = substitute(variant.Fields[i], bindings)
 			}
-			if err := c.checkBlock(arm.Body); err != nil {
+			if _, err := c.checkBranch(arm.Body, resolver.Symbol{}, false, writes); err != nil {
 				return err
 			}
 		}
+		c.mergeBranchWrites(writes)
 		if len(seen) != len(definition.Variants) {
 			missing := make([]string, 0)
 			for _, variant := range definition.Variants {

@@ -224,24 +224,39 @@ waza expression_name(state: ParserState, id: int64) -> string {
     kaesu "";
 }
 
+// Try the type syntax before selecting the index grammar. Only a complete list
+// followed by a call, variant, or literal commits the speculative parse.
+waza try_type_arguments(state: ParserState, left: int64) -> ([]int64)? {
+    moshi (!type_argument_starts(state, left)) { kaesu mu; }
+    kaku start = state.index[0];
+    kaku old_nodes = len(state.arena.nodes);
+    kaku old_errors = len(state.errors);
+    advance(state);
+    kaku arguments = empty_children(2);
+    aida (len(state.errors) == old_errors) {
+        kaku argument = parse_type(state);
+        moshi (argument < 0) { nukeru; }
+        array.push(arguments, argument);
+        moshi (current_kind(state) == 29) {
+            kaku next = peek_kind(state);
+            moshi (next == 24 || next == 26 || next == 30) {
+                advance(state);
+                kaesu arguments;
+            }
+            nukeru;
+        }
+        moshi (current_kind(state) != 22) { nukeru; }
+        advance(state);
+    }
+    array.truncate(state.arena.nodes, old_nodes);
+    array.truncate(state.errors, old_errors);
+    state.index[0] = start;
+    kaesu mu;
+}
+
 waza parse_index_or_type_apply(state: ParserState, left: int64) -> int64 {
-    kaku open = current_token(state);
-    moshi (type_argument_starts(state, left)) {
-        advance(state);
-        kaku arguments = empty_children(2);
-        aida (len(state.errors) == 0) {
-            kaku argument = parse_type(state);
-            moshi (argument < 0) { kaesu -1; }
-            array.push(arguments, argument);
-            moshi (current_kind(state) != 22) { nukeru; }
-            advance(state);
-        }
-        moshi (current_kind(state) != 29) {
-            add_parse_error(state, ParseErrorKind.ExpectedToken(), 29);
-            kaesu -1;
-        }
-        kaku close = current_token(state);
-        advance(state);
+    kaku arguments = try_type_arguments(state, left);
+    moshi (arguments != mu) {
         moshi (current_kind(state) == 26) {
             kaku name = expression_name(state, left);
             moshi (name == "") {
@@ -250,15 +265,11 @@ waza parse_index_or_type_apply(state: ParserState, left: int64) -> int64 {
             }
             kaesu parse_struct_literal(state, name, left, arguments);
         }
-        moshi (current_kind(state) != 24 && current_kind(state) != 30) {
-            add_parse_error(state, ParseErrorKind.UnexpectedToken(), 24);
-            kaesu -1;
-        }
         kaku children = empty_children(len(arguments) + 1);
         array.push(children, left);
         array.append_all(children, arguments);
         kaesu add_node(state.arena, NodeKind.TypeApplyExpression(), "", "", len(arguments), iie, 0, children, SourceSpan {
-                start: node_span(state, left).start, end: close.end });
+                start: node_span(state, left).start, end: token_at(state, -1).end });
     }
     advance(state);
     kaku index = parse_expression(state, 0);

@@ -65,6 +65,42 @@ waza test_bounds_and_sizes() -> unit {
     free(b);
 }
 
+waza test_resize_preserves_buffer_alignment() -> unit {
+    kaku alignment = 1048576;
+    kaku original = alloc_aligned(16, alignment);
+    moshi (!buffer_live(original)) {
+        testing.fail("cannot allocate the original aligned buffer");
+        kaesu;
+    }
+    testing.expect(write(original, 0, [uint8(7), uint8(12), uint8(21)]) == "", "initialize the original bytes");
+    kaku original_view = slice(original, 0, 3);
+    testing.expect(string.has_prefix(resize(original, -1).error, "E_FFI_SIZE"), "invalid resize reports an error");
+    testing.expect(buffer_live(original) && hex(read(original_view, 0, 3)) == "070c15", "invalid resize leaves the buffer and its view intact");
+    kaku grown = resize(original, 4194304);
+    moshi (!buffer_live(grown)) {
+        release_buffer(original_view);
+        free(original);
+        testing.fail("cannot grow the aligned buffer");
+        kaesu;
+    }
+    kaku grown_address = address_bits(pointer(grown));
+    testing.expect(grown_address - (grown_address / alignment) * alignment == 0, "growing preserves alignment");
+    testing.expect(hex(read(grown, 0, 3)) == "070c15", "growing preserves initialized bytes");
+    testing.expect(!buffer_live(original) && !buffer_live(original_view), "growing invalidates the old buffer and its view");
+    testing.expect(release_buffer(original_view) == "", "the stale view can still be released");
+
+    kaku shrunk = resize(grown, 2);
+    moshi (!buffer_live(shrunk)) {
+        free(grown);
+        testing.fail("cannot shrink the aligned buffer");
+        kaesu;
+    }
+    kaku shrunk_address = address_bits(pointer(shrunk));
+    testing.expect(shrunk_address - (shrunk_address / alignment) * alignment == 0, "shrinking preserves alignment");
+    testing.expect(hex(read(shrunk, 0, 2)) == "070c" && !buffer_live(grown), "shrinking preserves the retained bytes and invalidates the previous handle");
+    testing.expect(free(shrunk) == "", "release the final allocation");
+}
+
 waza test_bytes_and_copies() -> unit {
     kaku b = alloc(16);
     testing.expect(fill(b, 0, 16, uint8(170)) == "" && hex(read(b, 14, 2)) == "aaaa", "fill");

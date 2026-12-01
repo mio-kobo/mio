@@ -1148,24 +1148,33 @@ def darwin_thread_observe(report, cli, work):
     out_dir = report.logs / "thread-observe"
     argv = [sys.executable, ROOT / "scripts/ci/thread_bench.py", "--mio", str(cli), "--target", "darwin-arm64", "--observe", "--repeat", "1", "--budget", "120",
             "--output", str(out_dir)]
-    for phase in ("alloc_1", "alloc_2", "pingpong", "mpmc_probe"):
+    phases = ("alloc_1", "alloc_2", "pingpong", "mpmc_probe")
+    for phase in phases:
         argv += ["--phase", phase]
     code, out, err, seconds = run(report, "darwin-thread-observe-run", argv, timeout=2400)
-    lines = []
+    complete = code == 0
+    lines = [] if complete else [f"benchmark exit {code}"]
     try:
         data = json.loads((out_dir / "report.json").read_text())
-        for phase, entry in data["phases"].items():
-            for label, contender in entry["contenders"].items():
-                runs = contender.get("runs") or []
-                for r in runs:
-                    obs = r.get("observation") or {}
-                    he = (r.get("waits") or {}).get("heap_enter", {})
-                    lines.append("%s/%s=%s epochs=%s heap_enter p95<=%s mean_ns=%s gc=%s rss_mb=%s vcsw=%s" % (
-                        phase, label.replace("observed-", "")[:6], r.get("status"), obs.get("thread.epochs_entered"), he.get("p95_bucket_upper"), he.get("mean_ns"),
-                        obs.get("gc.gc_count"), round(r.get("maxrss_bytes", 0) / 1048576), r.get("voluntary_csw")))
-    except (OSError, ValueError, KeyError) as problem:
-        lines.append("no report: %s" % problem)
-    report.check("darwin-thread-observe", "PASS" if code == 0 else "FAIL", "native", " | ".join(lines)[:9000], required=False)
+        for phase in phases:
+            for label in ("observed", "observed-noretention"):
+                contender = data["phases"][phase]["contenders"][label]
+                runs = contender.get("runs", [])
+                if len(runs) != 1:
+                    complete = False
+                    lines.append(f"{phase}/{label}: expected one observed run, got {len(runs)}")
+                    continue
+                r = runs[0]
+                obs = r.get("observation") or {}
+                complete &= contender["status"] == r["status"] == "COMPLETE" and not r.get("timed_out") and bool(obs)
+                he = (r.get("waits") or {}).get("heap_enter", {})
+                lines.append("%s/%s=%s epochs=%s heap_enter p95<=%s mean_ns=%s gc=%s rss_mb=%s vcsw=%s" % (
+                    phase, label, r["status"], obs.get("thread.epochs_entered"), he.get("p95_bucket_upper"), he.get("mean_ns"),
+                    obs.get("gc.gc_count"), round(r.get("maxrss_bytes", 0) / 1048576), r.get("voluntary_csw")))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as problem:
+        complete = False
+        lines.append(f"incomplete report: {problem}")
+    report.check("darwin-thread-observe", "PASS" if complete else "FAIL", "native", " | ".join(lines)[:9000], required=False)
 
 
 def darwin_dylib(report, cli, *, full=True):
@@ -1965,10 +1974,16 @@ def summary(args):
         required, optional = (", ".join(f"{key} {value}" for key, value in sorted(group.items())) or "—"
                               for group in counts.values())
         rows.append(f"| {target} | {status} | {required} | {optional} | {data['seed']['status']} |")
-    jobs = {name: result for name, variable in (("linux", "NATIVE_LINUX_JOB_RESULT"), ("follower", "NATIVE_FOLLOWER_JOB_RESULT"),
-                                   ("linux-arm64", "NATIVE_LINUX_ARM64_JOB_RESULT"), ("darwin-amd64", "NATIVE_DARWIN_AMD64_JOB_RESULT"),
-                                   ("windows-arm64", "NATIVE_WINDOWS_ARM64_JOB_RESULT"))
-            if (result := os.environ.get(variable))}
+    job_variables = {
+        "linux": "NATIVE_LINUX_JOB_RESULT",
+        "follower": "NATIVE_FOLLOWER_JOB_RESULT",
+        "darwin-arm64": "NATIVE_DARWIN_ARM64_JOB_RESULT",
+        "windows-amd64": "NATIVE_WINDOWS_AMD64_JOB_RESULT",
+        "linux-arm64": "NATIVE_LINUX_ARM64_JOB_RESULT",
+        "darwin-amd64": "NATIVE_DARWIN_AMD64_JOB_RESULT",
+        "windows-arm64": "NATIVE_WINDOWS_ARM64_JOB_RESULT",
+    }
+    jobs = {name: os.environ[variable] for name, variable in job_variables.items() if variable in os.environ}
     if any(result != "success" for result in jobs.values()):
         overall = "FAIL"
     text = ["## Native verification: %s" % overall, "",

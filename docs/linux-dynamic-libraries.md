@@ -183,7 +183,7 @@ and out, so a foreign library that keeps a pointer keeps a pointer to C memory w
 
 | Category | Created by | Released by | Notes |
 | --- | --- | --- | --- |
-| owned | `alloc(size)`, `alloc_zeroed(size)`, `alloc_aligned(size, alignment)`, `c_string_buffer(text)` | `free`, or `resize` (which returns the replacement) | C `malloc`/`calloc`/`posix_memalign`/`realloc`/`free` of the process; alignment is a power of two from 8 to 1 MiB |
+| owned | `alloc(size)`, `alloc_zeroed(size)`, `alloc_aligned(size, alignment)`, `c_string_buffer(text)` | `free`, or `resize` (which returns the replacement) | Uses the process's C allocator. Requested alignment is a power of two from 8 to 1 MiB and survives a resize. |
 | view | `slice(buffer, offset, length)`, `read_only(buffer)` | `release_buffer` | borrows its root; access ends when the root is freed, resized or released, and `release_buffer` still reclaims the view slot |
 | borrowed | `unsafe_borrow(pointer, length, writable)` | `release_buffer` | **unsafe**: the caller asserts the foreign range is valid while used; `free` is refused (`E_FFI_BORROWED`), the owning library's destructor releases it |
 

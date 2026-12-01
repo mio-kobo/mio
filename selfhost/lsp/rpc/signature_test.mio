@@ -36,6 +36,26 @@ waza test_rpc_signature_unfinished_call_uses_unique_real_declaration() -> unit {
     kaku reply = query(state, uri, text, string.byte_len(text), "textDocument/signatureHelp", iie);
     testing.expect(signature_label_from_reply(reply) == "add(a: int64, b: int64) -> int64" && signature_active(reply) == 1, "unfinished call retains declared signature and active parameter");
 }
+waza test_rpc_signature_generic_callback_parameter() -> unit {
+    kaku state = session("/", "");
+    request(state, "{\"id\":0,\"method\":\"initialize\"}");
+    kaku uri = "untitled:generic-callback";
+    kaku text = "kata Pair<A, B> {first: A; second: B;} waza consume(pair: Pair<(int64) -> int64, bool>, extra: int64) -> int64 {kaesu extra;} waza invoke(pair: Pair<(int64) -> int64, bool>) -> int64 {kaesu consume(pair, 7);}";
+    open_source(state, uri, text);
+    kaku reply = query(state, uri, text, string.index(text, ", 7") + 2, "textDocument/signatureHelp", iie);
+    kaku result = json.member(reply, reply.root, "result");
+    kaku signatures = json.member(reply, result, "signatures");
+    kaku label = signature_label_from_reply(reply);
+    testing.expect(string.has_prefix(label, "consume(pair: ") && string.has_suffix(label, ".Pair<(int64) -> int64, bool>, extra: int64) -> int64"), "signature preserves the declared types");
+    moshi (signatures < 0 || len(reply.values[signatures].children) != 1) { kaesu; }
+    kaku parameters = json.member(reply, reply.values[signatures].children[0], "parameters");
+    testing.expect(parameters >= 0 && len(reply.values[parameters].children) == 2 && signature_active(reply) == 1, "a generic callback is one parameter");
+    moshi (parameters >= 0 && len(reply.values[parameters].children) == 2) {
+        kaku first = reply.values[parameters].children[0];
+        kaku first_label = json.text(reply, json.member(reply, first, "label"));
+        testing.expect(string.has_prefix(first_label, "pair: ") && string.has_suffix(first_label, ".Pair<(int64) -> int64, bool>"), "the first parameter contains both generic arguments");
+    }
+}
 waza test_rpc_signature_function_value_and_noncall_suppression() -> unit {
     kaku state = session("/", "");
     request(state, "{\"id\":0,\"method\":\"initialize\"}");

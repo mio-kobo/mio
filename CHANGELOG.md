@@ -8,7 +8,7 @@
 
 - Release preparation can list bootstrap profiles with `bootstrap.py --list`. Core and Full release archives target macOS ARM64, Linux AMD64 and Windows AMD64.
 - Both compilers now check mutable sends and worker captures even in programs without `yuzuru`. Test the result flag before binding a returned or received mutable payload for forwarding. [Thread migration guide](docs/concurrency.md#using-threads-in-220)
-- On Linux AMD64, collection can progress while a thread blocks in file read/write, stdin poll or child wait. The [TCP telemetry example](examples/telemetry/README.md) shows how to build a bounded UTF-8 receiver with Core or Full.
+- On Linux AMD64, collection can progress while a thread blocks in file open/read/write, stdin poll or child wait. The [TCP telemetry example](examples/telemetry/README.md) shows how to build a bounded UTF-8 receiver with Core or Full.
 
 - Both frontends reject use of a nullable value when its earlier non-null proof can be invalidated on a loop backedge. A direct non-null loop guard still narrows the value in the body.
 - On Linux AMD64, the native collector can run while another thread blocks in TCP connect, accept, read, write or Reactor poll. References used by the pending system call remain rooted until the thread rejoins the running mutators.

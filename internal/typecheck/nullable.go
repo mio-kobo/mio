@@ -288,20 +288,36 @@ func copyVersions(source map[resolver.Symbol]uint64) map[resolver.Symbol]uint64 
 
 // checkBlockWithNarrowing 在分支范围内应用非空事实
 func (c *Checker) checkBlockWithNarrowing(block *ast.BlockStatement, symbol resolver.Symbol, apply bool) error {
-	savedFacts := copyNarrowings(c.narrowings)
-	savedVersions := copyVersions(c.factVersions)
+	writes := make(map[resolver.Symbol]uint64)
+	_, err := c.checkBranch(block, symbol, apply, writes)
+	c.mergeBranchWrites(writes)
+	return err
+}
+
+// Check each sibling against the same entry facts and collect its writes for the join.
+func (c *Checker) checkBranch(block *ast.BlockStatement, symbol resolver.Symbol, apply bool, writes map[resolver.Symbol]uint64) (bool, error) {
+	savedFacts, savedVersions := c.narrowings, c.factVersions
+	c.narrowings = copyNarrowings(savedFacts)
+	c.factVersions = copyVersions(savedVersions)
 	if apply {
 		c.narrowings[symbol] = c.types[symbol].NonNullable()
 	}
 	err := c.checkBlock(block)
-	currentVersions := copyVersions(c.factVersions)
-	c.narrowings = savedFacts
-	for narrowed := range c.narrowings {
-		if currentVersions[narrowed] != savedVersions[narrowed] {
-			delete(c.narrowings, narrowed)
+	unchanged := c.factVersions[symbol] == savedVersions[symbol]
+	for written, version := range c.factVersions {
+		if version != savedVersions[written] && version > writes[written] {
+			writes[written] = version
 		}
 	}
-	return err
+	c.narrowings, c.factVersions = savedFacts, savedVersions
+	return unchanged, err
+}
+
+func (c *Checker) mergeBranchWrites(writes map[resolver.Symbol]uint64) {
+	for symbol, version := range writes {
+		c.factVersions[symbol] = version
+		delete(c.narrowings, symbol)
+	}
 }
 
 func (c *Checker) invalidateCallFacts() {

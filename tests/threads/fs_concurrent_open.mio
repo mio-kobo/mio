@@ -1,0 +1,57 @@
+yobu "kiso/array";
+yobu "kiso/fs";
+yobu "kiso/os";
+yobu "kiso/thread";
+
+waza worker(path: string, expected: int64, ready: thread.Channel<int64>, gate: thread.Channel<int64>) -> () -> int64 {
+    kaesu waza () -> int64 {
+        moshi (!thread.send[int64](ready, 1).sent || !thread.receive[int64](gate).closed) { kaesu -1; }
+        kaku buffer: []uint8 = [0];
+        kaku count = 0;
+        aida (count < 128) {
+            kaku file = fs.open_read(path).file;
+            moshi (file == mu) { kaesu -2; }
+            kaku result = fs.read(file, buffer, 0, 1);
+            kaku closed = fs.close(file);
+            moshi (result.error != mu || closed.error != mu || result.count != expected ||
+                (expected == 0 && !result.eof) || (expected == 1 && (result.eof || buffer[0] != uint8(0)))) {
+                kaesu -3;
+            }
+            count = count + 1;
+        }
+        kaesu count;
+    };
+}
+
+waza main() -> unit {
+    kaku ready = thread.channel_new[int64](8, 0);
+    kaku gate = thread.channel_new[int64](1, 0);
+    kaku handles: []int64 = [];
+    kaku index = 0;
+    aida (index < 4) {
+        kaku empty = thread.start(worker("/dev/null", 0, ready, gate));
+        kaku zero = thread.start(worker("/dev/zero", 1, ready, gate));
+        moshi (empty <= 0 || zero <= 0) { os.exit(1); }
+        array.push(handles, empty);
+        array.push(handles, zero);
+        index = index + 1;
+    }
+    index = 0;
+    aida (index < len(handles)) {
+        moshi (thread.receive[int64](ready).closed) { os.exit(2); }
+        index = index + 1;
+    }
+    moshi (thread.close[int64](gate) != 0) { os.exit(3); }
+    kaku total = 0;
+    index = 0;
+    aida (index < len(handles)) {
+        kaku result = thread.join_checked(handles[index]);
+        moshi (!result.ok || result.value != 128) { os.exit(4); }
+        total = total + result.value;
+        index = index + 1;
+    }
+    moshi (thread.destroy[int64](ready) != 0 || thread.destroy[int64](gate) != 0) { os.exit(5); }
+    chant(total);
+}
+
+main();

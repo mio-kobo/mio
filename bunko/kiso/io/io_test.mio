@@ -37,6 +37,24 @@ waza test_independent_readers_and_copy() -> unit {
     testing.expect(bytes.equal(bytes.buffer_bytes(buffer), [20, 30]), "copy_stream should preserve bytes");
 }
 
+waza test_memory_reader_overlapping_ranges() -> unit {
+    kaku forward: []uint8 = [1, 2, 3, 4];
+    kaku forward_reader = reader_from_bytes(forward);
+    kaku moved = read(forward_reader, forward, 1, 3);
+    testing.expect(moved.count == 3 && !moved.eof && moved.error == mu, "overlapping read advances by the requested count");
+    testing.expect(bytes.equal(forward, [1, 1, 2, 3]), "overlapping read copies the original range");
+    kaku tail: []uint8 = [0];
+    kaku last = read(forward_reader, tail, 0, 1);
+    testing.expect(last.count == 1 && last.eof && last.error == mu && tail[0] == uint8(3), "the cursor reads the current backing bytes");
+
+    kaku backward: []uint8 = [1, 2, 3, 4];
+    kaku backward_reader = reader_from_bytes(backward);
+    read(backward_reader, tail, 0, 1);
+    kaku shifted = read(backward_reader, backward, 0, 3);
+    testing.expect(shifted.count == 3 && shifted.eof && shifted.error == mu, "overlapping read can reach EOF");
+    testing.expect(bytes.equal(backward, [2, 3, 4, 4]), "overlapping read also copies safely toward the start");
+}
+
 waza test_eof_ranges_and_no_progress() -> unit {
     kaku destination: []uint8 = [0, 0];
     kaku short = read_full(reader_from_bytes([7]), destination, 0, 2);

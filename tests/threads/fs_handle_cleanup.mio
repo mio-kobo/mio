@@ -1,0 +1,43 @@
+yobu "kiso/array";
+yobu "kiso/fs";
+yobu "kiso/os";
+
+waza descriptor_count() -> int64 {
+    kaku entries = fs.read_dir("/proc/self/fd");
+    moshi (entries.error != mu) { os.exit(1); }
+    kaesu len(entries.entries);
+}
+
+waza check_capacity(directory: bool) -> unit {
+    kaku before = descriptor_count();
+    kaku capacity = 4096;
+    moshi (directory) { capacity = 64; }
+    kaku files: []fs.File = [];
+    aida (len(files) < capacity) {
+        kaku opened = fs.open_read("/dev/null");
+        kaku file = opened.file;
+        moshi (file == mu) { os.exit(2); kaesu; }
+        array.push(files, file);
+    }
+    moshi (directory) {
+        chant(fs.read_dir("/proc/self/fd").error != mu);
+    } sore {
+        chant(fs.open_read("/dev/null").error != mu);
+    }
+    kaku at = 0;
+    aida (at < len(files)) {
+        moshi (fs.close(files[at]).error != mu) { os.exit(3); }
+        at = at + 1;
+    }
+    chant(descriptor_count() == before);
+}
+
+waza check_iteration_error() -> unit {
+    kaku before = descriptor_count();
+    chant(fs.read_dir("/proc/self/fd").error != mu);
+    chant(descriptor_count() == before);
+}
+
+kaku mode = os.arguments()[1];
+moshi (mode == "iteration") { check_iteration_error(); }
+sore { check_capacity(mode == "directory"); }

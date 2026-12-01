@@ -71,6 +71,9 @@ waza check_match(env: TypeEnvironment, file_id: int64, node_id: int64) -> unit {
     kaku covered = array.make[bool](len(definition.variants), iie);
     kaku names = array.with_capacity[string](len(definition.parameters));
     kaku index = 0; aida (index < len(definition.parameters)) { array.push(names, definition.parameters[index].name); index = index + 1; }
+    kaku saved_facts = len(env.facts);
+    kaku version_mark = len(env.version_log);
+    kaku writes: []int64 = [];
     kaku arm_index = 1;
     aida (arm_index < len(node.children)) {
         kaku arm_id = node.children[arm_index]; kaku arm = node_at(env, file_id, arm_id); kaku variant_index = -1;
@@ -88,9 +91,12 @@ waza check_match(env: TypeEnvironment, file_id: int64, node_id: int64) -> unit {
                 binding_index = binding_index + 1;
             }
             check_block(env, file_id, arm.children[len(arm.children) - 1]);
+            array.truncate(env.facts, saved_facts);
+            moshi (saved_facts > 0) { collect_branch_writes(env, version_mark, writes); }
         }
         arm_index = arm_index + 1;
     }
+    merge_branch_writes(env, writes);
     index = 0; aida (index < len(covered)) { moshi (!covered[index]) { add_type_error(env, TypeErrorKind.NonExhaustiveMatch(), "E0311", file_id, node_id, value, value, definition.variants[index].name); nukeru; } index = index + 1; }
 }
 
@@ -140,11 +146,15 @@ waza check_statement(env: TypeEnvironment, file_id: int64, node_id: int64) -> un
         kaku condition_type = check_expression(env, file_id, node.children[0]);
         moshi (condition_type != builtin_type(env, "bool")) { add_type_error(env, TypeErrorKind.TypeMismatch(), "E0301", file_id, node.children[0], builtin_type(env, "bool"), condition_type, "if condition must be bool"); }
         kaku narrowing = condition_narrowing(env, file_id, node.children[0]);
+        kaku version_mark = len(env.version_log);
         kaku consequence_preserved = check_block_with_fact(env, file_id, node.children[1], narrowing, narrowing.true_non_nil);
         kaku alternative_preserved = hai;
         kaku alternative_returns = iie;
         moshi (len(node.children) > 2) {
+            kaku writes: []int64 = [];
+            moshi (len(env.facts) > 0) { collect_branch_writes(env, version_mark, writes); }
             alternative_preserved = check_block_with_fact(env, file_id, node.children[2], narrowing, !narrowing.true_non_nil);
+            merge_branch_writes(env, writes);
             alternative_returns = narrowing.valid && block_always_returns(env, file_id, node.children[2]);
         }
         moshi (narrowing.valid) {
