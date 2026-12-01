@@ -365,6 +365,21 @@ class ProtocolTests(unittest.TestCase):
                 self.assertEqual(signature["signatures"][0]["label"], "add(a: int64, b: int64) -> int64")
                 self.assertEqual(signature["activeParameter"], 1)
 
+    def test_cursor_resumes_after_block_comment(self):
+        self.initialize()
+        text = ("waza add(a: int64, b: int64) -> int64 { kaesu a + b; }\n"
+                "/* contains /* marker */ chant(add(1, 2));\n")
+        file = self.file("main.mio", text)
+        self.open(file, text)
+        call = text.index("add(1,")
+        signature = self.result("textDocument/signatureHelp", **self.at(file, text, call + 6))
+        self.assertIsNotNone(signature)
+        self.assertEqual(signature["activeParameter"], 1)
+        completion = self.result("textDocument/completion", **self.at(file, text, call + 2))
+        self.assertIn("add", [item["label"] for item in completion["items"]])
+        masked = self.result("textDocument/completion", **self.at(file, text, text.index("marker")))
+        self.assertEqual(masked["items"], [])
+
     def test_diagnostics_completion_signature_and_code_actions(self):
         self.initialize(diagnostics=True)
         text = ("waza add(x: int64, y: int64) -> int64 { kaesu x + y; }\n"
