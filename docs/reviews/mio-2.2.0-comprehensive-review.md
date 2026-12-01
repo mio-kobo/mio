@@ -1,5 +1,13 @@
 # Mio 2.2.0 engineering review
 
+## Hosted CI follow-up for PR #158
+
+| Check | Finding and repair | Verification |
+| --- | --- | --- |
+| Darwin AMD64 image | The Go reference VM tried to compile a Linux descriptor test that used native process APIs. The lowering test now checks image generation in the VM, and the Linux thread driver executes the same assembled `eventfd` witness. | The three reference packages passed all 37 tests. The new driver also built and executed the witness in an emulated Linux AMD64 guest. [Original hosted failure](https://github.com/mio-kobo/mio/actions/runs/46642962985/job/142626630883) |
+| Windows ARM64 OS suite | The canonical-path test opened 110 files against a 64-entry handle table. It now opens 32 files on Windows ARM64 and retains the 110-file case on Linux AMD64 to exercise three-digit descriptors. | The Linux AMD64 guest passed all eight OS tests with the original descriptor pressure. [Original hosted failure](https://github.com/mio-kobo/mio/actions/runs/46642962985/job/142626630502) |
+| Linux ARM64 canonical paths | The AArch64 adapter read at most 1023 bytes and returned a truncated path as a success. It now passes the caller's buffer capacity to `readlinkat` and returns the byte count so Bunko can retry with more space. | A native AArch64 Ubuntu guest reproduced the long-path failure with the original compiler. The repaired compiler passed all eight OS tests, including the same long-path regression. |
+
 ## Native follow-up at `fac30e17`
 
 This follow-up reviewed `fac30e17ac4626ad085dd051aa549a206391daeb`, the merge
@@ -208,7 +216,6 @@ python3 scripts/ci/native_platforms.py linux --refvm build/native/refvm \
 | --- | --- | --- |
 | P1 | DEFERRED | Shared cancellation of indefinite I/O needs a cancellation result and a transferable wake handle with an explicit owner and shutdown protocol. Verify that one owner can finish Reactor shutdown without concurrent registration-array mutation. |
 | P1 | DEFERRED | Native Windows console and descriptor lifetime evidence is still needed for the independent Windows changes in the prior inventory. Windows AMD64 and ARM64 runtime execution status for this local review is **NOT_RUN**. |
-| P2 | DEFERRED | Linux ARM64 uses a separate fixed-buffer canonical-path adapter. Its ordinary path test passed. Test long paths against that native adapter before changing the bound. |
 | P1 | BLOCKED | Published stable installers, package-manager acceptance against new public assets, and signing require the stable tag and its corresponding distribution run. |
 
 #### Follow-up commits
