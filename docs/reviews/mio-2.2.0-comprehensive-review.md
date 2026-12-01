@@ -1,5 +1,225 @@
 # Mio 2.2.0 engineering review
 
+## Native follow-up at `fac30e17`
+
+This follow-up reviewed `fac30e17ac4626ad085dd051aa549a206391daeb`, the merge
+of #157 into `Mio-2.2.0`. It carries forward the audits in #156 and #157 and
+verifies the new patch against a fresh baseline. The supplied physical Linux
+AMD64 host ran Linux binaries. The Darwin ARM64 host ran a compiler built
+with the pinned Native V21 seed.
+
+### Reviewed scope
+
+The review traced the Go and Mio frontend through argument binding, alias
+summaries, ownership checks, LSP, and compiled execution. It inspected Linux
+descriptor allocation, lookup, close, directory refills, and GC blocking
+transitions. It also inspected TCP and Reactor handle ownership, Linux path
+resolution, the native CI report and locale contracts, embedded Bunko, and
+the Full and Core bootstrap entry points. The native ABI, differential,
+thread, Reactor, and FFI suites exercise related paths. Earlier sections
+record the wider backend, distribution, and standard library audits.
+
+### Findings and regression tests
+
+| Priority | Status | Finding and repair | Reproduction and verification |
+| --- | --- | --- | --- |
+| P1 | VERIFIED | [Go assignment](../../internal/typecheck/program.go#L214) rejected writable parameter bindings already accepted by Mio. Both ownership summaries now retain the incoming reference independently of the parameter binding. | The baseline Go differential rejected scalar rebinding. A separate baseline Darwin build rejected a valid transfer of a fresh return value after rebinding. [Summary unit tests](../../internal/typecheck/ownership_test.go), [frontend cases](../../selfhost/typecheck/ownership_diff_test.go) and the [native/VM case](../../tests/native-differential/cases/parameter_rebinding.mio) verify scalar and reference rebinding, saved inputs, links created before rebinding, and ownership of fresh results. The runtime case prints `41, 40, 11, 22` on separate lines. |
+| P1 | VERIFIED | A Linux AMD64 [directory refill](../../bunko/kiso/aot/lowerlinux/runtime_fs.mio#L668) used an active mutator state around `getdents64` and treated `EINTR` as a terminal error. Threaded refills publish the blocking state and interrupted refills retry. | The [blocking-I/O witness](../../tests/threads/blocking_io.py) delays the refill and orders the other worker's allocation checksum before the kernel result. The [directory cleanup fixture](../../tests/threads/fs_handle_cleanup.mio) checks a successful retry after an injected `EINTR` and retains its injected `EIO` and capacity checks. Before the repair, both modes lost progress until the refill returned and failed the interrupted read. Normal and GC-stress modes pass after it. |
+| P1 | VERIFIED | Linux AMD64 [canonical path lowering](../../bunko/kiso/aot/lowerlinux/runtime_os.mio#L267) formatted at most two digits of an open descriptor. [Bunko OS](../../bunko/kiso/os/os.mio#L79) treated a full first buffer as a failed resolution. The formatter handles the full descriptor range and Bunko retries with a bounded larger buffer. | With 110 ordinary files open and with a nested path longer than 1024 bytes, the [OS tests](../../bunko/kiso/os/platform_test.mio) went from 6 pass and 2 fail to 8 pass. `strace` confirms an open descriptor of 114 and a complete 1222-byte path after the buffer grew to 4096 bytes. |
+| P1 | VERIFIED | [Reactor](../../bunko/kiso/reactor/reactor.mio#L219) used the supplied socket without checking the socket recorded for the live operation. `update` and `cancel` validate the pair before modifying kernel registrations. The Go reference compares opaque resources by manager, slot, and generation, matching Mio token identity. | A [two-listener regression](../../bunko/kiso/reactor/reactor_test.mio) failed five assertions at baseline. The candidate returned `InvalidArgument` for mismatched calls and preserved both operations. The Linux Reactor package passed all 14 tests, including same-handle cancel after close. The [VM equality tests](../../internal/vm/comparison_test.go) cover aliases, manager identity, and slot reuse. |
+| P2 | VERIFIED | The [Go signature fallback](../../internal/lsp/signature.go) and [Mio cursor scan](../../selfhost/lsp/rpc/cursor.mio) now recover the nearest call and argument index through grouping parentheses. The Mio cursor scan also follows the lexer rule that the first `*/` ends a block comment. | The grouped case failed for incomplete input in the Go baseline and complete and incomplete input in the native baseline. The comment case separately failed completion and signature help after a closed comment. [Go tests](../../internal/lsp/feature_test.go), [Mio tests](../../selfhost/lsp/rpc/signature_test.mio) and the [framed protocol driver](../../tests/lsp/protocol.py) verify both cases. |
+| P2 | VERIFIED | Native acceptance used English prose for test totals, formatter import actions and shared-library rejections while inheriting the host's locale. Those English-text oracles now select their locale explicitly. | The supplied Chinese-locale host reproduced failures in the [test protocol](../../scripts/ci/native_platforms.py#L622), formatter differential and shared-library negative checks. [CI self-tests](../../scripts/ci/selftest.py) keep the test-protocol assertions with a locale-sensitive subprocess stub. The native candidate is exercised with `MIO_LANG=zh-CN`. |
+| P2 | VERIFIED | [Go](../../cmd/mio/cli_help.go) and [native](../../selfhost/usage/usage.mio) help gave a space-separated form for the diagnostic format option. Both now document `--format=<format>`, which the existing parsers accept. | `mio test selfhost/theme --format json` returned exit 2 on both native hosts, while `--format=json` produced the report. Go and Mio help regressions check the displayed form. |
+| P2 | VERIFIED | The [Go LSP real-project test](../../internal/lsp/real_project_test.go) now compares the definition URI with the physical path of the expected file. | The baseline race run failed when invoked through macOS `/tmp`. The same test passed through the symlink after the expected URI was resolved. The exact file identity remains asserted. |
+
+### Existing stabilization branches
+
+Rechecked GitHub state, branch-tip ancestry, and non-merge patch-equivalent
+differences before changing code. The earlier disposition remains current for
+all eleven requested branches. #115 and #155 are merged ancestors. Open
+#100 (1 exclusive commit), #99 (2), and #98 (4) retain their historical
+variants while the target carries the current publication, blocking socket,
+and checked allocation implementations. #154 (1) retains independent
+Windows console work. #94 (7) retains the Linux ARM64 thread bridge. #126
+(8) retains its async proposal. #77 (11) retains its Bunko client. #111
+(3) retains the allocation oracle and analysis. #152 (1) retains benchmark
+parallelism. The linked descriptions below give the affected source and the
+disposition of each branch.
+
+### Linux descriptor lifetime follow-up
+
+| Priority | Status | Invariant and evidence |
+| --- | --- | --- |
+| P0 | VERIFIED | Threaded Linux AMD64 [descriptor leases](../../bunko/kiso/aot/lowerlinux/runtime_descriptors.mio) retain the original descriptor for the lifetime of an FS, TCP or Reactor call. The previous generation lookup ended before the syscall. Close now marks retirement before rejecting new borrowers, and the final release closes the descriptor and frees the slot. The generation and lease transition share an atomic update. The [native eventfd fixture](../../bunko/kiso/aot/lowerlinux/descriptor_lease_test.mio) checks two live borrowers, logical retirement, final release, immediate close, duplicate close, and rejection of the old generation after the same slot is recycled. |
+
+The [concurrency contract](../concurrency.md) gives callers logical retirement
+on deferred close and the kernel result on immediate close. In-flight calls
+finish under existing I/O, wake and timeout rules. Reactor control retains
+both original descriptors across `epoll_ctl`. The ownership checker continues
+to reject cross-thread publication of the managed Reactor. A transferable
+wake capability or cancellation of arbitrary indefinite I/O would require a
+separate API contract and native tests. Other filesystem metadata operations
+need their own GC blocking evidence.
+
+### Validation and performance
+
+The initial production source and native images were frozen at
+`2d72cc2d3cf1e82916beab388f834c8d61a0dbbe`. Later changes update the Go LSP
+test's expected path and add the descriptor lifetime follow-up below. The
+initial bundled production resources passed an independent regeneration and
+exact source inventory check. Their SHA-256 is
+`6aebf3e9c988162e0471b63f21b1df936124f77824e02f2951970c91548160d7`.
+
+| Check | Result |
+| --- | --- |
+| Go reference and tooling | **PASS** for 29 `go test` packages, `go vet ./...`, targeted LSP, typechecker, VM and playground race runs, and the separate LSP race run from a symlinked checkout. The long supplementary Go-hosted bootstrap test was **NOT_RUN**. |
+| Physical Linux AMD64 | **PASS** for the complete native driver, 446 native test cases, 16 ABI observations, 80 native differential observations and 41 reference observations. Thread lifecycle, channel, GC-stress, directory progress, Reactor and 29 example checks passed. One pipeline test is **SKIP** on this host. Two costly per-allocation stress differential modes and execution of the generated Windows PE are **NOT_APPLICABLE**. |
+| Linux AMD64 FFI and libraries | **PASS** for 129 fixed C ABI, 81 dynamic library and 302 shared-library observations. Fixed C ABI records 3 **SKIP** for Clang, baseline binary comparison and the optional reference oracle. The shared-library suite records 3 **NOT_RUN** for Valgrind and baseline image comparison. |
+| Physical Darwin ARM64 | **PASS** for 434 native tests across 61 groups, 16 ABI observations, 80 native differential observations, 41 reference observations, 12 LSP protocol tests, thread core and lifecycle, Reactor, 56 fixed C ABI observations, and 27 example checks. Three example observations and two differential stress modes are **NOT_APPLICABLE**. The fixed-ABI baseline image comparison is **SKIP**. The initial dylib driver invocation failed because the source archive lacked Git metadata. The same pinned source and compiler passed all 112 observations when the standalone dylib suite was replayed with Git metadata. |
+| Linux ARM64 and Darwin AMD64 | **PASS** for 8 OS and 14 Reactor tests on each target. The Linux ARM64 AArch64 Ubuntu guest rebuilt the compiler with a byte-identical result. Darwin AMD64 executed those packages and 16 ABI observations under Rosetta. The longer Linux canonical-path regression exercises AMD64. |
+| Playground | **PASS** for 464 Web VM and native/reference Mochi differential checks in Node. The real-browser suite is **NOT_RUN** locally. |
+| CI and release infrastructure | **PASS** for 103 CI self-tests, 75 distribution tests, 26 package-manager tests, 16 i18n tests, generated catalogs, the 410/410 Bunko coverage inventory, the parity inventory and whitespace. Distribution and package-manager tests used Python 3.12 with PyYAML, as on CI. |
+| Darwin ARM64 trusted origin | **PASS** for the pinned SHA-256, strict code signature and [immutable seed asset attestation](https://github.com/mio-kobo/mio/releases/tag/bootstrap-v2.1.0-seed.1). The stable-version production sandbox replay reached Full B=C=D and matching Linux AMD64 and Windows AMD64 cross-builds from B and C. |
+| Local archive | **PASS** for Mio-native packaging and installation of the Darwin ARM64 candidate. The archive allowlist is `LICENSE`, `README.txt`, and `mio`. The installed compiler built an embedded-Bunko example with an empty `PATH` and the executable returned `42`. The legacy local archive filename still uses `2.0.0-dev`. Hosted stable archives, installer publication, and Sigstore signing are **NOT_RUN**. |
+| Windows AMD64 and Windows ARM64 | **PASS** for 16 contract image builds per target. Execution status is **NOT_RUN** in the local ABI results for both targets. |
+
+The Linux comparison uses the same Intel Core i7-11700K with 8 cores and 16
+logical CPUs for the baseline and candidate. Darwin uses an Apple M4 Pro
+with 14 logical CPUs and macOS 15.8.2. The initial Linux source-only attempt
+failed the English output checks under Chinese locale, lacked the SQLite
+development files, and lacked the pinned benchmark commit in Git. The
+complete baseline used a checkout with pinned history, an English CLI
+locale, and a private SQLite development path. The final candidate used the
+same dependencies and a Chinese CLI locale. The source-only attempt remains
+recorded separately from the completed checkouts.
+
+The Linux CLI B/C/D SHA-256 is
+`cef30037c756e09f7c762638c8db8feede147b938ba1cfc6d1901f15ad714bdb`.
+Linux Core B/C/D matched
+`02014f6f8192ae18c8978dddbe14ddb75c6058e8b7d4807ad40386cd157f03d8`.
+The Darwin ARM64 CLI B/C/D SHA-256 is
+`2069eabc026b423fe1747fc19378de384a9fe0f12392d5a53c7f71638a1ead20`.
+Darwin Core B/C/D matched
+`6776baf66d6c147357c91b649a765fcdedaaa14a5a57b29086c6f36629c9e4f8`.
+The sandboxed stable-version Darwin Full B/C/D SHA-256 is
+`3fe8c072e152d6e92cc06651d3fc5e94c092957d635c02f15a9728912b53b175`.
+
+#### Paired workloads
+
+Each row uses three completed observations per compiler. Thread runs
+alternate compilers and validate their work counts. The extended workload
+runner measures wall time and child CPU and keeps each transcript. The table
+shows medians in seconds, measured without instrumentation.
+
+| Linux AMD64 workload | Wall seconds, baseline → candidate | CPU seconds, baseline → candidate |
+| --- | ---: | ---: |
+| Single-thread allocation, 4 million | 0.082 → 0.076 | 0.076 → 0.076 |
+| Four-worker allocation, 4 million total | 0.061 → 0.061 | 0.169 → 0.170 |
+| Start/join, 20,000 | 0.208 → 0.208 | 0.243 → 0.242 |
+| Thread churn, 6,400 joins | 0.046 → 0.046 | 0.067 → 0.068 |
+| Channel ping-pong, 20,000 | 0.076 → 0.076 | 0.068 → 0.067 |
+| Channel MPMC, 400,000 operations | 0.137 → 0.142 | 0.865 → 0.899 |
+| GC-stress ABI case | 0.01025 → 0.01033 | 0.01017 → 0.01025 |
+| Frontend-driver build | 1.859 → 1.847 | 1.859 → 1.847 |
+| Scalar FFI benchmark process | 0.713 → 0.712 | 0.713 → 0.711 |
+
+The Linux Reactor load check delivered all 1,000 events with zero stale
+events and one idle wake in both runs. The three-second idle-enabled run
+took 3.041 → 3.031 s wall time and 0.028 → 0.027 s CPU. The syscall injection
+tests separately verified worker allocation and GC progress during blocked I/O.
+
+| Darwin ARM64 workload | Wall seconds, baseline → candidate | CPU seconds, baseline → candidate |
+| --- | ---: | ---: |
+| Single-thread allocation, 4 million | 2.424 → 2.398 | 2.248 → 2.241 |
+| Four-worker allocation, 4 million total | 1.757 → 1.746 | 4.667 → 4.626 |
+| Start/join, 20,000 | 0.800 → 0.843 | 0.589 → 0.598 |
+| Thread churn, 6,400 joins | 0.271 → 0.309 | 0.197 → 0.207 |
+| Channel ping-pong, 20,000 | 1.030 → 1.005 | 0.821 → 0.740 |
+| Channel MPMC, 400,000 operations | 12.350 → 12.640 | 21.645 → 22.214 |
+| GC-stress ABI case | 1.139 → 1.136 | 1.127 → 1.123 |
+| Frontend-driver build | 3.742 → 3.702 | 3.719 → 3.647 |
+
+All 36 thread samples completed on each host. Each Darwin benchmark program
+was byte-identical between compilers, so the timing differences measure host
+variation. The Linux compiler and baseline CLI hashes are in the paired JSON.
+The baseline Darwin CLI was rebuilt from `fac30e17` with the pinned seed and
+its SHA-256 is `74f7a787f5447943945e05b193b7e808798c7ed25712eb41ba6eb0ab8c418806`.
+
+#### Descriptor lifetime validation
+
+The lifetime implementation is `ac482f0`. The native fixture and final
+embedded Bunko are included at `2f656fcf0718c20b1c574b8f1d84d39a50bce1c2`.
+The new embedded table SHA-256 is
+`f60a1b6059bad9729e7e879b270ccf19fa1cba29de6e0a8fac5fa2878e637db6`.
+
+| Check | Result |
+| --- | --- |
+| Linux AMD64 descriptor protocol | **PASS** for the native eventfd fixture, the full thread oracle with three repeats in normal and GC-stress modes where applicable, and the threaded FS capacity, EIO, and EINTR paths in both modes. The default Reactor package passed 14 tests and the threaded Reactor package passed its native wake case. A test-only mutation that omitted one release failed at the kernel close assertion. |
+| Non-threaded artifact parity | **PASS** for byte-identical representative hello and descriptor cleanup images on Linux AMD64 and Darwin AMD64 before and after the lease change. |
+| Darwin ARM64 | **PASS** for 20 native lowering, 14 Reactor, and 12 framed LSP tests using the compiler built from the updated source. The descriptor fixture assembled there. Its Linux ELF execution ran on the supplied AMD64 host. The updated stable-version sandbox run matched B/C/D at `f60f4edfd773e5a3372d49996a223b79d87d82cfae071acca85c9d7aa967c6bc` and verified matching cross-builds to Linux AMD64 and Windows AMD64 from Darwin B and C. |
+
+Independent review checked all descriptor dispatch sites, including both
+`epoll_ctl` handles, packed generation/count transitions, and the managed
+result pin during physical close. The native fixture checks deterministic
+retirement with overlapping leases. The separate threaded oracle exercises
+real mutator publication, channel and blocking-I/O behavior.
+
+The integrated Linux AMD64 driver returned **PASS** with no failed required
+checks on `2f656fc`. It ran 447 native cases across 62 passing groups, 16 ABI
+observations, 80 native differential observations, and 29 example checks.
+The one architecture-specific pipeline skip and the baseline's fixture SKIP,
+NOT_RUN, and NOT_APPLICABLE cases remained explicit. C ABI, dynamic library,
+and shared library checks passed 129, 81, and 302 observations respectively.
+The compiler B/C/D, Full CLI B/C/D, and Core CLI B/C/D matched at their
+respective SHA-256 values:
+
+- Compiler `2758c9ea5a78312fcd15c6c0616e90b1430943169db9c0e51aba526789e961c9`
+- Full CLI `355ccdaf92a96844e7898a983c98e29d366af9d622c34e0a53c861b097db3ee9`
+- Core CLI `796e6cba18e841ff8be970378d48e6b5c1f3e3bb45a8779022680b8135777bf4`
+
+The Linux repeat isolated the lease change by pairing `2d72cc2` with
+`2f656fc`. All 36 samples completed:
+
+| Linux AMD64 workload | Wall seconds, before → after | CPU seconds, before → after |
+| --- | ---: | ---: |
+| Single-thread allocation | 0.076 → 0.081 | 0.076 → 0.076 |
+| Four-worker allocation | 0.061 → 0.061 | 0.171 → 0.167 |
+| Start/join | 0.208 → 0.213 | 0.242 → 0.246 |
+| Thread churn | 0.046 → 0.046 | 0.068 → 0.069 |
+| Channel ping-pong | 0.076 → 0.076 | 0.067 → 0.066 |
+| Channel MPMC | 0.137 → 0.137 | 0.888 → 0.886 |
+
+Reactor delivered all 1,000 events with zero stale events and one idle wake
+in the final run. Idle-enabled wall time was 3.038 s with 0.028 s CPU. The
+raw native and benchmark JSON files accompanied the worktree evidence.
+
+The native run used the repository's Linux entry point with the reference
+VM host built for the running system:
+
+```bash
+go build -o build/native/refvm ./tests/windows-amd64/refvm
+python3 scripts/ci/native_platforms.py linux --refvm build/native/refvm \
+  --output build/native/linux-amd64 --run-examples
+```
+
+#### Remaining inventory
+
+| Priority | Status | Scope and next step |
+| --- | --- | --- |
+| P1 | DEFERRED | Shared cancellation of indefinite I/O needs a cancellation result and a transferable wake handle with an explicit owner and shutdown protocol. Verify that one owner can finish Reactor shutdown without concurrent registration-array mutation. |
+| P1 | DEFERRED | Native Windows console and descriptor lifetime evidence is still needed for the independent Windows changes in the prior inventory. Windows AMD64 and ARM64 runtime execution status for this local review is **NOT_RUN**. |
+| P2 | DEFERRED | Linux ARM64 uses a separate fixed-buffer canonical-path adapter. Its ordinary path test passed. Test long paths against that native adapter before changing the bound. |
+| P1 | BLOCKED | Published stable installers, package-manager acceptance against new public assets, and signing require the stable tag and its corresponding distribution run. |
+
+#### Follow-up commits
+
+- `981f69b`, `a0a0517` repair LSP call grouping and block comment boundaries.
+- `f2d959c`, `cec3fa6` repair Linux directory progress and canonical paths.
+- `f8e7258`, `8c997de` repair parameter ownership parity and Reactor operation identity.
+- `57e862f`, `050f995`, `cba6a19` repair test locale, CLI format help, and LSP test paths.
+- `ac482f0`, `e56bf27` implement and test Linux descriptor retirement.
+- `4809a3a`, `2d72cc2`, `2f656fc` regenerate the embedded Bunko table.
+
 ## Follow-up at the merged 2.2.0 tip
 
 The follow-up reviewed `983d52fed1c3254d43786d0f621ae2b085f666cb`. This is the
