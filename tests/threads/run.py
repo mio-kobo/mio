@@ -21,6 +21,7 @@ import argparse
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,6 +41,7 @@ PROGRAMS = {
     "channel_graphs": b"99\n1\n2000\n399980000\nhai\n3\n",
     "channel_mpmc": b"600\n1379100\n",
     "channel_concurrent_alloc": b"concurrent channel allocation: ok\n",
+    "fs_concurrent_open": b"1024\n",
     "control_word_limits": b"-22\n-22\nhai\n9\n",
     "summary_copy": b"198\n5\n",
     "alloc_cache": b"83\n0\n4\nhai\n",
@@ -75,6 +77,41 @@ NEGATIVE = {"reject_use_after_send": "E0702", "reject_alias_send": "E0704", "rej
 STRESS_SKIPPED = {"alloc_lock", "reclaim", "lifecycle_cycles", "creation_limit", "shutdown_active"}   # stress collects on every allocation: 19 GiB of garbage (reclaim) or thousands of threads would take far too long
 
 
+def check_fs_handle_cleanup(image):
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    needed = 4096 + 4  # full Mio table, stdin/stdout/stderr and one rejected open
+
+    def raise_file_limit():
+        resource.setrlimit(resource.RLIMIT_NOFILE, (needed, hard))
+
+    failures = []
+    for kind in ("directory", "file", "iteration"):
+        if kind == "file" and hard != resource.RLIM_INFINITY and hard < needed:
+            print(f"fs_handle_cleanup file: SKIP (RLIMIT_NOFILE hard limit {hard} below {needed})")
+            continue
+        setup = raise_file_limit if kind == "file" and soft != resource.RLIM_INFINITY and soft < needed else None
+        command = [image, kind]
+        if kind == "iteration":
+            strace = shutil.which("strace")
+            if strace is None:
+                print("fs_handle_cleanup iteration: SKIP (strace not installed)")
+                continue
+            # The initial descriptor count uses two getdents64 calls, one
+            # for the entries and one for EOF. Fail the next enumeration.
+            command = [strace, "-qq", "-o", os.devnull, "-e", "trace=getdents64",
+                       "-e", "inject=getdents64:error=EIO:when=3", *command]
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=120, preexec_fn=setup)
+        except subprocess.TimeoutExpired:
+            failures.append(f"{kind}: timed out")
+            continue
+        if (result.returncode, result.stdout, result.stderr) != (0, b"hai\nhai\n", b""):
+            failures.append(f"{kind}: exit={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}")
+    return failures
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mio", default=os.environ.get("MIO_CI_MIO", "mio"))
@@ -98,6 +135,16 @@ def main():
                 failures.extend(f"blocking_io {mode}: {problem}" for problem in problems)
                 if not problems:
                     print(f"blocking_io {mode}: PASS")
+            image = Path(work) / "fs-handle-cleanup"
+            built = subprocess.run([args.mio, "build", str(HERE / "fs_handle_cleanup.mio"), "--target=linux-amd64",
+                                    "--bunko-root", args.bunko_root, *mode, "-o", str(image)], capture_output=True, timeout=900)
+            if built.returncode:
+                failures.append(f"fs_handle_cleanup {mode}: build failed: {(built.stdout + built.stderr)[-500:]!r}")
+            else:
+                problems = check_fs_handle_cleanup(image)
+                failures.extend(f"fs_handle_cleanup {mode}: {problem}" for problem in problems)
+                if not problems:
+                    print(f"fs_handle_cleanup {mode}: PASS (available limits)")
         for name, expected in PROGRAMS.items():
             for mode in ("", "--gc-stress"):
                 if mode and name in STRESS_SKIPPED:
@@ -153,7 +200,7 @@ def main():
         for line in failures:
             print("FAIL " + line, file=sys.stderr)
         return 1
-    print("execution: PASS (every program, normal and --gc-stress, repeated)")
+    print("execution: PASS (normal and --gc-stress, with exclusions above)")
     return 0
 
 

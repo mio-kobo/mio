@@ -6,7 +6,7 @@ yobu "kiso/string";
 
 // Linux NativeFS bridge for the body-less "mio/fs/runtime" functions of kiso/fs.
 // Resource token = generation << 16 | (slot + 1). The 4096-slot handle table lives in the data segment, after the directory
-// buffers (see gc.mio): 3 words per slot: fd, state (0 free, 1 open, 10 + code failed), generation. Directory handles
+// buffers (see gc.mio): 3 words per slot: fd, state (-1 reserved, 0 free, 1 open, 10 + code failed), generation. Directory handles
 // (the directory table and buffers below are sized for 64 entries) are only ever allocated in slots 0..63.
 // Status codes follow kiso/fs: 0 ok, 1 not found, 2 permission, 3 closed, 4 invalid argument, 5 I/O, 6 no space, 7 invalid path.
 waza handle_table_base() -> int64 { kaesu elf.data_base + 8192 + 2097152; }
@@ -47,6 +47,7 @@ waza leave_frame(code: x86_64.Assembler) -> unit {
 }
 
 waza emit_fs_support(code: x86_64.Assembler) -> unit {
+    kaku threaded = mutators_enabled(code);
     // rt.fs_classify: rax = errno -> rax = status code
     x86_64.label(code, "rt.fs_classify");
     kaku errnos: []int64 = [2, 13, 1, 9, 28, 22];
@@ -79,7 +80,7 @@ waza emit_fs_support(code: x86_64.Assembler) -> unit {
     x86_64.lea_label(code, x86_64.rax, message_label(5));
     x86_64.ret(code);
 
-    // rt.fs_alloc: rdi = fd, rsi = state -> rax = token (0 when the table is full)
+    // rt.fs_alloc: rdi = fd, rsi = state -> rax = token. Takes ownership of fd even if the table is full.
     x86_64.label(code, "rt.fs_alloc");
     x86_64.mov_ri(code, x86_64.r10, handle_slots());
     x86_64.jmp(code, "rt.fs_alloc.start");
@@ -98,21 +99,39 @@ waza emit_fs_support(code: x86_64.Assembler) -> unit {
     x86_64.add_rr(code, x86_64.rax, x86_64.rcx);
     x86_64.mov_load(code, x86_64.r9, x86_64.rax, 8);
     x86_64.test_rr(code, x86_64.r9, x86_64.r9);
-    x86_64.jcc(code, x86_64.cc_e, "rt.fs_alloc.found");
+    moshi (threaded) {
+        x86_64.jcc(code, x86_64.cc_ne, "rt.fs_alloc.next");
+        x86_64.lea(code, x86_64.r11, x86_64.rax, 8);
+        x86_64.mov_ri(code, x86_64.rax, 0);
+        x86_64.mov_ri(code, x86_64.r9, -1);
+        x86_64.lock_cmpxchg(code, x86_64.r11, x86_64.r9);
+        x86_64.jcc(code, x86_64.cc_ne, "rt.fs_alloc.next");
+        x86_64.lea(code, x86_64.rax, x86_64.r11, -8);
+        x86_64.jmp(code, "rt.fs_alloc.found");
+        x86_64.label(code, "rt.fs_alloc.next");
+    } sore {
+        x86_64.jcc(code, x86_64.cc_e, "rt.fs_alloc.found");
+    }
     x86_64.add_ri(code, x86_64.rdx, 1);
     x86_64.jmp(code, "rt.fs_alloc.scan");
     x86_64.label(code, "rt.fs_alloc.found");
     x86_64.mov_store(code, x86_64.rax, 0, x86_64.rdi);
-    x86_64.mov_store(code, x86_64.rax, 8, x86_64.rsi);
     x86_64.mov_load(code, x86_64.r9, x86_64.rax, 16);
     x86_64.add_ri(code, x86_64.r9, 1);
     x86_64.mov_store(code, x86_64.rax, 16, x86_64.r9);
+    // Publish only after the descriptor and generation are initialized.
+    x86_64.mov_store(code, x86_64.rax, 8, x86_64.rsi);
     x86_64.mov_rr(code, x86_64.rax, x86_64.r9);
     x86_64.shl_ri(code, x86_64.rax, 16);
     x86_64.add_rr(code, x86_64.rax, x86_64.rdx);
     x86_64.add_ri(code, x86_64.rax, 1);
     x86_64.ret(code);
     x86_64.label(code, "rt.fs_alloc.full");
+    x86_64.cmp_ri(code, x86_64.rsi, 1);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.fs_alloc.full_done");
+    x86_64.mov_eax_imm(code, 3);
+    x86_64.syscall(code);
+    x86_64.label(code, "rt.fs_alloc.full_done");
     x86_64.mov_ri(code, x86_64.rax, 0);
     x86_64.ret(code);
 
@@ -129,7 +148,7 @@ waza emit_fs_support(code: x86_64.Assembler) -> unit {
     x86_64.add_rr(code, x86_64.rax, x86_64.rcx);
     x86_64.mov_load(code, x86_64.rcx, x86_64.rax, 8);
     x86_64.test_rr(code, x86_64.rcx, x86_64.rcx);
-    x86_64.jcc(code, x86_64.cc_e, "rt.fs_lookup.none");
+    x86_64.jcc(code, x86_64.cc_le, "rt.fs_lookup.none");
     x86_64.mov_rr(code, x86_64.rcx, x86_64.rdi);
     x86_64.shr_ri(code, x86_64.rcx, 16);
     x86_64.mov_load(code, x86_64.rdx, x86_64.rax, 16);
@@ -225,11 +244,18 @@ waza emit_fs_open(code: x86_64.Assembler) -> unit {
     x86_64.jcc(code, x86_64.cc_e, "rt.fs_open.flags");
     x86_64.mov_ri(code, x86_64.rsi, 1089);
     x86_64.label(code, "rt.fs_open.flags");
+    moshi (mutators_enabled(code)) {
+        // open can wait for a FIFO peer. Pin the copied pathname while the collector runs.
+        x86_64.mov_store(code, x86_64.rbp, -40, x86_64.rsi);
+        blocking_enter(code, hai, -24, 0);
+        x86_64.mov_load(code, x86_64.rsi, x86_64.rbp, -40);
+    }
     x86_64.mov_load(code, x86_64.rdi, x86_64.rbp, -24);
     x86_64.add_ri(code, x86_64.rdi, 16);
     x86_64.mov_ri(code, x86_64.rdx, 438);
     x86_64.mov_eax_imm(code, 2);
     x86_64.syscall(code);
+    blocking_leave(code);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_l, "rt.fs_open.errno");
     x86_64.mov_rr(code, x86_64.rdi, x86_64.rax);
@@ -273,12 +299,12 @@ waza emit_fs_close(code: x86_64.Assembler) -> unit {
     x86_64.call(code, "rt.fs_lookup");
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_e, "rt.fs_close.closed");
-    x86_64.mov_load(code, x86_64.rcx, x86_64.rax, 8);
     x86_64.mov_load(code, x86_64.rdi, x86_64.rax, 0);
     x86_64.mov_ri(code, x86_64.rdx, 0);
     x86_64.mov_store(code, x86_64.rax, 8, x86_64.rdx);
-    x86_64.cmp_ri(code, x86_64.rcx, 1);
-    x86_64.jcc(code, x86_64.cc_ne, "rt.fs_close.done");
+    // A directory can report a failed status while still holding its descriptor.
+    x86_64.test_rr(code, x86_64.rdi, x86_64.rdi);
+    x86_64.jcc(code, x86_64.cc_l, "rt.fs_close.done");
     x86_64.mov_eax_imm(code, 3);
     x86_64.syscall(code);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
