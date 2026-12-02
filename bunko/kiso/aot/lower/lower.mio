@@ -2457,7 +2457,7 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
     queue_slots: int64, full_sweep: bool, release_fault: bool, abi: int64, retention: bool,
     lock_stress: int64, allow_c: bool, recording: Recording?) -> LowerResult {
     moshi (recording != mu) {
-        moshi (attached || len(worker_bindings) != 0 || mochi.has_thread_natives(input_file)) {
+        moshi (!recording_threads_valid(input_file, attached, worker_bindings)) {
             kaesu failed(LowerError.UnsupportedThreads());
         }
         moshi (abi != 3 || adaptive || old_proto || full_sweep || release_fault || lock_stress != 0 || allow_c) {
@@ -2550,6 +2550,7 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
     }
     moshi (recording != mu) {
         arm64.assembler_bl(code, "trace_init");
+        moshi (worker_roots_enabled(code)) { arm64.assembler_bl(code, "trace_main_context"); }
         trace_event(code, mttd.process_start, 31, 31, 31);
     }
     moshi (native_fs) { emit(code, arm64.movz_x(27, 0, 0)); }
@@ -2675,9 +2676,9 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
     moshi (testing) { data_words = data_words + 1; }
     moshi (os_state >= 0) { data_words = data_words + 3; }
     moshi (abi == 2) { data_words = data_words + windows_adapter_words(); }
-    moshi(attached){kaku error=emit_attached_root_runtime(code,patches,data_words,queue_slots);moshi(error!=""){kaesu failed(LowerError.EncodeFailure());}}
     kaku constants = constant_image(file.constants, ids, native_fs);
     moshi (recording != mu) { emit_recording_image_data(code, patches, constants, data_words, gc_stress, observation, recording); }
+    moshi(attached){kaku error=emit_attached_root_runtime(code,patches,data_words,queue_slots);moshi(error!=""){kaesu failed(LowerError.EncodeFailure());}}
     kaku pi = 0;
     aida (pi < len(patches)) {
         kaku patch = patches[pi];

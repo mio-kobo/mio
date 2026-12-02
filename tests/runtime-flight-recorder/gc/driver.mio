@@ -6,6 +6,7 @@ yobu "kiso/runtime/os/darwin";
 yobu "kiso/fs";
 yobu "kiso/os";
 yobu "kiso/math";
+yobu "kiso/string";
 
 waza build_gc_fixture() -> unit {
     kaku args = os.arguments();
@@ -18,7 +19,26 @@ waza build_gc_fixture() -> unit {
     moshi (file == mu) { kaesu; }
     kaku recording = Recording { path: "fixture.mttd", runtime: "gc-fixture", init_message: "fixture I/O error\n" };
     // The fixed 1 MiB logical heap makes allocator exhaustion deterministic.
-    kaku lowered = compile_worker_recording(file, args[5] == "stress", 1048576, iie, iie, iie, [],
+    kaku workers = args[5] == "workers" || args[5] == "workers-stress";
+    kaku stress = args[5] == "stress" || args[5] == "workers-stress";
+    kaku capacity = 1048576;
+    kaku bindings: []int64 = [];
+    kaku imports = ["_pthread_create"];
+    kaku extra = trace_runtime_words;
+    moshi (workers) {
+        bindings = [-1, -1, -1, -1];
+        kaku i = 0;
+        aida (i < len(file.functions)) {
+            kaku name = file.functions[i].name;
+            moshi (string.has_prefix(name, "$mma::mio/thread/runtime::start::")) { bindings[0] = i; }
+            moshi (string.has_prefix(name, "$mma::mio/thread/runtime::join::")) { bindings[1] = i; }
+            i = i + 1;
+        }
+        capacity = 16777216;
+        imports = darwin.worker_symbols();
+        extra = worker_root_words + trace_runtime_words + 1;
+    }
+    kaku lowered = compile_worker_recording(file, stress, capacity, iie, iie, workers, bindings,
         args[5] == "old-proto", 32768, iie, iie, 3, hai, 0, iie, recording);
     kaku problem = lowered.error;
     moshi (problem != mu) {
@@ -28,7 +48,7 @@ waza build_gc_fixture() -> unit {
     }
     kaku spec = macho.ImageSpec {
         words: lowered.words, constants: lowered.constants, globals: lowered.globals, patches: lowered.patches };
-    kaku linked = darwin.executable_appended(spec, ["_pthread_create"], trace_runtime_words);
+    kaku linked = darwin.executable_appended(spec, imports, extra);
     moshi (linked.error != "") { math.fail(linked.error); }
     kaku signed = sign.adhoc_linked(linked.bytes);
     moshi (signed.error != "") { math.fail(signed.error); }

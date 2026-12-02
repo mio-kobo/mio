@@ -1,3 +1,4 @@
+yobu "kiso/encoding/mttd";
 // Shadow descriptor v2 为增量扩展：直接帧保留原有 ABI。
 koukai teisu shadow_indirect_factor = 4294967296;
 
@@ -20,7 +21,7 @@ waza gc_heartbeat(f: ir.Function, registry: int64) -> unit {
     ir.put(f, ir.release_store, 0, registry, 29, gc_registry_heartbeat);
 }
 
-waza gc_park_locked_program() -> ir.Function {
+waza gc_park_locked_program(record: bool) -> ir.Function {
     // 并发前置条件：调用方必须已持有本上下文的 thread_mutex，返回时仍保持持有该锁。
     // 若返回错误，绝不允许在收集器仍处于活跃状态时恢复执行；
     // 若收集器持有者卡死（600 秒无心跳推进），将直接中止进程（abort_runtime），避免释放仍在使用中的根帧。
@@ -36,6 +37,10 @@ waza gc_park_locked_program() -> ir.Function {
     ir.put(f, ir.acquire_load, 12, 10, 0, gc_registry_epoch);
     ir.put(f, ir.release_store, 0, 0, 12, thread_ack_epoch);
     ir.put(f, ir.copy, 19, 12, 0, 0);
+    moshi (record) {
+        ir.put(f, ir.copy, 22, 12, 0, 0);
+        flight_event(f, mttd.safepoint_enter, 22);
+    }
     tpublish(f, thread_progress, thread_gc_parked);
 
     ir.put(f, ir.acquire_load, 15, 10, 0, gc_registry_heartbeat);
@@ -76,6 +81,7 @@ waza gc_park_locked_program() -> ir.Function {
     ir.branch(f, ir.label, 0, "resumed");
     ir.put(f, ir.release_store, 0, 0, 19, thread_seen_epoch);
     ir.put(f, ir.release_store, 0, 0, 13, thread_progress);
+    moshi (record) { flight_event(f, mttd.safepoint_exit, 22); }
     treturn(f, 0);
 
     ir.branch(f, ir.label, 0, "idle");
@@ -117,7 +123,7 @@ waza gc_poll_program() -> ir.Function {
     kaesu f;
 }
 
-waza gc_end_program() -> ir.Function {
+waza gc_end_program(record: bool) -> ir.Function {
     // 收集器在整个根扫描与回收期间始终持有注册表锁。
     // 必须先清除 phase 与 owner 再逐个唤醒等待线程；即便唤醒丢失，等待线程的 10 ms 周期性检查也会观察到释放。
     kaku f = ir.function("gc_end");
@@ -127,6 +133,13 @@ waza gc_end_program() -> ir.Function {
     ir.put(f, ir.equal, 12, 11, 0, 0);
     ir.branch(f, ir.zero, 12, "not_owner");
 
+    moshi (record) {
+        ir.put(f, ir.load, 11, 10, 0, gc_registry_phase);
+        tcheck(f, 11, gc_handshake, "release_owner");
+        ir.put(f, ir.load, 11, 10, 0, gc_registry_epoch);
+        flight_event(f, mttd.epoch_exit, 11);
+        ir.branch(f, ir.label, 0, "release_owner");
+    }
     tconstant(f, 12, 0);
     ir.put(f, ir.release_store, 0, 10, 12, gc_registry_phase);
     ir.put(f, ir.release_store, 0, 10, 12, gc_registry_owner);
@@ -148,7 +161,7 @@ waza gc_end_program() -> ir.Function {
     kaesu f;
 }
 
-waza gc_begin_program() -> ir.Function {
+waza gc_begin_program(record: bool) -> ir.Function {
     kaku f = ir.function("gc_begin");
     tprepare(f);
     ir.invoke_function(f, "gc_poll", 2, [0, 1]);
@@ -168,6 +181,7 @@ waza gc_begin_program() -> ir.Function {
     ir.put(f, ir.release_store, 0, 10, 11, gc_registry_epoch);
     ir.put(f, ir.release_store, 0, 0, 11, thread_ack_epoch);
     ir.put(f, ir.release_store, 0, 10, 12, gc_registry_phase);
+    moshi (record) { flight_event(f, mttd.safepoint_request, 11); }
     ir.put(f, ir.release_store, 0, 10, 0, gc_registry_owner);
     gc_heartbeat(f, 10);
 
@@ -235,6 +249,7 @@ waza gc_begin_program() -> ir.Function {
     ir.branch(f, ir.label, 0, "stopped");
     tconstant(f, 12, gc_stopped);
     ir.put(f, ir.release_store, 0, 10, 12, gc_registry_phase);
+    moshi (record) { flight_event(f, mttd.epoch_enter, 11); }
     gc_heartbeat(f, 10);
     treturn(f, 0);
 
@@ -351,11 +366,22 @@ waza gc_scan_roots_program() -> ir.Function {
 }
 
 koukai waza safepoint_program(max_roots_per_frame: int64) -> []ir.Function {
+    kaesu safepoint_program_recorded(max_roots_per_frame, iie);
+}
+
+koukai teisu flight_event_operation = 208;
+
+waza flight_event(f: ir.Function, kind: int64, epoch: int64) -> unit {
+    tconstant(f, 31, kind);
+    ir.call(f, flight_event_operation, 31, [0, 31, epoch]);
+}
+
+koukai waza safepoint_program_recorded(max_roots_per_frame: int64, record: bool) -> []ir.Function {
     kaesu [
-        gc_park_locked_program(),
+        gc_park_locked_program(record),
         gc_poll_program(),
-        gc_begin_program(),
-        gc_end_program(),
+        gc_begin_program(record),
+        gc_end_program(record),
         gc_scan_frames_program(max_roots_per_frame),
         gc_scan_roots_program()
     ];
