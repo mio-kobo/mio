@@ -2,6 +2,7 @@
 """Independent file and behavior oracle for the Darwin ARM64 recorder."""
 
 import argparse
+import os
 import select
 import struct
 import subprocess
@@ -53,7 +54,7 @@ def decode(path, *, complete=True):
 
 def cli(mio, *args, cwd=ROOT, status=0, timeout=60):
     result = subprocess.run([str(mio), *map(str, args)], cwd=cwd, text=True,
-                            capture_output=True, timeout=timeout)
+                            capture_output=True, timeout=timeout, env=dict(os.environ, MIO_LANG="en-US"))
     assert result.returncode == status, (args, result.returncode, result.stdout, result.stderr)
     return result
 
@@ -83,6 +84,16 @@ def main():
         assert [row[2] for row in rows] == [1, 2] and dropped == 0
         assert stats(cli(mio, "trace", "stats", file).stdout)["events"] == "2"
         assert stats(cli(mio, "trace", "check", file).stdout)["confirmed"] == "0"
+
+        localized_help = cli(mio, "--lang=ja-JP", "help", "trace").stdout
+        localized_usage = cli(mio, "--lang=ja-JP", "trace", "unknown", file, status=2).stdout
+        assert localized_usage == localized_help and "使用方法" in localized_help and "mio trace <inspect|" in localized_help
+        missing = cli(mio, "--lang=zh-CN", "run", "--record=", scalar, status=2)
+        assert "E_TRACE 缺少输出路径" in missing.stderr
+        unopened = cli(mio, "--lang=ja-JP", "trace", "inspect", work / "missing.mttd", status=1)
+        assert "E_TRACE トレースを開けません" in unopened.stdout
+        occupied = cli(mio, "--lang=zh-CN", "run", f"--record={file}", scalar, status=74)
+        assert "Mio 记录输出" in occupied.stderr and "E_TRACE 无法初始化录制" in occupied.stderr
 
         original = file.read_bytes()
         cli(mio, "run", f"--record={file}", scalar, status=74)
