@@ -1,0 +1,102 @@
+yobu "kiso/aot/arm64";
+yobu "kiso/aot/macho";
+yobu "kiso/aot/sign";
+yobu "kiso/array";
+yobu "kiso/encoding/mttd";
+yobu "kiso/fs";
+yobu "kiso/math";
+yobu "kiso/os";
+yobu "kiso/runtime/os/darwin";
+yobu "kiso/string";
+
+waza mode(code: arm64.Assembler, name: string) -> bool {
+    kaesu arm64.assembler_label_word(code, name) >= 0;
+}
+
+// Only called from the three final MS_SYNC sites in the private emitter copy.
+waza probe_stage(code: arm64.Assembler) -> int64 {
+    moshi (!mode(code, "full_sync_site")) { arm64.assembler_label(code, "full_sync_site"); kaesu 1; }
+    moshi (!mode(code, "header_sync_site")) { arm64.assembler_label(code, "header_sync_site"); kaesu 2; }
+    moshi (mode(code, "rollback_sync_site")) { math.fail("unexpected close sync site"); }
+    arm64.assembler_label(code, "rollback_sync_site"); kaesu 3;
+}
+
+// Preserve the actual MS_SYNC length and flags before entering the kernel.
+// Only the requested failed call receives a mapping address plus one byte.
+waza probe_sync_argument(code: arm64.Assembler, stage: int64) -> unit {
+    moshi (mode(code, "control") || mode(code, "interrupted")) { kaesu; }
+    emit(code, arm64.sub_imm_x(31, 31, 80, iie));
+    emit(code, arm64.stp_x(1, 2, 31, 32));
+    moshi ((stage == 1 && mode(code, "fail-full")) || (stage == 2 && mode(code, "fail-header"))) {
+        emit(code, arm64.add_imm_x(0, 0, 1, iie));
+    }
+}
+
+// Return to the production conditional branch with the original x0 and NZCV.
+// The 48-byte receipt reports stage, current seal, result, NZCV, length, flags.
+waza probe_sync_return(code: arm64.Assembler, patches: []macho.AddressPatch, stage: int64) -> unit {
+    moshi (mode(code, "control")) { kaesu; }
+    moshi (mode(code, "interrupted")) {
+        arm64.assembler_b_cond(code, 2, "probe_failed"); // real syscall must have succeeded
+        arm64.assembler_cbnz_x(code, 0, "probe_failed");
+        moshi ((stage == 1 && mode(code, "kill-full")) || (stage == 2 && mode(code, "kill-header"))) {
+            arm64.assembler_b(code, "probe_stop");
+        }
+        kaesu;
+    }
+    emit(code, arm64.stp_x(0, 1, 31, 48));
+    emit(code, arm64.stp_x(2, 16, 31, 64));
+    emit(code, arm64.read_nzcv(11));
+    emit(code, arm64.stp_x(0, 11, 31, 16));
+    attached_data_address(code, patches, 1, 14);
+    emit(code, arm64.ldr_x(14, 14, 0));
+    emit(code, arm64.ldr_x(14, 14, 120));
+    wr_num(code, 13, stage);
+    emit(code, arm64.stp_x(13, 14, 31, 0));
+    wr_num(code, 0, 1);
+    emit(code, arm64.add_imm_x(1, 31, 0, iie));
+    wr_num(code, 2, 48); trace_syscall(code, 4);
+    emit(code, arm64.ldr_x(11, 31, 24));
+    emit(code, arm64.write_nzcv(11));
+    emit(code, arm64.ldp_x(0, 1, 31, 48));
+    emit(code, arm64.ldp_x(2, 16, 31, 64));
+    emit(code, arm64.add_imm_x(31, 31, 80, iie));
+}
+
+waza build_probe() -> unit {
+    kaku args = os.arguments();
+    moshi (len(args) != 3) { math.fail("expected mode and output"); }
+    kaku constants = mttd.header(1, "close-probe", iie, iie);
+    kaku path = len(constants);
+    array.append_all(constants, string.to_bytes("capture.mttd")); array.push(constants, uint8(0));
+    kaku messages = append_recording_messages(constants, "test init error\n", RecordingDiagnostics {
+        sequence_limit: "test sequence limit\n", sync_failed: "E_TRACE_SYNC could not synchronize the trace file\n" });
+    kaku code = arm64.assembler();
+    kaku patches: []macho.AddressPatch = [];
+    arm64.assembler_label(code, "trace_enabled");
+    arm64.assembler_label(code, args[1]);
+    moshi (string.has_prefix(args[1], "kill-")) { arm64.assembler_label(code, "interrupted"); }
+    arm64.assembler_bl(code, "trace_init");
+    trace_event(code, mttd.process_start, 31, 31, 31);
+    wr_num(code, 19, 96); wr_num(code, 20, 102);
+    trace_event(code, mttd.alloc, 19, 31, 20);
+    arm64.assembler_bl(code, "trace_finish");
+    wr_num(code, 0, 0); trace_syscall(code, 1);
+    emit_trace_runtime(code, patches, 1, 0, path, messages, hai, 0);
+    moshi (mode(code, "interrupted")) {
+        arm64.assembler_label(code, "probe_stop");
+        trace_syscall(code, 20);
+        wr_num(code, 1, 17); trace_syscall(code, 37); // SIGSTOP only this process
+        arm64.assembler_label(code, "probe_failed");
+        wr_num(code, 0, 97); trace_syscall(code, 1);
+    }
+    kaku assembled = arm64.assembler_assemble(code);
+    moshi (assembled.error != mu) { math.fail("probe assembly failed"); }
+    kaku spec = macho.ImageSpec {words: assembled.words, constants: constants, globals: 0, patches: patches};
+    kaku image = darwin.executable_appended(spec, ["_pthread_create"], trace_runtime_words);
+    moshi (image.error != "") { math.fail(image.error); }
+    kaku signed = sign.adhoc_linked(image.bytes);
+    moshi (signed.error != "") { math.fail(signed.error); }
+    moshi (fs.write_all(args[2], signed.bytes).error != mu || os.chmod(args[2], 448) != 0) { math.fail("write failed"); }
+}
+build_probe();

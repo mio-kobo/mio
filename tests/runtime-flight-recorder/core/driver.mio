@@ -67,10 +67,19 @@ waza build_canary() -> unit {
     trace_event(code, mttd.process_start, 31, 31, 31);
     canary_loop(code);
     moshi (args[2] == "writer-error") {
-        // Call the writer with an unaligned msync address. The real kernel
-        // failure must reach finish before it publishes the completion seal.
-        wr_num(code, 0, 1);
-        arm64.assembler_bl(code, "trace_writer");
+        // Await the real background writer's failed sync before asking main to close.
+        wr_num(code, 19, 3000);
+        arm64.assembler_label(code, "canary_wait_for_writer");
+        attached_data_address(code, patches, data_word + 1, 9);
+        emit(code, arm64.ldar_x(10, 9));
+        emit(code, arm64.sub_imm_x(10, 10, trace_writer_failed, iie));
+        arm64.assembler_cbz_x(code, 10, "canary_writer_failed");
+        wr_num(code, 0, 0); wr_num(code, 1, 0); wr_num(code, 2, 1);
+        trace_syscall(code, 230); // poll(NULL, 0, 1 ms)
+        emit(code, arm64.sub_imm_x(19, 19, 1, iie));
+        arm64.assembler_cbnz_x(code, 19, "canary_wait_for_writer");
+        arm64.assembler_b(code, "canary_failed");
+        arm64.assembler_label(code, "canary_writer_failed");
     }
     arm64.assembler_bl(code, "trace_finish");
     moshi (!persisted) {
@@ -96,6 +105,21 @@ waza build_canary() -> unit {
     emit_trace_runtime(code, patches, data_word, 0, path_offset, messages, persisted, 0);
     kaku words = arm64.assembler_assemble(code);
     moshi (words.error != mu) { math.fail("canary assembly failed"); }
+    moshi (args[2] == "writer-error") {
+        // Give pthread_create's single recorder helper mapping+1. The mapping
+        // retained by the producer and closing thread still points at the real file.
+        kaku at = arm64.assembler_label_word(code, "trace_init");
+        kaku end = arm64.assembler_label_word(code, "trace_limit_error");
+        kaku matches = 0;
+        aida (at >= 0 && at < end) {
+            moshi (words.words[at] == arm64.orr_x(3, 31, 0).word) {
+                words.words[at] = arm64.add_imm_x(3, 0, 1, iie).word;
+                matches = matches + 1;
+            }
+            at = at + 1;
+        }
+        moshi (matches != 1) { math.fail("expected the pthread recorder mapping argument"); }
+    }
     kaku spec = macho.ImageSpec {
         words: words.words, constants: constants, globals: 0, patches: patches };
     kaku bytes: []uint8 = [];
