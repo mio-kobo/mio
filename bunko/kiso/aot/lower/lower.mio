@@ -1,3 +1,4 @@
+yobu "kiso/encoding/mttd";
 yobu "kiso/aot/arm64";
 yobu "kiso/aot/cabi";
 yobu "kiso/aot/lower/nativefs";
@@ -1872,6 +1873,8 @@ waza emit_runtime_collect(code: arm64.Assembler, metadata_bytes: int64, observat
     emit(code, arm64.stp_pre_x(19, 20, 31, -16)); emit(code, arm64.stp_pre_x(21, 22, 31, -16));
     moshi(old_mark_proto_enabled(code)){arm64.assembler_bl(code,"old_abort_before_mutation");}
     emit_observation_gc_start(code);
+    moshi (trace_enabled(code)) { wr_num(code, 9, 2); trace_event(code, mttd.gc_start, 9, -1, 31); }
+    trace_event(code, mttd.gc_mark_start, 31, -1, 31);
     move_x(code, 19, 24);
     arm64.assembler_label(code, "runtime_roots_frame");
     arm64.assembler_cbz_x(code, 19, "runtime_sweep_begin");
@@ -1883,6 +1886,8 @@ waza emit_runtime_collect(code: arm64.Assembler, metadata_bytes: int64, observat
     arm64.assembler_label(code, "runtime_roots_next"); emit(code, arm64.ldr_x(19, 19, 0)); arm64.assembler_b(code, "runtime_roots_frame");
 
     arm64.assembler_label(code, "runtime_sweep_begin");
+    trace_event(code, mttd.gc_mark_end, 31, -1, 31);
+    trace_event(code, mttd.gc_sweep_start, 31, -1, 31);
     emit(code, arm64.movz_x(21, 0, 0)); emit(code, arm64.add_imm_x(12, 23, 24, iie));
     arm64.assembler_label(code, "runtime_bins_clear");
     emit(code, arm64.cmp_imm_x(21, free_class_count, iie)); arm64.assembler_b_cond(code, 2, "runtime_bins_cleared");
@@ -1922,10 +1927,13 @@ waza emit_runtime_collect(code: arm64.Assembler, metadata_bytes: int64, observat
     emit(code, arm64.ldr_x(9, 23, 16)); emit(code, arm64.add_imm_x(9, 9, 1, iie)); emit(code, arm64.str_x(9, 23, 16));
     arm64.assembler_bl(code,"los_major"); emit(code,arm64.add_x(25,25,0));
     arm64.assembler_bl(code, "gen_rebuild");
+    trace_event(code, mttd.gc_sweep_end, 31, -1, 31);
     emit(code, arm64.ldr_x(9, 23, gen_MajorCount)); emit(code, arm64.add_imm_x(9, 9, 1, iie)); emit(code, arm64.str_x(9, 23, gen_MajorCount));
     emit_observation_gc_end(code);
     emit(code,arm64.ldr_x(9,23,872)); emit(code,arm64.ldr_x(10,23,880)); emit(code,arm64.sub_x(9,9,10)); emit(code,arm64.str_x(9,23,2800));
+    trace_event(code, mttd.allocator_reclaim, 9, -1, 31);
     arm64.assembler_bl(code,"memory_aftergc");
+    trace_event(code, mttd.gc_end, 31, -1, 31);
     emit(code, arm64.ldp_post_x(21, 22, 31, 16)); emit(code, arm64.ldp_post_x(19, 20, 31, 16)); emit(code, arm64.ldp_post_x(29, 30, 31, 16)); emit(code, arm64.ret());
 }
 
@@ -2052,9 +2060,11 @@ waza emit_runtime_alloc(code: arm64.Assembler, gc_stress: bool, observation: boo
     emit(code, arm64.str_x(14, 23, 0)); emit(code, arm64.str_x(20, 13, 0)); emit(code, arm64.sub_imm_x(9, 22, 16, iie)); emit(code, arm64.str_x(9, 13, 8)); emit(code, arm64.add_imm_x(0, 13, 16, iie)); arm64.assembler_b(code, "runtime_alloc_done");
     arm64.assembler_label(code, "runtime_alloc_fail");
     moshi(lock){kaku real=block_label("runtime_alloc_real_",len(code.words)); emit(code,arm64.cmp_imm_x(21,256,iie)); arm64.assembler_b_cond(code,3,real); emit(code,arm64.movz_x(0,0,0)); arm64.assembler_b(code,"runtime_alloc_done"); arm64.assembler_label(code,real);}
+    trace_event(code, mttd.alloc_failure, 19, 31, 20);
     emit(code,arm64.add_imm_x(9,19,31,iie)); emit(code,arm64.movn_x(10,15,0)); emit(code,arm64.and_x(9,9,10)); emit(code,arm64.str_x(9,23,2816)); emit(code, arm64.movz_x(0, 0, 0));
     arm64.assembler_label(code, "runtime_alloc_done");
     arm64.assembler_cbz_x(code, 0, "gen_alloc_registered"); arm64.assembler_bl(code, "gen_register");
+    trace_event(code, mttd.alloc, 19, 31, 20);
     arm64.assembler_label(code, "gen_alloc_registered");
     emit_observation_alloc(code);
     arm64.assembler_bl(code,"memory_sample");
@@ -2438,6 +2448,28 @@ koukai waza compile_windows_arm64(file: mochi.File, capacity: int64, gc_stress: 
     kaesu compile_worker_target(file,gc_stress,capacity,iie,iie,iie,[],iie,32768,iie,iie,2,hai,0,iie);
 }
 waza compile_worker_target(input_file: mochi.File, gc_stress: bool, capacity: int64, observation: bool, adaptive: bool, attached:bool, worker_bindings:[]int64, old_proto:bool, queue_slots:int64, full_sweep:bool, release_fault:bool, abi: int64, retention: bool, lock_stress: int64, allow_c: bool) -> LowerResult {
+    kaesu compile_worker_recording(input_file, gc_stress, capacity, observation, adaptive, attached,
+        worker_bindings, old_proto, queue_slots, full_sweep, release_fault, abi, retention, lock_stress, allow_c, mu);
+}
+
+waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity: int64,
+    observation: bool, adaptive: bool, attached: bool, worker_bindings: []int64, old_proto: bool,
+    queue_slots: int64, full_sweep: bool, release_fault: bool, abi: int64, retention: bool,
+    lock_stress: int64, allow_c: bool, recording: Recording?) -> LowerResult {
+    moshi (recording != mu) {
+        moshi (attached || len(worker_bindings) != 0 || mochi.has_thread_natives(input_file)) {
+            kaesu failed(LowerError.UnsupportedThreads());
+        }
+        moshi (abi != 3 || adaptive || old_proto || full_sweep || release_fault || lock_stress != 0 || allow_c) {
+            kaesu failed(LowerError.InvalidOperand(1));
+        }
+        kaku path = string.to_bytes(recording.path);
+        kaku at = 0;
+        aida (at < len(path)) {
+            moshi (path[at] == uint8(0)) { kaesu failed(LowerError.InvalidOperand(1)); }
+            at = at + 1;
+        }
+    }
     moshi (mochi.has_win64_c(input_file)) { kaesu failed(LowerError.UnsupportedNative(-64)); }
     moshi ((abi == 1 || abi == 2) && mochi.has_thread_natives(input_file)) { kaesu failed(LowerError.UnsupportedThreads()); }
     kaku file = input_file;
@@ -2507,6 +2539,7 @@ waza compile_worker_target(input_file: mochi.File, gc_stress: bool, capacity: in
     moshi(old_proto){arm64.assembler_label(code,"old_mark_proto_enabled");}
     moshi(full_sweep){arm64.assembler_label(code,"old_sweep_enabled");}
     moshi(release_fault){arm64.assembler_label(code,"sweep_unmap_fault_enabled");}
+    moshi (recording != mu) { arm64.assembler_label(code, "trace_enabled"); }
     emit_main_prologue(code);
     kaku os_state = -1; kaku oi = 0;
     aida (oi < len(file.functions)) { moshi (nativefs.operation(file.functions[oi].name) >= 15 && nativefs.operation(file.functions[oi].name) <= 31) { os_state = file.global_count; moshi (testing) { os_state = os_state + 1; } } oi = oi + 1; }
@@ -2514,6 +2547,10 @@ waza compile_worker_target(input_file: mochi.File, gc_stress: bool, capacity: in
         kaku at = len(code.words); emit(code, arm64.Instruction { word: uint32(0), error: mu }); emit(code, arm64.Instruction { word: uint32(0), error: mu });
         array.push(patches, macho.AddressPatch { at_word: at, add_at_word: at + 1, target: macho.data_target(), target_offset: os_state * 8, register: 9 });
         emit(code, arm64.str_x(0, 9, 0)); emit(code, arm64.str_x(1, 9, 8)); emit(code, arm64.str_x(2, 9, 16));
+    }
+    moshi (recording != mu) {
+        arm64.assembler_bl(code, "trace_init");
+        trace_event(code, mttd.process_start, 31, 31, 31);
     }
     moshi (native_fs) { emit(code, arm64.movz_x(27, 0, 0)); }
     moshi(attached){emit(code,arm64.movz_x(23,0,0));emit(code,arm64.movz_x(24,0,0));arm64.assembler_bl(code,"attached_roots_init");}
@@ -2557,6 +2594,7 @@ waza compile_worker_target(input_file: mochi.File, gc_stress: bool, capacity: in
     moshi (arm64.assembler_label_word(code,"worker_observe")>=0) { arm64.assembler_bl(code,"worker_observation_dump"); }
     moshi (native_fs) { arm64.assembler_bl(code, "nativefs_cleanup"); }
     moshi(attached){arm64.assembler_bl(code,"attached_roots_close");}
+    moshi (recording != mu) { arm64.assembler_bl(code, "trace_finish"); }
     moshi (testing) {
         testing_counter_address(code, patches, file.global_count); emit(code, arm64.ldr_x(9, 8, 0));
         emit(code, arm64.cmp_imm_x(9, 0, iie)); emit(code, arm64.cset_w(0, 1));
@@ -2570,6 +2608,7 @@ waza compile_worker_target(input_file: mochi.File, gc_stress: bool, capacity: in
     moshi (managed && observation) { arm64.assembler_bl(code, "observation_dump"); }
     emit(code, arm64.movz_x(0, 1, 0)); emit(code, arm64.movz_x(16, 1, 0)); emit(code, arm64.svc(128));
     arm64.assembler_label(code, "runtime_oom");
+    trace_event(code, mttd.out_of_memory, 31, 31, 31);
     moshi(old_mark_proto_enabled(code)){arm64.assembler_bl(code,"old_fatal_cleanup");}
     moshi (managed && observation) { arm64.assembler_bl(code, "observation_dump"); }
     emit(code, arm64.movz_x(0, 2, 0)); emit(code, arm64.movz_x(16, 1, 0)); emit(code, arm64.svc(128));
@@ -2637,6 +2676,8 @@ waza compile_worker_target(input_file: mochi.File, gc_stress: bool, capacity: in
     moshi (os_state >= 0) { data_words = data_words + 3; }
     moshi (abi == 2) { data_words = data_words + windows_adapter_words(); }
     moshi(attached){kaku error=emit_attached_root_runtime(code,patches,data_words,queue_slots);moshi(error!=""){kaesu failed(LowerError.EncodeFailure());}}
+    kaku constants = constant_image(file.constants, ids, native_fs);
+    moshi (recording != mu) { emit_recording_image_data(code, patches, constants, data_words, gc_stress, observation, recording); }
     kaku pi = 0;
     aida (pi < len(patches)) {
         kaku patch = patches[pi];
@@ -2667,5 +2708,5 @@ waza compile_worker_target(input_file: mochi.File, gc_stress: bool, capacity: in
     }
     kaku function_words = array.with_capacity[int64](len(file.functions)); kaku fw = 0;
     aida (fw < len(file.functions)) { array.push(function_words, arm64.assembler_label_word(code, function_label(fw))); fw = fw + 1; }
-    kaesu LowerResult { words: assembled.words, constants: constant_image(file.constants, ids, native_fs), patches: patches, globals: data_words, error: mu, function_words: function_words, labels: code.labels };
+    kaesu LowerResult { words: assembled.words, constants: constants, patches: patches, globals: data_words, error: mu, function_words: function_words, labels: code.labels };
 }
