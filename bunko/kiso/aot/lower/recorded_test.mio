@@ -66,3 +66,53 @@ waza test_recorded_diagnostics_use_separate_byte_ranges() -> unit {
         i = i + 1;
     }
 }
+
+waza test_class_recording_reserves_all_slots_and_the_writer() -> unit {
+    kaku cfg = mttd.V2Config { producers: 129, budget: mttd.v2_default_budget,
+        capacities: [128, 128, 64, 64], flags: 0, tick_hz: 1, runtime: "mio", build: "test", sealed: iie };
+    kaku encoded = mttd.encode_v2_header(cfg);
+    kaku shape = mttd.decode_v2_header(encoded.data, len(encoded.data)).header;
+    moshi (shape == mu) { testing.fail("worker fixture geometry"); kaesu; }
+    testing.expect(class_recording_bytes(shape, iie) == 245 * 16384 + 16384 + 129 * 128,
+        "charge every mapped page, control page and all simultaneous event frames");
+    testing.expect(class_recording_bytes(shape, hai) - class_recording_bytes(shape, iie) == 131072,
+        "writer reservation includes stack, guard and pthread storage");
+    kaku file = class_recording_layout(iie, hai);
+    testing.expect(len(file.imports) == 4 && file.imports[0] == "_pthread_create" &&
+        file.imports[1] == "_pthread_attr_init" && file.imports[2] == "_pthread_attr_setstacksize" &&
+        file.imports[3] == "_pthread_attr_destroy", "persisted single-producer import order");
+    kaku workers = class_recording_layout(hai, hai);
+    testing.expect(len(workers.imports) == len(darwin.worker_symbols()) &&
+        workers.imports[21] == file.imports[1] && workers.imports[22] == file.imports[2] &&
+        workers.imports[23] == file.imports[3], "reuse worker pthread imports");
+    testing.expect(len(class_recording_layout(iie, iie).imports) == 0, "anonymous single needs no writer");
+}
+
+waza test_compile_class_recorded_requires_the_whole_reservation() -> unit {
+    kaku file = empty_v14([]);
+    kaku errors = RecordingDiagnostics { sequence_limit: "limit\n", sync_failed: "sync\n" };
+    kaku path = "trace.mttd";
+    kaku budget = 163968;
+    kaku i = 0;
+    aida (i < 2) {
+        kaku config = Recording { path: path, runtime: "test", init_message: "init\n" };
+        kaku options = ClassRecordingOptions { capacities: [1, 1, 1, 1], budget: budget };
+        kaku lowered = compile_class_recorded(file, 1048576, iie, hai, -1, -1, config, errors, options);
+        testing.expect(lowered.error == mu && len(lowered.words) > 0, "exact reserve accepted");
+        kaku at = 0;
+        aida (at + 320 <= len(lowered.constants) && !(lowered.constants[at] == uint8(77) &&
+            lowered.constants[at + 7] == uint8(50) && mttd.word(lowered.constants, at + 8) == 2)) { at = at + 1; }
+        moshi (at + 320 > len(lowered.constants)) { testing.fail("missing V2 image template"); kaesu; }
+        testing.expect(mttd.word(lowered.constants, at + 16) == 960 &&
+            mttd.word(lowered.constants, at + 40) == 2 && mttd.word(lowered.constants, at + 120) == 0,
+            "emit the single-producer observation header unsealed");
+        kaku small = ClassRecordingOptions { capacities: [1, 1, 1, 1], budget: budget - 1 };
+        testing.expect(compile_class_recorded(file, 1048576, iie, hai, -1, -1, config, errors, small).error != mu,
+            "reject a budget one byte below the required reservation");
+        testing.expect(compile_class_recorded(file, 1048576, iie, hai, 0, -1, config, errors, options).error != mu,
+            "refuse incomplete worker bindings");
+        budget = 32896;
+        path = "";
+        i = i + 1;
+    }
+}

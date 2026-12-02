@@ -1,0 +1,111 @@
+yobu "kiso/aot/arm64";
+yobu "kiso/aot/macho";
+yobu "kiso/aot/sign";
+yobu "kiso/array";
+yobu "kiso/encoding/mttd";
+yobu "kiso/fs";
+yobu "kiso/math";
+yobu "kiso/os";
+yobu "kiso/runtime/os/darwin";
+yobu "kiso/string";
+
+waza expect_register(code: arm64.Assembler, reg: int64, expected: int64) -> unit {
+    emit(code, arm64.cmp_imm_x(reg, expected, iie));
+    arm64.assembler_b_cond(code, 1, "failed");
+}
+
+// Run the real source hook repeatedly with overlapping argument/scratch
+// registers and live caller state. This program never uses the platform's x18.
+waza priority_flood(code: arm64.Assembler, kind: int64) -> unit {
+    kaku r = 0;
+    aida (r <= 17) { wr_num(code, r, 100 + r); r = r + 1; }
+    wr_num(code, 26, 126); wr_num(code, 30, 130);
+    emit(code, arm64.stp_pre_x(26, 30, 31, -16));
+    emit(code, arm64.add_imm_x(21, 31, 0, iie));
+    observation_word(code, 1309150368); // dup v0.2d,x5
+    observation_word(code, 1309150431); // dup v31.2d,x6
+    wr_num(code, 19, 37);
+    arm64.assembler_label(code, "flood");
+    emit(code, arm64.cmp_imm_x(19, 16, iie));
+    observation_word(code, 3577430550); // mrs x22,nzcv
+    trace_event(code, kind, 19, 10, 17);
+    observation_word(code, 3577430551); // mrs x23,nzcv
+    emit(code, arm64.cmp_x(22, 23));
+    arm64.assembler_b_cond(code, 1, "failed");
+    r = 0;
+    aida (r <= 17) { expect_register(code, r, 100 + r); r = r + 1; }
+    expect_register(code, 26, 126); expect_register(code, 30, 130);
+    emit(code, arm64.add_imm_x(23, 31, 0, iie));
+    emit(code, arm64.cmp_x(23, 21)); arm64.assembler_b_cond(code, 1, "failed");
+    emit(code, arm64.ldp_x(22, 23, 31, 0));
+    expect_register(code, 22, 126); expect_register(code, 23, 130);
+    observation_word(code, 1309162518); observation_word(code, 1310211095); // v0.d[0,1] -> x22,x23
+    expect_register(code, 22, 105); expect_register(code, 23, 105);
+    observation_word(code, 1309163510); observation_word(code, 1310212087); // v31.d[0,1] -> x22,x23
+    expect_register(code, 22, 106); expect_register(code, 23, 106);
+    emit(code, arm64.sub_imm_x(19, 19, 1, iie));
+    arm64.assembler_cbnz_x(code, 19, "flood");
+    emit(code, arm64.add_imm_x(31, 31, 16, iie));
+}
+
+waza workload(code: arm64.Assembler, critical: bool) -> unit {
+    trace_event(code, mttd.process_start, 31, 31, 31);
+    trace_event(code, mttd.alloc, 31, 31, 31);
+    trace_event(code, mttd.wait_event, 31, 31, 31);
+    trace_event(code, mttd.wake_event, 31, 31, 31);
+    trace_event(code, mttd.lock_acquire, 31, 31, 31);
+    trace_event(code, mttd.lock_release, 31, 31, 31);
+    trace_event(code, mttd.thread_park, 31, 31, 31);
+    trace_event(code, mttd.thread_unpark, 31, 31, 31);
+    wr_num(code, 20, 1);
+    trace_event(code, mttd.safepoint_request, 31, 20, 31);
+    trace_event(code, mttd.epoch_enter, 31, 20, 31);
+    trace_event(code, mttd.gc_start, 20, -1, 31);
+    trace_event(code, mttd.gc_mark_start, 31, -1, 31);
+    kaku high = mttd.alloc;
+    moshi (critical) { high = mttd.allocator_expand; }
+    priority_flood(code, high);
+    trace_event(code, mttd.gc_mark_end, 31, -1, 31);
+    trace_event(code, mttd.gc_sweep_start, 31, -1, 31);
+    trace_event(code, mttd.gc_sweep_end, 31, -1, 31);
+    trace_event(code, mttd.gc_end, 31, -1, 31);
+    trace_event(code, mttd.epoch_exit, 31, 20, 31);
+}
+
+waza build_priority() -> unit {
+    kaku args = os.arguments();
+    moshi (len(args) != 3 || (args[2] != "alloc" && args[2] != "critical")) { math.fail("expected output and flood class"); }
+    kaku config = mttd.V2Config {producers: 1, capacities: [16,8,4,2], budget: mttd.v2_default_budget, flags: 0,
+        tick_hz: 1, runtime: "priority-test", build: "native hook witness", sealed: iie};
+    kaku constants = mttd.encode_v2_header(config).data;
+    kaku shape = mttd.decode_v2_header(constants, len(constants)).header;
+    moshi (shape == mu) { math.fail("invalid priority geometry"); kaesu; }
+    kaku path = len(constants);
+    array.append_all(constants, string.to_bytes("capture.mttd")); array.push(constants, uint8(0));
+    kaku messages = append_recording_messages(constants, "init failed\n",
+        RecordingDiagnostics {sequence_limit: "sequence limit\n", sync_failed: "sync failed\n"});
+    kaku layout = class_recording_layout(iie, hai);
+    kaku code = arm64.assembler();
+    kaku patches: []macho.AddressPatch = [];
+    arm64.assembler_label(code, "trace_enabled");
+    arm64.assembler_label(code, "trace_v2_enabled");
+    arm64.assembler_bl(code, "trace_init");
+    workload(code, args[2] == "critical");
+    arm64.assembler_bl(code, "trace_finish");
+    wr_num(code, 0, 0); trace_syscall(code, 1);
+    arm64.assembler_label(code, "failed");
+    wr_num(code, 0, 91); trace_syscall(code, 1);
+    emit_trace_runtime(code, patches, len(layout.imports), 0, path, messages, hai, 0, shape);
+    kaku words = arm64.assembler_assemble(code);
+    moshi (words.error != mu) { math.fail("priority assembly failed"); }
+    kaku spec = macho.ImageSpec {words: words.words, constants: constants, globals: 0, patches: patches};
+    kaku linked = darwin.executable_appended(spec, layout.imports, layout.runtime_words);
+    moshi (linked.error != "") { math.fail(linked.error); }
+    kaku signed = sign.adhoc_linked(linked.bytes);
+    moshi (signed.error != "" || fs.write_all(args[1], signed.bytes).error != mu || os.chmod(args[1], 448) != 0) {
+        math.fail("cannot sign or write priority canary");
+    }
+    chant(arm64.assembler_label_word(code, "trace_v2_critical"));
+    chant(arm64.assembler_label_word(code, "trace_v2_unknown") + 1);
+}
+build_priority();

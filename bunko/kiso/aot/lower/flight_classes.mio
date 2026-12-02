@@ -1,0 +1,118 @@
+yobu "kiso/aot/arm64";
+yobu "kiso/aot/macho";
+yobu "kiso/encoding/mttd";
+
+waza trace_v2_entry(class_id: int64) -> string {
+    moshi (class_id == 1) { kaesu "trace_v2_critical"; }
+    moshi (class_id == 2) { kaesu "trace_v2_alloc"; }
+    moshi (class_id == 3) { kaesu "trace_v2_lock"; }
+    moshi (class_id == 4) { kaesu "trace_v2_wait"; }
+    kaesu "trace_v2_unknown";
+}
+
+// Return-address and flags are live. Only x9..x17 may be used. All offsets and
+// capacities are fixed by validated geometry before any machine code is emitted.
+waza emit_trace_record_v2(code: arm64.Assembler, patches: []macho.AddressPatch, data_word: int64, shape: mttd.V2Header) -> unit {
+    kaku id = 1;
+    aida (id <= mttd.v2_class_count) {
+        arm64.assembler_label(code, trace_v2_entry(id));
+        wr_num(code, 16, shape.offsets[id - 1]);
+        wr_num(code, 17, shape.capacities[id - 1] - 1);
+        arm64.assembler_b(code, "trace_v2_record");
+        id = id + 1;
+    }
+    arm64.assembler_label(code, "trace_v2_record");
+    moshi (worker_roots_enabled(code)) {
+        wr_num(code, 14, wr_trace_ring);
+        emit(code, arm64.add_x(14, 13, 14));
+        emit(code, arm64.ldp_x(14, 15, 14, 0));
+        emit(code, arm64.lsr_x(13, 15, 60));
+        arm64.assembler_cbnz_x(code, 13, "trace_v2_limit");
+    } sore {
+        attached_data_address(code, patches, data_word, 14);
+        emit(code, arm64.ldr_x(14, 14, 0));
+        emit(code, arm64.add_imm_x(14, 14, mttd.v2_header_bytes, iie));
+        emit(code, arm64.movz_x(15, 0, 0));
+    }
+    emit(code, arm64.add_x(16, 14, 16));
+    emit(code, arm64.stp_pre_x(16, 17, 31, -16)); // class header and mask
+    emit(code, arm64.ldr_x(13, 14, 0));
+    emit(code, arm64.add_imm_x(13, 13, 1, iie));
+    emit(code, arm64.lsr_x(17, 13, 52));
+    arm64.assembler_cbnz_x(code, 17, "trace_v2_limit_frame");
+    emit(code, arm64.ldr_x(17, 16, 0));
+    emit(code, arm64.add_imm_x(17, 17, 1, iie));
+    emit(code, arm64.lsr_x(16, 17, 52));
+    arm64.assembler_cbnz_x(code, 16, "trace_v2_limit_frame");
+
+    // x13 is the new producer ordinal and x17 is the new class sequence.
+    // No mapped word changes until both ordinals have passed their bounds.
+    moshi (worker_roots_enabled(code)) {
+        emit(code, arm64.lsr_x(16, 15, 8));
+        emit(code, arm64.str_x(16, 14, 8));
+    }
+    emit(code, arm64.lsr_x(16, 11, 63));
+    arm64.assembler_cbz_x(code, 16, "trace_v2_context");
+    emit(code, arm64.sub_imm_x(16, 9, mttd.gc_start, iie));
+    arm64.assembler_cbnz_x(code, 16, "trace_v2_existing_cycle");
+    emit(code, arm64.str_x(13, 14, 16));
+    arm64.assembler_label(code, "trace_v2_existing_cycle");
+    emit(code, arm64.ldr_x(11, 14, 16));
+    arm64.assembler_label(code, "trace_v2_context");
+    emit(code, arm64.str_x(13, 14, 0)); // issued, even across classes
+    emit(code, arm64.ldp_x(14, 16, 31, 0)); // class header and mask
+    emit(code, arm64.str_x(13, 14, 24)); // last producer ordinal in this class
+    emit(code, arm64.sub_imm_x(13, 17, 1, iie));
+    emit(code, arm64.and_x(16, 13, 16)); // slot = (class_seq - 1) & mask
+    emit(code, arm64.lsl_x(13, 16, 2));
+    emit(code, arm64.add_x(16, 16, 13));
+    emit(code, arm64.lsl_x(16, 16, 4)); // 80 bytes per slot
+    emit(code, arm64.add_x(16, 14, 16));
+    emit(code, arm64.add_imm_x(16, 16, mttd.v2_class_header_bytes, iie));
+    // The previous occupant is zero before the first wrap, then exactly
+    // new_class_seq - capacity. Its sequence is the new overwrite count.
+    emit(code, arm64.ldr_x(13, 16, 0));
+    emit(code, arm64.str_x(13, 14, 8));
+    // Publish the new sequence before replacing any of the old row's payload.
+    emit(code, arm64.str_x(17, 16, 0));
+    emit(code, arm64.dmb_ishst());
+    observation_word(code, 3577471053); // MRS x13, CNTVCT_EL0
+    emit(code, arm64.str_x(13, 16, 8));
+    emit(code, arm64.stp_x(15, 9, 16, 16)); // actor, kind
+    emit(code, arm64.stp_x(10, 11, 16, 32));
+    emit(code, arm64.ldr_x(13, 14, 24));
+    emit(code, arm64.stp_x(12, 13, 16, 48)); // detail, producer_seq
+    emit(code, arm64.str_x(31, 16, 64)); // no static site attached
+    move_x(code, 15, 14);
+    move_x(code, 14, 16);
+    emit_trace_checksum(code, 72);
+    emit(code, arm64.str_x(16, 14, 72));
+    emit(code, arm64.stlr_x(17, 15));
+    emit(code, arm64.add_imm_x(31, 31, 16, iie));
+    emit(code, arm64.ret());
+
+    arm64.assembler_label(code, "trace_v2_limit_frame");
+    emit(code, arm64.add_imm_x(31, 31, 16, iie));
+    arm64.assembler_label(code, "trace_v2_limit");
+    attached_data_address(code, patches, data_word + trace_overflow_word, 9);
+    wr_num(code, 10, 1);
+    emit(code, arm64.stlr_x(10, 9));
+    arm64.assembler_label(code, "trace_v2_unknown");
+    emit(code, arm64.ret());
+}
+
+// The neutral IR bridge emits SAFEPOINT_{REQUEST,ENTER,EXIT}, EPOCH_{ENTER,EXIT}
+// and THREAD_{PARK,UNPARK}. Reject other IDs before touching producer counters.
+waza emit_trace_v2_protocol_dispatch(code: arm64.Assembler) -> unit {
+    kaku starts = [mttd.safepoint_request, mttd.epoch_enter, mttd.thread_park];
+    kaku i = 0;
+    aida (i < len(starts)) {
+        emit(code, arm64.sub_imm_x(16, 9, starts[i], iie));
+        emit(code, arm64.lsr_x(16, 16, 1));
+        arm64.assembler_cbz_x(code, 16, "trace_v2_critical");
+        i = i + 1;
+    }
+    emit(code, arm64.sub_imm_x(16, 9, mttd.safepoint_exit, iie));
+    arm64.assembler_cbz_x(code, 16, "trace_v2_critical");
+    arm64.assembler_b(code, "trace_v2_unknown");
+}
