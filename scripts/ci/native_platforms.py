@@ -1643,7 +1643,7 @@ def linux(args, target="linux-amd64"):
     embedded_checks(report, cli, core, target, work)
     if target == "linux-amd64":
         linux_ffi_embedded(report, cli, core, work)
-        for suite in ("header", "geometry", "reader", "records", "classes", "class-bounds", "checks", "inspect", "options"):
+        for suite in ("header", "geometry", "reader", "records", "classes", "class-bounds", "producer", "checks", "inspect", "options"):
             flight_recorder_check(report, cli, suite)
     smoke(report, cli, target, work)
     mio_run_protocol(report, cli, work)
@@ -1752,7 +1752,7 @@ def follower(args, target):
                      "" if same else "the Linux cross build (A) differs from this host's native build (B)")
         smoke(report, cli, target, work)
         if target == "darwin-arm64":
-            for suite in ("core", "publication", "writer", "seal", "handoff", "gc", "threads", "header", "geometry", "reader", "records", "classes", "class-bounds", "checks", "inspect", "build", "options"):
+            for suite in ("core", "publication", "writer", "seal", "handoff", "gc", "threads", "header", "geometry", "reader", "records", "classes", "class-bounds", "producer", "checks", "inspect", "build", "options"):
                 flight_recorder_check(report, cli, suite)
             flight_recorder_check(report, cli)
             darwin_profile(report, cli, work)

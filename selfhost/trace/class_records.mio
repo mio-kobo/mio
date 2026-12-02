@@ -135,17 +135,21 @@ waza read_validated_class(data: []uint8, header: mttd.V2Header, slot: int64, cla
         metadata_invalid: bad_meta, events: events };
 }
 
-koukai waza read_class(input: Input, slot: int64, class_id: int64) -> ClassWindow {
+waza validated_producer_header(input: Input, slot: int64) -> mttd.V2Header? {
     moshi (input.header != mu || input.diagnostic.key != "" || input.diagnostic.status != "" ||
-        input.size != len(input.data) || input.size < mttd.v2_header_bytes || slot < 0 ||
-        class_id < 1 || class_id > mttd.v2_class_count) { kaesu invalid_class_window(); }
+        input.size != len(input.data) || input.size < mttd.v2_header_bytes || slot < 0) { kaesu mu; }
     kaku supplied = input.v2;
-    moshi (supplied == mu) { kaesu invalid_class_window(); }
+    moshi (supplied == mu) { kaesu mu; }
     kaku decoded = mttd.decode_v2_header(input.data, input.size);
     kaku header = decoded.header;
+    moshi (header == mu) { kaesu mu; }
+    moshi (input.size != header.total || slot >= header.producers || !same_class_header(supplied, header)) { kaesu mu; }
+    kaesu header;
+}
+
+koukai waza read_class(input: Input, slot: int64, class_id: int64) -> ClassWindow {
+    moshi (class_id < 1 || class_id > mttd.v2_class_count) { kaesu invalid_class_window(); }
+    kaku header = validated_producer_header(input, slot);
     moshi (header == mu) { kaesu invalid_class_window(); }
-    moshi (input.size != header.total || slot >= header.producers || !same_class_header(supplied, header)) {
-        kaesu invalid_class_window();
-    }
     kaesu read_validated_class(input.data, header, slot, class_id);
 }
