@@ -1,0 +1,39 @@
+yobu "selfhost/frontend";
+yobu "kiso/encoding/mochi";
+yobu "kiso/aot/macho";
+yobu "kiso/aot/sign";
+yobu "kiso/runtime/os/darwin";
+yobu "kiso/fs";
+yobu "kiso/os";
+yobu "kiso/math";
+
+waza build_gc_fixture() -> unit {
+    kaku args = os.arguments();
+    moshi (len(args) != 6) { math.fail("expected root, source, bunko, image and profile"); }
+    kaku source = frontend.compile_source(args[1], args[2], args[3]);
+    moshi (source.error != "") { math.fail(source.error); }
+    kaku decoded = mochi.decode(source.bytes);
+    kaku file = decoded.value;
+    moshi (decoded.error != mu || file == mu) { math.fail("invalid Mochi"); }
+    moshi (file == mu) { kaesu; }
+    kaku recording = Recording { path: "fixture.mttd", runtime: "gc-fixture", init_message: "fixture I/O error\n" };
+    // The fixed 1 MiB logical heap makes allocator exhaustion deterministic.
+    kaku lowered = compile_worker_recording(file, args[5] == "stress", 1048576, iie, iie, iie, [],
+        args[5] == "old-proto", 32768, iie, iie, 3, hai, 0, iie, recording);
+    kaku problem = lowered.error;
+    moshi (problem != mu) {
+        chant(error_code(problem));
+        os.exit(67);
+        kaesu;
+    }
+    kaku spec = macho.ImageSpec {
+        words: lowered.words, constants: lowered.constants, globals: lowered.globals, patches: lowered.patches };
+    kaku linked = darwin.executable_appended(spec, ["_pthread_create"], trace_runtime_words);
+    moshi (linked.error != "") { math.fail(linked.error); }
+    kaku signed = sign.adhoc_linked(linked.bytes);
+    moshi (signed.error != "") { math.fail(signed.error); }
+    moshi (fs.write_all(args[4], signed.bytes).error != mu || os.chmod(args[4], 448) != 0) {
+        math.fail("cannot write fixture");
+    }
+}
+build_gc_fixture();
