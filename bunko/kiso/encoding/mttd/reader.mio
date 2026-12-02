@@ -1,0 +1,69 @@
+yobu "kiso/array";
+yobu "kiso/string";
+
+koukai teisu header_ok = 0;
+koukai teisu header_truncated = 1;
+koukai teisu header_invalid_magic = 2;
+koukai teisu header_unknown_version = 3;
+koukai teisu header_invalid = 4;
+
+koukai kata Header {
+    total: int64;
+    rings: int64;
+    flags: int64;
+    tick_hz: int64;
+    runtime: string;
+    build: string;
+    sealed: bool;
+}
+
+koukai kata HeaderResult { error: int64; header: Header?; }
+
+waza header_error(code: int64) -> HeaderResult {
+    kaesu HeaderResult { error: code, header: mu };
+}
+
+// V1 text occupies the entire field, or ends with one or more zero bytes.
+waza header_text(data: []uint8, at: int64, width: int64) -> string {
+    kaku bytes = array.with_capacity[uint8](width);
+    kaku index = 0;
+    aida (index < width) {
+        kaku value = data[at + index];
+        moshi (value != uint8(0)) {
+            moshi (index != len(bytes) || value < uint8(32) || value > uint8(126)) { kaesu ""; }
+            array.push(bytes, value);
+        }
+        index = index + 1;
+    }
+    kaku text = string.from_utf8(bytes);
+    moshi (text == mu) { kaesu ""; }
+    kaesu text;
+}
+
+// available counts bytes actually read, even when the backing buffer is larger.
+koukai waza decode_header(data: []uint8, available: int64) -> HeaderResult {
+    moshi (available < 0 || available > len(data)) { kaesu header_error(header_invalid); }
+    moshi (available < header_bytes) { kaesu header_error(header_truncated); }
+    moshi (header_text(data, 0, 8) != "MIOTTD01") { kaesu header_error(header_invalid_magic); }
+    moshi (word(data, 8) != version) { kaesu header_error(header_unknown_version); }
+
+    kaku rings = word(data, 24);
+    moshi (rings != 1 && rings != max_rings) { kaesu header_error(header_invalid); }
+    kaku total = word(data, 16);
+    kaku flags = word(data, 40);
+    kaku hz = word(data, 48);
+    kaku seal = word(data, 120);
+    moshi (total != file_bytes(rings) || word(data, 32) != capacity || flags < 0 || flags > 3 ||
+        hz <= 0 || (seal != 0 && seal != completed) || word(data, 112) != checksum(data, 0, 112)) {
+        kaesu header_error(header_invalid);
+    }
+    moshi (header_text(data, 56, 8) != "darwin" || header_text(data, 64, 8) != "arm64") {
+        kaesu header_error(header_invalid);
+    }
+    kaku runtime = header_text(data, 72, 16);
+    kaku build = header_text(data, 88, 24);
+    moshi (runtime == "" || build == "") { kaesu header_error(header_invalid); }
+    kaku parsed = Header { total: total, rings: rings, flags: flags, tick_hz: hz,
+        runtime: runtime, build: build, sealed: seal == completed };
+    kaesu HeaderResult { error: header_ok, header: parsed };
+}
