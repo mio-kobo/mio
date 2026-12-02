@@ -1,0 +1,52 @@
+yobu "kiso/encoding/mttd";
+yobu "kiso/io";
+yobu "kiso/testing";
+
+// Split all transfers. At stop, inject the selected transport result or report EOF with the final bytes.
+waza check_stream(stop: int64, mode: string, close_ok: bool, key: string, size: int64) -> unit {
+    kaku rings = 1;
+    moshi (stop > 32960) { rings = 129; }
+    kaku header = mttd.header(rings, "reader-test", iie, iie);
+    mttd.put_word(header, 48, 1);
+    mttd.put_word(header, 112, mttd.checksum(header, 0, 112));
+    kaku state = [0, 0, 0];
+    kaku source = io.Reader { read: waza (data: []uint8, at: int64, length: int64) -> io.ReadResult {
+        testing.expect(length > 0 && length <= 65536, "bounded request");
+        moshi (length > state[2]) { state[2] = length; }
+        moshi (state[0] == stop) {
+            moshi (mode == "zero") { kaesu io.ReadResult { count: 0, eof: iie, error: mu }; }
+            moshi (mode == "negative") { kaesu io.ReadResult { count: -1, eof: hai, error: mu }; }
+            moshi (mode == "over") { kaesu io.ReadResult { count: length + 1, eof: iie, error: mu }; }
+            kaesu io.ReadResult { count: 0, eof: iie, error: io.IoError.Closed() };
+        }
+        kaku n = length;
+        moshi (n > 97) { n = 97; }
+        moshi (n > stop - state[0]) { n = stop - state[0]; }
+        kaku i = 0;
+        aida (i < n && state[0] + i < 128) {
+            data[at + i] = header[state[0] + i]; i = i + 1;
+        }
+        state[0] = state[0] + n;
+        kaesu io.ReadResult { count: n, eof: state[0] == stop && mode == "eof", error: mu };
+    } };
+    kaku result = read_owned(source, waza () -> bool { state[1] = state[1] + 1; kaesu close_ok; });
+    testing.expect(result.diagnostic.key == key && result.size == size, "reader outcome");
+    testing.expect(state[1] == 1, "close exactly once");
+    moshi (rings == 129) { testing.expect(state[2] == 65536, "full chunk requested"); }
+}
+
+waza test_owned_reader_handles_transport_failures_and_cleanup() -> unit {
+    check_stream(1, "zero", iie, "trace.read_header", 0);
+    check_stream(128, "negative", hai, "trace.read_records", 0);
+    check_stream(129, "over", hai, "trace.read_records", 0);
+    check_stream(133, "error", iie, "trace.read_records", 0);
+    check_stream(32960, "error", iie, "trace.read_end", 0);
+    check_stream(128, "eof", iie, "trace.close_failed", 0);
+}
+
+waza test_owned_reader_accepts_eof_with_bytes() -> unit {
+    check_stream(127, "eof", iie, "trace.truncated_header", 0);
+    check_stream(128, "eof", hai, "", 128);
+    check_stream(65553, "eof", hai, "", 65553);
+    check_stream(32960, "eof", hai, "", 32960);
+}
