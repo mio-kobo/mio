@@ -230,7 +230,7 @@ waza run() -> unit {
     kaku args = globals.rest;
     moshi (len(args) < 2) { show_help(language, ""); kaesu; }
     kaku command = args[1];
-    moshi (command == "trace") { os.exit(trace_command(args)); kaesu; }
+    moshi (command == "trace") { os.exit(trace_command(args, language)); kaesu; }
     moshi (command == "test") { os.exit(testrunner.command(args, language, color, selected_theme)); kaesu; }
     moshi (command == "fmt") {
         kaku at = 2;
@@ -273,12 +273,12 @@ waza run() -> unit {
             tsuzuku;
         }
         moshi (option == "--record" || string.has_prefix(option, "--record=") || option == "--record-memory") {
-            moshi (recording) { fail("E_TRACE specify one recording mode", 2); kaesu; }
+            moshi (recording) { fail(error_message("E_TRACE", i18n.key_err_trace_mode, ""), 2); kaesu; }
             recording = hai;
             moshi (option == "--record") { record_path = string.concat(string.concat("runtime-", convert.format_int(os.pid())), ".mttd"); }
             moshi (string.has_prefix(option, "--record=")) {
                 record_path = value_of(option, "--record=");
-                moshi (record_path == "") { fail("E_TRACE missing output path", 2); kaesu; }
+                moshi (record_path == "") { fail(error_message("E_TRACE", i18n.key_err_trace_path, ""), 2); kaesu; }
             }
             at = at + 1;
             tsuzuku;
@@ -391,7 +391,7 @@ waza run() -> unit {
     }
     moshi (recording && (target != "darwin-arm64" || (command != "run" && command != "build") ||
         build_kind != "exe" || emit_mochi || shared || emit_dll || symbols != "" || len(link_raw) != 0)) {
-        fail("E_TRACE recording requires a Darwin ARM64 executable build or run without symbol map or link options", 2); kaesu;
+        fail(error_message("E_TRACE", i18n.key_err_trace_options, ""), 2); kaesu;
     }
     kaku library=bunkopath.resolve(bunko, language); moshi(library.error!=""){fail(library.error,2);kaesu;} bunko=library.root;
     moshi ((command == "run" || command == "exec" || command == "disasm" || command == "check") && emit_mochi) { fail(error_message("E_OPTIONS", i18n.key_err_emit_mochi, ""), 2); kaesu; }
@@ -484,7 +484,7 @@ waza run() -> unit {
         }
         moshi (target == "windows-arm64") { compiled = pipeline.build_windows_arm64_mochi(input.data, gc_stress); } sore { moshi (target == "darwin-amd64") { compiled = pipeline.build_darwin_amd64_mochi(input.data, gc_stress); } sore { moshi (target == "linux-arm64") { compiled = pipeline.build_linux_arm64_mochi(input.data, gc_stress); } sore { moshi (target == "linux-amd64") { compiled = pipeline.build_linux_mochi_linked(input.data, gc_stress, link_options); } sore { moshi (target == "windows-amd64") { compiled = pipeline.build_windows_mochi(input.data); } sore { compiled = pipeline.build_signed_mochi(input.data); } } } } }
     }
-    sore { moshi (recording) { compiled = pipeline.build_recorded_source(".", entry, bunko, gc_stress, observe, record_path, version_name()); }
+    sore { moshi (recording) { compiled = pipeline.build_recorded_source(".", entry, bunko, gc_stress, observe, record_path, version_name(), language); }
     sore { moshi (target == "windows-arm64") { compiled = pipeline.build_windows_arm64_source(".", entry, bunko, gc_stress); } sore { moshi (target == "darwin-amd64") { compiled = pipeline.build_darwin_amd64_source(".", entry, bunko, gc_stress); } sore { moshi (target == "linux-arm64") { compiled = pipeline.build_linux_arm64_source(".", entry, bunko, gc_stress); } sore { moshi (target == "linux-amd64") { compiled = pipeline.build_linux_source_linked(".", entry, bunko, gc_stress, link_options); } sore { moshi (target == "windows-amd64") { compiled = pipeline.build_windows_source_with_options(".", entry, bunko, gc_stress); } sore { compiled = pipeline.build_signed_source_linked(".", entry, bunko, gc_stress, observe, symbols, link_options); } } } } } } }
     }
     }
@@ -508,7 +508,7 @@ waza run() -> unit {
     }
     moshi (command == "run" || command == "exec") {
         kaku launch: []string = [output]; array.append_all(launch, program_args);
-        moshi (record_path != "") { fs.write_all("/dev/stderr", string.to_bytes(string.concat("mio trace output ", string.concat(record_path, "\n")))); }
+        moshi (record_path != "") { fs.write_all("/dev/stderr", string.to_bytes(string.concat(i18n.format(language, i18n.key_trace_output, [record_path]), "\n"))); }
         kaku status = os.spawn(output, launch);
         kaku removed = os.remove(output); kaku directory_removed = os.remove_dir(temporary);
         moshi (removed != 0 || directory_removed != 0) { fs.write_all("/dev/stderr", string.to_bytes(string.concat(error_message("E_IO", i18n.key_err_cleanup, ""), "\n"))); }

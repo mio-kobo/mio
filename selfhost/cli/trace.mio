@@ -3,8 +3,9 @@ yobu "kiso/convert";
 yobu "kiso/encoding/mttd";
 yobu "kiso/fs";
 yobu "kiso/string";
+yobu "selfhost/i18n";
 
-kata TraceInput { data: []uint8; size: int64; error: string; }
+kata TraceInput { data: []uint8; size: int64; error_key: string; status: string; }
 // The native compiler treats record fields as immutable. These slots hold
 // mutable, per-stream state for the five observed protocols.
 teisu check_gc = 0;
@@ -22,18 +23,22 @@ teisu observed_ok = 0;
 teisu observed_violation = 1;
 teisu observed_incomplete = 2;
 
-waza trace_command(args: []string) -> int64 {
+waza trace_command(args: []string, language: string) -> int64 {
     moshi (len(args) != 4) {
-        chant("usage: mio trace <inspect|stats|gc|scheduler|check> <file>");
+        show_help(language, "trace");
         kaesu 2;
     }
     kaku mode = args[2];
     moshi (mode != "inspect" && mode != "stats" && mode != "gc" && mode != "scheduler" && mode != "check") {
-        chant("usage: mio trace <inspect|stats|gc|scheduler|check> <file>");
+        show_help(language, "trace");
         kaesu 2;
     }
     kaku input = trace_read(args[3]);
-    moshi (input.error != "") { chant(input.error); kaesu 1; }
+    moshi (input.error_key != "") {
+        moshi (input.status != "") { chant(input.status); }
+        chant(error_message("E_TRACE", input.error_key, ""));
+        kaesu 1;
+    }
     kaku out = string.new_builder();
     kaku data = input.data;
     kaku rings = mttd.word(data, 24);
@@ -180,7 +185,9 @@ waza trace_command(args: []string) -> int64 {
         trace_field(out, "confirmed", confirmed);
         trace_field(out, "possible", possible);
         trace_field(out, "insufficient", insufficient);
-        string.write_string(out, "coverage=GC phases, safepoint pairs, stopped epochs, blocking regions, allocation lock, thread lifetimes\n");
+        string.write_string(out, "coverage=");
+        string.write_string(out, i18n.text(language, i18n.key_trace_coverage));
+        string.write_string(out, "\n");
     }
     write_help(string.builder_string(out));
     moshi (!complete || bad != 0 || (mode == "check" && confirmed > 0)) { kaesu 1; }
@@ -189,20 +196,20 @@ waza trace_command(args: []string) -> int64 {
 
 waza trace_read(path: string) -> TraceInput {
     kaku opened = fs.open_read(path); kaku file = opened.file;
-    moshi (file == mu) { kaesu trace_read_error("E_TRACE cannot open trace"); }
+    moshi (file == mu) { kaesu trace_read_error(i18n.key_err_trace_open, ""); }
     kaku result = trace_read_open(file);
     kaku closed = fs.close(file);
-    moshi (closed.error != mu && result.error == "") { kaesu trace_read_error("E_TRACE cannot close trace"); }
+    moshi (closed.error != mu && result.error_key == "") { kaesu trace_read_error(i18n.key_err_trace_close, ""); }
     kaesu result;
 }
 
 waza trace_read_open(file: fs.File) -> TraceInput {
     kaku header = array.make[uint8](mttd.header_bytes, uint8(0));
     kaku got = trace_read_bytes(file, header, 0);
-    moshi (got < 0) { kaesu trace_read_error("E_TRACE cannot read trace header"); }
-    moshi (got < len(header)) { kaesu trace_read_error("status=incomplete\nE_TRACE truncated trace header"); }
-    moshi (trace_text(header, 0, 8) != "MIOTTD01") { kaesu trace_read_error("status=corrupt\nE_TRACE invalid trace magic"); }
-    moshi (mttd.word(header, 8) != mttd.version) { kaesu trace_read_error("E_TRACE unsupported trace version"); }
+    moshi (got < 0) { kaesu trace_read_error(i18n.key_err_trace_read_header, ""); }
+    moshi (got < len(header)) { kaesu trace_read_error(i18n.key_err_trace_truncated_header, "status=incomplete"); }
+    moshi (trace_text(header, 0, 8) != "MIOTTD01") { kaesu trace_read_error(i18n.key_err_trace_magic, "status=corrupt"); }
+    moshi (mttd.word(header, 8) != mttd.version) { kaesu trace_read_error(i18n.key_err_trace_version, ""); }
     kaku rings = mttd.word(header, 24);
     kaku total = mttd.word(header, 16);
     kaku status = mttd.word(header, 120);
@@ -211,36 +218,37 @@ waza trace_read_open(file: fs.File) -> TraceInput {
         mttd.word(header, 48) <= 0 || trace_text(header, 56, 8) != "darwin" || trace_text(header, 64, 8) != "arm64" ||
         trace_text(header, 72, 16) == "" || trace_text(header, 88, 24) == "" ||
         mttd.word(header, 112) != mttd.checksum(header, 0, 112) || (status != 0 && status != mttd.completed)) {
-        kaesu trace_read_error("status=corrupt\nE_TRACE invalid trace header");
+        kaesu trace_read_error(i18n.key_err_trace_header, "status=corrupt");
     }
     kaku data = array.make[uint8](total, uint8(0));
     kaku at = 0;
     aida (at < len(header)) { data[at] = header[at]; at = at + 1; }
     got = trace_read_bytes(file, data, at);
-    moshi (got < 0) { kaesu trace_read_error("E_TRACE cannot read trace records"); }
+    moshi (got < 0) { kaesu trace_read_error(i18n.key_err_trace_read_records, ""); }
     moshi (got == total) {
         kaku extra: []uint8 = [uint8(0)];
         kaku tail = trace_read_bytes(file, extra, 0);
-        moshi (tail < 0) { kaesu trace_read_error("E_TRACE cannot read trace end"); }
-        moshi (tail != 0) { kaesu trace_read_error("status=corrupt\nE_TRACE unexpected trailing bytes"); }
+        moshi (tail < 0) { kaesu trace_read_error(i18n.key_err_trace_read_end, ""); }
+        moshi (tail != 0) { kaesu trace_read_error(i18n.key_err_trace_trailing, "status=corrupt"); }
     }
-    kaesu TraceInput { data: data, size: got, error: "" };
+    kaesu TraceInput { data: data, size: got, error_key: "", status: "" };
 }
 
 waza trace_read_bytes(file: fs.File, data: []uint8, at: int64) -> int64 {
-    aida (at < len(data)) {
-        kaku size = len(data) - at;
+    kaku offset = at;
+    aida (offset < len(data)) {
+        kaku size = len(data) - offset;
         moshi (size > 65536) { size = 65536; }
-        kaku chunk = fs.read(file, data, at, size);
+        kaku chunk = fs.read(file, data, offset, size);
         moshi (chunk.error != mu || chunk.count < 0 || chunk.count > size) { kaesu -1; }
-        at = at + chunk.count;
+        offset = offset + chunk.count;
         moshi (chunk.eof || chunk.count == 0) { nukeru; }
     }
-    kaesu at;
+    kaesu offset;
 }
 
-waza trace_read_error(error: string) -> TraceInput {
-    kaesu TraceInput { data: [], size: 0, error: error };
+waza trace_read_error(key: string, status: string) -> TraceInput {
+    kaesu TraceInput { data: [], size: 0, error_key: key, status: status };
 }
 
 waza trace_text(data: []uint8, at: int64, width: int64) -> string {

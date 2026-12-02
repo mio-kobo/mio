@@ -1,4 +1,5 @@
 yobu "selfhost/frontend";
+yobu "selfhost/i18n";
 yobu "kiso/encoding/mochi";
 yobu "kiso/aot/lower";
 yobu "kiso/aot/macho";
@@ -107,33 +108,34 @@ koukai waza build_signed_source_diagnostic(root: string, entry: string, bunko_ro
 koukai waza build_signed_source_linked(root: string, entry: string, bunko_root: string, gc_stress: bool,
     observation: bool, symbols: string, link_options: []string) -> NativeBuildResult {
     kaesu build_signed_source_options(root, entry, bunko_root, gc_stress, observation, symbols, link_options,
-        lower.Recording { enabled: iie, path: "", runtime: "" });
+        lower.Recording { enabled: iie, path: "", runtime: "", init_message: "" }, i18n.default_language);
 }
 
 waza build_signed_source_options(root: string, entry: string, bunko_root: string, gc_stress: bool,
-    observation: bool, symbols: string, link_options: []string, recording: lower.Recording) -> NativeBuildResult {
+    observation: bool, symbols: string, link_options: []string, recording: lower.Recording, language: string) -> NativeBuildResult {
     kaku checked = frontend.compile_source_target(root, entry, bunko_root, hai);
     moshi (checked.error != "") { kaesu NativeBuildResult { bytes: [], error: checked.error }; }
     kaku decoded = mochi.decode(checked.bytes); kaku file = decoded.value;
     moshi (decoded.error != mu) { kaesu NativeBuildResult { bytes: [], error: "E_IR frontend produced invalid Mochi" }; }
     moshi (file == mu) { kaesu NativeBuildResult { bytes: [], error: "E_IR frontend returned no module" }; }
-    kaesu build_signed_file_options(file, gc_stress, observation, symbols, link_options, recording);
+    kaesu build_signed_file_options(file, gc_stress, observation, symbols, link_options, recording, language);
 }
 
 koukai waza build_recorded_source(root: string, entry: string, bunko_root: string, gc_stress: bool,
-    observation: bool, path: string, runtime: string) -> NativeBuildResult {
+    observation: bool, path: string, runtime: string, language: string) -> NativeBuildResult {
+    kaku init_message = string.concat("E_TRACE ", string.concat(i18n.text(language, i18n.key_err_trace_init), "\n"));
     kaesu build_signed_source_options(root, entry, bunko_root, gc_stress, observation, "", [],
-        lower.Recording { enabled: hai, path: path, runtime: runtime });
+        lower.Recording { enabled: hai, path: path, runtime: runtime, init_message: init_message }, language);
 }
 
 waza build_signed_file(file: mochi.File, gc_stress: bool, observation: bool, symbols: string,
     link_options: []string) -> NativeBuildResult {
     kaesu build_signed_file_options(file, gc_stress, observation, symbols, link_options,
-        lower.Recording { enabled: iie, path: "", runtime: "" });
+        lower.Recording { enabled: iie, path: "", runtime: "", init_message: "" }, i18n.default_language);
 }
 
 waza build_signed_file_options(file: mochi.File, gc_stress: bool, observation: bool, symbols: string,
-    link_options: []string, recording: lower.Recording) -> NativeBuildResult {
+    link_options: []string, recording: lower.Recording, language: string) -> NativeBuildResult {
     moshi (mochi.has_win64_c(file)) { kaesu NativeBuildResult { bytes: [], error: "E_FFI_TARGET Windows AMD64 C ABI requires windows-amd64" }; }
     kaku thread_start = -1; kaku thread_join = -1; kaku scan = 0;
     aida (scan < len(file.functions)) {
@@ -143,7 +145,7 @@ waza build_signed_file_options(file: mochi.File, gc_stress: bool, observation: b
         scan = scan + 1;
     }
     moshi (recording.enabled) {
-        moshi (has_c_declarations(file)) { kaesu c_link_error("E_TRACE recording C ABI programs is unsupported"); }
+        moshi (has_c_declarations(file)) { kaesu c_link_error(string.concat("E_TRACE ", i18n.text(language, i18n.key_err_trace_cabi))); }
         moshi ((thread_start >= 0) != (thread_join >= 0)) {
             kaesu c_link_error("E_THREAD darwin-arm64 thread programs must declare start and join together");
         }

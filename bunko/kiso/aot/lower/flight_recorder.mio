@@ -1,5 +1,4 @@
 yobu "kiso/aot/arm64";
-yobu "kiso/string";
 yobu "kiso/aot/macho";
 yobu "kiso/encoding/mttd";
 
@@ -10,7 +9,7 @@ teisu trace_done_offset = 120;
 teisu trace_ring_cycle = 8;
 
 koukai teisu trace_runtime_words = 2;
-koukai kata Recording { enabled: bool; path: string; runtime: string; }
+koukai kata Recording { enabled: bool; path: string; runtime: string; init_message: string; }
 
 koukai waza trace_writer_symbols() -> []string { kaesu ["_pthread_create"]; }
 
@@ -63,7 +62,7 @@ waza trace_image_address(code: arm64.Assembler, patches: []macho.AddressPatch, t
 }
 
 waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, data_word: int64,
-    header_offset: int64, path_offset: int64, error_offset: int64, rings: int64, persisted: bool, worker_base: int64) -> unit {
+    header_offset: int64, path_offset: int64, error_offset: int64, error_size: int64, rings: int64, persisted: bool, worker_base: int64) -> unit {
     kaku bytes = mttd.file_bytes(rings);
     moshi (persisted) { emit_trace_writer(code, bytes); }
     // Startup is the only place that opens, reserves and wires the mapping.
@@ -147,7 +146,7 @@ waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, da
     arm64.assembler_label(code, "trace_init_error");
     trace_image_address(code, patches, macho.const_target(), error_offset, 1);
     wr_num(code, 0, 2);
-    wr_num(code, 2, len(string.to_bytes(trace_init_message)));
+    wr_num(code, 2, error_size);
     trace_syscall(code, 4); // write
     wr_num(code, 0, 74);
     trace_syscall(code, 1); // exit
@@ -181,8 +180,6 @@ waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, da
     emit_trace_record(code, patches, data_word);
     moshi (rings > 1) { emit_trace_threads(code, patches, data_word, worker_base); }
 }
-
-teisu trace_init_message = "E_TRACE cannot initialize recording (requires a new local file and wired memory)\n";
 
 waza trace_syscall(code: arm64.Assembler, number: int64) -> unit {
     emit(code, arm64.movz_x(16, number, 0));
