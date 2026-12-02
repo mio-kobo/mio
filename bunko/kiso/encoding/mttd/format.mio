@@ -1,0 +1,114 @@
+yobu "kiso/array";
+yobu "kiso/string";
+
+koukai teisu version = 1;
+koukai teisu header_bytes = 128;
+koukai teisu record_bytes = 64;
+koukai teisu ring_header_bytes = 64;
+koukai teisu capacity = 512;
+koukai teisu ring_bytes = ring_header_bytes + capacity * record_bytes;
+koukai teisu max_rings = 129;
+koukai teisu checksum_seed = 2166136261;
+koukai teisu checksum_multiplier = 65599;
+koukai teisu completed = 1162760004; // "DONE" in little-endian byte order
+koukai teisu max_sequence = 4503599627370495;
+
+koukai teisu process_start = 1;
+koukai teisu process_end = 2;
+koukai teisu gc_start = 3;
+koukai teisu gc_end = 4;
+koukai teisu gc_mark_start = 5;
+koukai teisu gc_mark_end = 6;
+koukai teisu gc_sweep_start = 7;
+koukai teisu gc_sweep_end = 8;
+koukai teisu safepoint_request = 9;
+koukai teisu safepoint_enter = 10;
+koukai teisu safepoint_exit = 11;
+koukai teisu alloc = 12;
+koukai teisu alloc_failure = 13;
+koukai teisu allocator_reclaim = 14;
+koukai teisu epoch_enter = 15;
+koukai teisu epoch_exit = 16;
+koukai teisu thread_create = 17;
+koukai teisu thread_exit = 18;
+koukai teisu thread_park = 19;
+koukai teisu thread_unpark = 20;
+koukai teisu wait_event = 21;
+koukai teisu wake_event = 22;
+koukai teisu allocator_expand = 23;
+koukai teisu lock_acquire = 24;
+koukai teisu lock_release = 25;
+koukai teisu out_of_memory = 26;
+
+koukai waza names() -> []string {
+    kaesu ["", "PROCESS_START", "PROCESS_END", "GC_START", "GC_END",
+        "GC_MARK_START", "GC_MARK_END", "GC_SWEEP_START", "GC_SWEEP_END",
+        "SAFEPOINT_REQUEST", "SAFEPOINT_ENTER", "SAFEPOINT_EXIT", "ALLOC", "ALLOC_FAILURE",
+        "ALLOCATOR_RECLAIM", "EPOCH_ENTER", "EPOCH_EXIT", "THREAD_CREATE", "THREAD_EXIT",
+        "THREAD_PARK", "THREAD_UNPARK", "WAIT", "WAKE", "ALLOCATOR_EXPAND", "LOCK_ACQUIRE", "LOCK_RELEASE", "OUT_OF_MEMORY"];
+}
+
+koukai waza file_bytes(rings: int64) -> int64 {
+    kaesu header_bytes + rings * ring_bytes;
+}
+
+// All V1 fields fit a nonnegative signed machine word.
+koukai waza word(data: []uint8, at: int64) -> int64 {
+    moshi (data[at + 7] >= uint8(128)) { kaesu -1; }
+    kaesu u32(data, at) + u32(data, at + 4) * 4294967296;
+}
+
+koukai waza put_word(data: []uint8, at: int64, value: int64) -> unit {
+    kaku remaining = value; kaku i = 0;
+    aida (i < 8) {
+        data[at + i] = uint8(remaining - (remaining / 256) * 256);
+        remaining = remaining / 256;
+        i = i + 1;
+    }
+}
+
+// Rolling 32-bit checksum over little-endian words. Every individual word
+// contributes with an odd multiplier so any single-word change is detected.
+koukai waza checksum(data: []uint8, at: int64, bytes: int64) -> int64 {
+    kaku end = at + bytes;
+    kaku value = checksum_seed;
+    kaku offset = at;
+    aida (offset < end) {
+        kaku mixed = value * checksum_multiplier + u32(data, offset);
+        value = mixed - (mixed / 4294967296) * 4294967296;
+        offset = offset + 4;
+    }
+    kaesu value;
+}
+
+koukai waza header(rings: int64, runtime: string, stress: bool, observe: bool) -> []uint8 {
+    kaku data = array.make[uint8](header_bytes, uint8(0));
+    put_text(data, 0, 8, "MIOTTD01");
+    put_word(data, 8, version);
+    put_word(data, 16, file_bytes(rings));
+    put_word(data, 24, rings);
+    put_word(data, 32, capacity);
+    kaku flags = 0;
+    moshi (stress) { flags = flags + 1; }
+    moshi (observe) { flags = flags + 2; }
+    put_word(data, 40, flags);
+    put_text(data, 56, 8, "darwin");
+    put_text(data, 64, 8, "arm64");
+    put_text(data, 72, 16, runtime);
+    put_text(data, 88, 24, "pure Mio Native AOT");
+    kaesu data;
+}
+
+waza put_text(data: []uint8, at: int64, width: int64, value: string) -> unit {
+    kaku bytes = string.to_bytes(value);
+    kaku i = 0;
+    aida (i < len(bytes) && i < width) {
+        data[at + i] = bytes[i];
+        i = i + 1;
+    }
+}
+
+waza u32(data: []uint8, at: int64) -> int64 {
+    kaesu int64(data[at]) + int64(data[at + 1]) * 256 +
+    int64(data[at + 2]) * 65536 + int64(data[at + 3]) * 16777216;
+}
