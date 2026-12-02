@@ -5,6 +5,11 @@ yobu "kiso/encoding/mttd";
 // Runtime data words after the globals and the writer's import slot. Neither
 // the mapping pointer nor the helper state participates in GC root scanning.
 teisu trace_runtime_words = 2;
+// Worker images append a producer count after the mapping and writer state.
+teisu trace_producer_word = 2;
+// Two words in the native context tail, after wr_wait_test_gc_count and
+// outside its root snapshot. Join releases this slot after pthread cleanup.
+teisu wr_trace_ring = 41544;
 teisu trace_done_offset = 120;
 teisu trace_ring_cycle = 8;
 teisu trace_closing = 1;
@@ -12,13 +17,31 @@ teisu trace_writer_failed = 2;
 
 kata Recording { path: string; runtime: string; init_message: string; }
 
+// Recorded worker images require the public managed start/join pair. Internal
+// bridge or concurrent-collector bindings use different runtime contracts.
+waza recording_threads_valid(file: mochi.File, attached: bool, bindings: []int64) -> bool {
+    moshi (!attached) { kaesu len(bindings) == 0 && !mochi.has_thread_natives(file); }
+    moshi (len(bindings) != 4) { kaesu iie; }
+    kaku start = bindings[0];
+    kaku join = bindings[1];
+    moshi (start < 0 || start >= len(file.functions) || join < 0 || join >= len(file.functions)
+        || bindings[2] != -1 || bindings[3] != -1) { kaesu iie; }
+    kaku spawn = file.functions[start];
+    kaku wait = file.functions[join];
+    kaesu string.has_prefix(spawn.name, "$mma::mio/thread/runtime::start::") &&
+        string.has_prefix(wait.name, "$mma::mio/thread/runtime::join::") &&
+        spawn.parameter_count == 1 && wait.parameter_count == 1 && spawn.returns_value && wait.returns_value;
+}
+
 // The image linker appends one pthread import for a persisted image, followed
 // by the recorder's private words. Source globals retain their original indices.
 waza emit_recording_image_data(code: arm64.Assembler, patches: []macho.AddressPatch, constants: []uint8,
     data_words: int64, gc_stress: bool, observation: bool, recording: Recording) -> unit {
     aida (len(constants) != (len(constants) / 16) * 16) { array.push(constants, uint8(0)); }
+    kaku rings = 1;
+    moshi (worker_roots_enabled(code)) { rings = worker_slots + 1; }
     kaku header_offset = len(constants);
-    array.append_all(constants, mttd.header(1, recording.runtime, gc_stress, observation));
+    array.append_all(constants, mttd.header(rings, recording.runtime, gc_stress, observation));
     kaku path_offset = len(constants);
     array.append_all(constants, string.to_bytes(recording.path));
     array.push(constants, uint8(0));
@@ -27,7 +50,9 @@ waza emit_recording_image_data(code: arm64.Assembler, patches: []macho.AddressPa
     array.append_all(constants, message);
     kaku persisted = recording.path != "";
     kaku trace_word = data_words;
-    moshi (persisted) { trace_word = trace_word + 1; }
+    moshi (worker_roots_enabled(code)) {
+        trace_word = trace_word + len(darwin.worker_symbols()) + worker_root_words;
+    } sore { moshi (persisted) { trace_word = trace_word + 1; } }
     emit_trace_runtime(code, patches, trace_word, header_offset, path_offset, error_offset,
         len(message), persisted, data_words);
 }
@@ -39,8 +64,14 @@ waza trace_enabled(code: arm64.Assembler) -> bool {
 // Only scalar event fields reach the mapping. The hook saves x9..x17 and LR
 // in a 16-byte-aligned native stack frame, outside the chain of managed root
 // frames. The leaf cannot call, allocate, poll for GC, acquire locks or block.
-// Neither the wrapper nor the leaf sets NZCV or uses x26 or SIMD registers.
+// No instruction sets NZCV or touches SIMD state. Worker hooks read x26 for
+// their context. The minor sweep temporarily borrows it and uses its saved copy.
 waza trace_event(code: arm64.Assembler, kind: int64, payload: int64, context: int64, detail: int64) -> unit {
+    trace_event_from(code, kind, payload, context, detail, -1);
+}
+
+waza trace_event_from(code: arm64.Assembler, kind: int64, payload: int64, context: int64,
+    detail: int64, saved_ctx: int64) -> unit {
     moshi (!trace_enabled(code)) { kaesu; }
     emit(code, arm64.sub_imm_x(31, 31, 112, iie));
     kaku r = 9;
@@ -57,6 +88,10 @@ waza trace_event(code: arm64.Assembler, kind: int64, payload: int64, context: in
     emit(code, arm64.ldr_x(11, 31, 88));
     moshi (context < 0) { emit(code, arm64.movn_x(11, 0, 0)); }
     emit(code, arm64.ldr_x(12, 31, 96));
+    moshi (worker_roots_enabled(code)) {
+        moshi (saved_ctx >= 0) { emit(code, arm64.ldr_x(13, 31, 112 + saved_ctx)); }
+        sore { move_x(code, 13, 26); }
+    }
     emit(code, arm64.movz_x(9, kind, 0));
     arm64.assembler_bl(code, "trace_record");
     emit(code, arm64.ldp_x(17, 30, 31, 64));
@@ -79,6 +114,7 @@ waza trace_image_address(code: arm64.Assembler, patches: []macho.AddressPatch, t
 waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, data_word: int64,
     header_offset: int64, path_offset: int64, error_offset: int64, error_size: int64, persisted: bool, writer_import_word: int64) -> unit {
     kaku bytes = mttd.file_bytes(1);
+    moshi (worker_roots_enabled(code)) { bytes = mttd.file_bytes(worker_slots + 1); }
     moshi (persisted) { emit_trace_writer(code, patches, data_word, bytes); }
     // Startup is the only place that opens, reserves and wires the mapping.
     // A diagnostic initialization failure exits before executing user code.
@@ -173,6 +209,11 @@ waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, da
 
     arm64.assembler_label(code, "trace_finish");
     trace_event(code, mttd.process_end, 31, 31, 31);
+    moshi (worker_roots_enabled(code)) {
+        attached_data_address(code, patches, data_word + trace_producer_word, 9);
+        emit(code, arm64.ldar_x(10, 9));
+        arm64.assembler_cbnz_x(code, 10, "trace_finish_return");
+    }
     moshi (persisted) {
         // Closing takes over durability from the periodic writer. The helper
         // only ever syncs existing bytes, so an overlapping flush is harmless.
@@ -206,6 +247,7 @@ waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, da
     emit(code, arm64.ret());
 
     emit_trace_record(code, patches, data_word);
+    moshi (worker_roots_enabled(code)) { emit_trace_threads(code, patches, data_word, writer_import_word); }
 }
 
 waza trace_syscall(code: arm64.Assembler, number: int64) -> unit {
@@ -259,14 +301,20 @@ waza emit_trace_writer(code: arm64.Assembler, patches: []macho.AddressPatch, dat
     emit(code, arm64.ret());
 }
 
-// x9 kind, x10 payload, x11 context, x12 detail. Only the main mutator
-// produces events. A release store publishes a fully populated record.
+// x9 kind, x10 payload, x11 context, x12 detail, x13 native thread context.
+// Each slot has a single producer until join; STLR publishes the complete row.
 waza emit_trace_record(code: arm64.Assembler, patches: []macho.AddressPatch, data_word: int64) -> unit {
     arm64.assembler_label(code, "trace_record");
-    attached_data_address(code, patches, data_word, 14);
-    emit(code, arm64.ldr_x(14, 14, 0));
-    emit(code, arm64.add_imm_x(14, 14, mttd.header_bytes, iie));
-    emit(code, arm64.movz_x(15, 0, 0));
+    moshi (worker_roots_enabled(code)) {
+        wr_num(code, 14, wr_trace_ring);
+        emit(code, arm64.add_x(14, 13, 14));
+        emit(code, arm64.ldp_x(14, 15, 14, 0));
+    } sore {
+        attached_data_address(code, patches, data_word, 14);
+        emit(code, arm64.ldr_x(14, 14, 0));
+        emit(code, arm64.add_imm_x(14, 14, mttd.header_bytes, iie));
+        emit(code, arm64.movz_x(15, 0, 0));
+    }
     emit(code, arm64.ldr_x(16, 14, 0));
     emit(code, arm64.add_imm_x(17, 16, 1, iie));
     // Context -1 stores and reuses the local sequence of the GC_START.
@@ -309,4 +357,54 @@ waza emit_trace_checksum(code: arm64.Assembler, bytes: int64) -> unit {
     }
     emit(code, arm64.lsl_x(16, 16, 32));
     emit(code, arm64.lsr_x(16, 16, 32));
+}
+
+// A worker inherits the context slot only after its predecessor has joined.
+// The sequence belongs to that slot. The logical ID includes its generation.
+waza emit_trace_threads(code: arm64.Assembler, patches: []macho.AddressPatch, data_word: int64, worker_base: int64) -> unit {
+    arm64.assembler_label(code, "trace_main_context");
+    wr_ctx(code, patches, worker_base, 26, 0);
+    arm64.assembler_label(code, "trace_bind_context");
+    wr_ctx(code, patches, worker_base, 9, 0);
+    emit(code, arm64.sub_x(10, 26, 9));
+    wr_num(code, 9, wr_stride);
+    emit(code, arm64.udiv_x(10, 10, 9));
+    wr_num(code, 9, mttd.ring_bytes);
+    emit(code, arm64.mul_x(11, 10, 9));
+    attached_data_address(code, patches, data_word, 9);
+    emit(code, arm64.ldr_x(9, 9, 0));
+    emit(code, arm64.add_imm_x(9, 9, mttd.header_bytes, iie));
+    emit(code, arm64.add_x(11, 9, 11));
+    wr_addr(code, 9, 26, wr_generation);
+    emit(code, arm64.ldr_x(9, 9, 0));
+    emit(code, arm64.lsl_x(9, 9, 8));
+    emit(code, arm64.add_x(10, 10, 9));
+    wr_addr(code, 9, 26, wr_trace_ring);
+    emit(code, arm64.stp_x(11, 10, 9, 0));
+    emit(code, arm64.ret());
+
+    // Count a producer before pthread_create and release it after its last
+    // event. This counter is operated on at thread lifecycle boundaries only.
+    arm64.assembler_label(code, "trace_worker_pending");
+    emit(code, arm64.movz_x(10, 1, 0));
+    arm64.assembler_b(code, "trace_worker_count");
+    arm64.assembler_label(code, "trace_worker_finished");
+    emit(code, arm64.movn_x(10, 0, 0));
+    arm64.assembler_label(code, "trace_worker_count");
+    attached_data_address(code, patches, data_word + trace_producer_word, 9);
+    arm64.assembler_label(code, "trace_worker_count_retry");
+    emit(code, arm64.ldxr_x(11, 9, hai));
+    emit(code, arm64.add_x(11, 11, 10));
+    emit(code, arm64.stxr_x(12, 11, 9, hai));
+    arm64.assembler_cbnz_x(code, 12, "trace_worker_count_retry");
+    emit(code, arm64.ret());
+
+    // Neutral runtime IR binding: x0 context, x1 event, x2 epoch.
+    arm64.assembler_label(code, "trace_protocol_event");
+    move_x(code, 13, 0);
+    move_x(code, 9, 1);
+    move_x(code, 11, 2);
+    emit(code, arm64.movz_x(10, 0, 0));
+    emit(code, arm64.movz_x(12, 0, 0));
+    arm64.assembler_b(code, "trace_record");
 }

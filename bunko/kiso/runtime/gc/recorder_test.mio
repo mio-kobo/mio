@@ -1,0 +1,77 @@
+yobu "kiso/array";
+yobu "kiso/encoding/mttd";
+yobu "kiso/runtime/ir";
+yobu "kiso/testing";
+
+waza publication_steps(f: ir.Function) -> []ir.Step {
+    kaku steps: []ir.Step = [];
+    kaku i = 0;
+    aida (i < len(f.steps)) {
+        kaku s = f.steps[i];
+        moshi (s.kind == ir.acquire_load || s.kind == ir.release_store ||
+            s.kind == ir.fetch_add || s.kind == ir.compare_exchange) {
+            array.push(steps, s);
+        }
+        i = i + 1;
+    }
+    kaesu steps;
+}
+
+waza recorder_events(f: ir.Function) -> []int64 {
+    kaku kinds: []int64 = [];
+    kaku i = 0;
+    aida (i < len(f.steps)) {
+        kaku call = f.steps[i];
+        moshi (call.kind == ir.system && call.immediate == flight_event_operation) {
+            testing.expect(i > 0 && len(call.arguments) == 3, "event has a site and context");
+            moshi (i > 0 && len(call.arguments) == 3) {
+                kaku kind = f.steps[i - 1];
+                testing.expect(kind.kind == ir.constant && kind.destination == call.arguments[1],
+                    "event kind is passed to the callback");
+                array.push(kinds, kind.immediate);
+            }
+        }
+        i = i + 1;
+    }
+    kaesu kinds;
+}
+
+waza check_recording_program(recorded: []ir.Function, ordinary: []ir.Function, expected: []int64) -> unit {
+    testing.expect(len(recorded) == len(ordinary), "same runtime functions");
+    kaku site = 0;
+    kaku i = 0;
+    aida (i < len(recorded) && i < len(ordinary)) {
+        testing.expect(recorded[i].name == ordinary[i].name, "same runtime function");
+        testing.expect(len(recorder_events(ordinary[i])) == 0, "ordinary path omits event calls");
+        kaku kinds = recorder_events(recorded[i]);
+        kaku j = 0;
+        aida (j < len(kinds)) {
+            testing.expect(site < len(expected) && kinds[j] == expected[site], recorded[i].name);
+            site = site + 1;
+            j = j + 1;
+        }
+        kaku prior = publication_steps(ordinary[i]);
+        kaku current = publication_steps(recorded[i]);
+        testing.expect(len(prior) == len(current), "same atomic operation count");
+        j = 0;
+        aida (j < len(prior) && j < len(current)) {
+            kaku a = prior[j]; kaku b = current[j];
+            testing.expect(a.kind == b.kind && a.left == b.left && a.right == b.right &&
+                a.destination == b.destination && a.immediate == b.immediate &&
+                a.order == b.order && a.failure_order == b.failure_order, "same publication sequence");
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    testing.expect(site == len(expected), "every transition has an event");
+}
+
+waza test_recording_preserves_mutator_publication() -> unit {
+    check_recording_program(mutator_program_recorded(hai), mutator_program_recorded(iie),
+        [mttd.thread_park, mttd.thread_unpark]);
+}
+
+waza test_recording_preserves_epoch_publication() -> unit {
+    check_recording_program(safepoint_program_recorded(4000, hai), safepoint_program_recorded(4000, iie),
+        [mttd.safepoint_enter, mttd.safepoint_exit, mttd.safepoint_request, mttd.epoch_enter, mttd.epoch_exit]);
+}
