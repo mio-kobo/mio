@@ -1,0 +1,36 @@
+yobu "kiso/encoding/mttd";
+yobu "kiso/testing";
+
+waza test_completed_park_epoch_bound() -> unit {
+    kaku enter = mttd.safepoint_enter;
+    kaku exit = mttd.safepoint_exit;
+    kaku rows = [sample(1, enter, 7, 0), sample(2, exit, 7, 0), sample(5, enter, 6, 0),
+        sample(6, enter, 7, 0), sample(7, exit, 7, 0), sample(8, enter, 9, 0), sample(9, exit, 9, 0)];
+    kaku seen = check_rows(rows, 1, 9, 0, hai, hai);
+    testing.expect(len(seen.confirmed) == 1 && seen.confirmed[0].seq == 5 && seen.open_at_seal == 0,
+        "an acknowledged registry epoch cannot regress, including across a hole");
+}
+
+waza test_generation_distance_counts_unobserved_lifecycle_rows() -> unit {
+    kaku create = mttd.thread_create;
+    kaku exit = mttd.thread_exit;
+    kaku one = sample(1, create, 0, 1);
+    kaku wrong = check_rows([one, sample(3, mttd.alloc, 0, 257), sample(4, exit, 0, 1)], 1, 4, 1, hai, hai);
+    testing.expect(len(wrong.confirmed) == 1 && wrong.confirmed[0].seq == 3 && wrong.open_at_seal == 0,
+        "one missing row cannot both close and create, and the old actor remains usable");
+    kaku enough = check_rows([one, sample(4, mttd.alloc, 0, 257), sample(5, exit, 0, 257)], 1, 5, 1, hai, hai);
+    testing.expect(len(enough.confirmed) == 0 && enough.insufficient > 0, "two holes can hide close and create");
+    kaku direct = check_rows([one, sample(2, exit, 0, 1), sample(5, create, 0, 513),
+        sample(6, exit, 0, 513)], 1, 6, 1, hai, hai);
+    testing.expect(len(direct.confirmed) == 0 && direct.insufficient > 0,
+        "both observed endpoints count toward crossing two generations");
+    kaku short_gap = check_rows([one, sample(2, exit, 0, 1), sample(4, create, 0, 513),
+        sample(5, create, 0, 257), sample(6, exit, 0, 257)], 1, 6, 1, hai, hai);
+    testing.expect(len(short_gap.confirmed) == 1 && short_gap.confirmed[0].seq == 4, "one missing intermediate pair will not fit");
+    kaku latest: int64 = 9223372036854775553;
+    kaku large = check_rows([one, sample(4, exit, 0, latest), sample(5, exit, 0, 1)], 1, 5, 1, hai, hai);
+    testing.expect(len(large.confirmed) == 1 && large.confirmed[0].seq == 4, "large valid handles cannot wrap the distance");
+    kaku suffix = check_rows([sample(1000, mttd.alloc, 0, latest), sample(1001, exit, 0, latest)],
+        1000, 1001, 1, hai, hai);
+    testing.expect(len(suffix.confirmed) == 0 && suffix.insufficient > 0, "a retained suffix has no known first generation");
+}

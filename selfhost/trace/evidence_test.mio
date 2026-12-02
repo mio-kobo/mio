@@ -1,0 +1,85 @@
+yobu "kiso/encoding/mttd";
+yobu "kiso/testing";
+
+waza test_request_order_survives_loss_and_slot_reuse() -> unit {
+    kaku rows = [sample(8, mttd.safepoint_request, 12, 1), sample(10, mttd.thread_create, 0, 257),
+        sample(11, mttd.safepoint_request, 9, 257), sample(12, mttd.safepoint_request, 17, 257)];
+    kaku checked = check_rows(rows, 8, 12, 1, hai, iie);
+    testing.expect(len(checked.confirmed) == 1 && checked.confirmed[0].seq == 11,
+        "a later producer generation cannot request an older epoch");
+    kaku pending = check_rows([sample(1, mttd.safepoint_request, 8, 0), sample(2, mttd.safepoint_request, 9, 0),
+        sample(3, mttd.safepoint_request, 8, 0), sample(4, mttd.safepoint_request, 9, 0),
+        sample(5, mttd.epoch_enter, 9, 0), sample(6, mttd.epoch_exit, 9, 0)], 1, 6, 0, hai, hai);
+    testing.expect(len(pending.confirmed) == 2 && pending.confirmed[0].seq == 3 && pending.confirmed[1].seq == 4 &&
+        pending.open_at_seal == 0, "regressing or repeated requests leave the accepted request pending");
+}
+
+waza test_parked_producer_resumes_before_work() -> unit {
+    kaku rows = [sample(1, mttd.thread_create, 0, 1), sample(2, mttd.safepoint_enter, 2, 1),
+        sample(3, mttd.alloc, 0, 1), sample(4, mttd.safepoint_exit, 2, 1), sample(5, mttd.thread_exit, 0, 1)];
+    kaku checked = check_rows(rows, 1, 5, 1, hai, hai);
+    testing.expect(len(checked.confirmed) == 1 && checked.confirmed[0].seq == 3 && checked.open_at_seal == 0,
+        "only the intervening allocation is impossible");
+    kaku gap = check_rows([rows[0], rows[1], sample(4, mttd.alloc, 0, 1), rows[4]], 1, 5, 1, hai, hai);
+    testing.expect(len(gap.confirmed) == 0 && gap.insufficient > 0, "a missing row may have resumed the worker");
+}
+
+waza test_owner_cannot_acknowledge_its_own_epoch() -> unit {
+    kaku rows = [sample(1, mttd.safepoint_request, 2, 0), sample(2, mttd.safepoint_enter, 2, 0)];
+    kaku self = check_rows(rows, 1, 2, 0, hai, iie);
+    testing.expect(len(self.confirmed) == 1 && self.confirmed[0].seq == 2, "owner skips its parking routine");
+    kaku other = check_rows([rows[0], sample(4, mttd.safepoint_enter, 3, 0),
+        sample(5, mttd.safepoint_exit, 3, 0)], 1, 5, 0, hai, iie);
+    testing.expect(len(other.confirmed) == 0, "previous owner may park for a later request");
+}
+
+waza test_wrong_exit_preserves_generation_across_a_gap() -> unit {
+    kaku rows = [sample(1, mttd.thread_create, 0, 1), sample(2, mttd.thread_exit, 0, 257),
+        sample(3, mttd.thread_exit, 0, 1), sample(4, mttd.thread_create, 0, 257),
+        sample(6, mttd.thread_exit, 0, 1), sample(7, mttd.thread_exit, 0, 257)];
+    kaku checked = check_rows(rows, 1, 7, 1, hai, hai);
+    testing.expect(len(checked.confirmed) == 2 && checked.confirmed[0].seq == 2 &&
+        checked.confirmed[1].seq == 6 && checked.open_at_seal == 0, "wrong exits do not close the current actor");
+    kaku rejected_create = check_rows([rows[0], sample(2, mttd.thread_create, 0, 257), rows[2],
+        sample(4, mttd.thread_create, 0, 513), sample(5, mttd.thread_create, 0, 257),
+        sample(6, mttd.thread_exit, 0, 257)], 1, 6, 1, hai, hai);
+    testing.expect(len(rejected_create.confirmed) == 2 && rejected_create.confirmed[0].seq == 2 &&
+        rejected_create.confirmed[1].seq == 4 && rejected_create.open_at_seal == 0,
+        "a premature or skipped creation cannot replace the accepted generation");
+    kaku open_lock = check_rows([rows[0], sample(2, mttd.lock_acquire, 0, 1), rows[2],
+        sample(4, mttd.lock_release, 0, 1), sample(5, mttd.thread_exit, 0, 1)], 1, 5, 1, hai, hai);
+    testing.expect(len(open_lock.confirmed) == 1 && open_lock.confirmed[0].seq == 3 && open_lock.open_at_seal == 0,
+        "an exit with an outstanding lock preserves the previous lifetime");
+    kaku advanced = check_rows([rows[0], rows[2], rows[3], sample(12, mttd.thread_exit, 0, 769)],
+        1, 12, 1, hai, hai);
+    testing.expect(len(advanced.confirmed) == 0 && advanced.insufficient > 0, "lost rows can advance the generation");
+    kaku retired = check_rows([rows[0], rows[2], sample(8, mttd.alloc, 0, 1)], 1, 8, 1, hai, iie);
+    testing.expect(len(retired.confirmed) == 1 && retired.confirmed[0].seq == 8, "an exited actor remains retired");
+}
+
+waza test_gc_start_reference_uses_retained_rows_across_gaps() -> unit {
+    kaku prefix = sample(1, mttd.process_start, 0, 0);
+    kaku false_start = check_rows([prefix, sample(4, mttd.gc_mark_start, 1, 0)], 1, 4, 0, iie, iie);
+    testing.expect(len(false_start.confirmed) == 1 && false_start.confirmed[0].seq == 4,
+        "a retained non-start cannot be the named collection");
+    kaku lost = check_rows([prefix, sample(4, mttd.gc_mark_start, 2, 0)], 1, 4, 0, iie, iie);
+    testing.expect(len(lost.confirmed) == 0 && lost.insufficient > 0 && lost.gc_ticks == 0,
+        "an absent sequence may hold the GC start");
+}
+
+waza test_rejected_epoch_pairs_preserve_the_last_valid_transition() -> unit {
+    kaku ack = check_rows([sample(1, mttd.thread_create, 0, 1), sample(2, mttd.safepoint_enter, 2, 1),
+        sample(3, mttd.safepoint_exit, 3, 1), sample(4, mttd.alloc, 0, 1),
+        sample(5, mttd.safepoint_exit, 2, 1), sample(6, mttd.thread_exit, 0, 1)], 1, 6, 1, hai, hai);
+    testing.expect(len(ack.confirmed) == 2 && ack.confirmed[0].seq == 3 && ack.confirmed[1].seq == 4 &&
+        ack.open_at_seal == 0, "a mismatched exit leaves the worker parked until the matching exit");
+    kaku state = protocol_state(hai);
+    testing.expect(pair_transition(state, epoch_slot, 2, hai) == observed_ok &&
+        pair_transition(state, epoch_slot, 3, hai) == contradiction && state[epoch_slot] == 2 &&
+        pair_transition(state, epoch_slot, 0, iie) == contradiction && state[epoch_slot] == 2 &&
+        pair_transition(state, epoch_slot, 2, iie) == observed_ok, "invalid tokens and duplicate opens preserve the known epoch");
+    kaku owner = check_rows([sample(1, mttd.safepoint_request, 2, 0), sample(2, mttd.epoch_enter, 3, 0),
+        sample(3, mttd.epoch_enter, 2, 0), sample(4, mttd.epoch_exit, 2, 0)], 1, 4, 0, hai, hai);
+    testing.expect(len(owner.confirmed) == 1 && owner.confirmed[0].seq == 2 && owner.open_at_seal == 0,
+        "a mismatched entry leaves the owner request available for its real epoch");
+}

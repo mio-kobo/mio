@@ -88,6 +88,37 @@ def vectors():
     overwritten = [START, LOCK, UNLOCK] + [ALLOC] * (CAPACITY - 2) + [END]
     yield "overwritten-lock-acquire", capture(overwritten), verdict(CAPACITY, insufficient="+", dropped=2)
 
+    yield "owner-request-goes-backward", capture([START, *epoch(2), *epoch(1), END], [CREATE, EXIT]), verdict(10, confirmed="+")
+    parked = [CREATE, (PARK_ENTER, 1, 1), ALLOC, (PARK_EXIT, 1, 1), EXIT]
+    yield "allocation-during-ack", capture([START, *epoch(1), END], parked), verdict(10, confirmed=1)
+    owner = [START, (REQUEST, 1, 0), (EPOCH_ENTER, 1, 0), (PARK_ENTER, 1, 0),
+             (PARK_EXIT, 1, 0), (EPOCH_EXIT, 1, 0), END]
+    yield "owner-acknowledges-self", capture(owner, [CREATE, EXIT]), verdict(9, confirmed="+")
+    generations = [CREATE, (EXIT, 0, 257), EXIT, (CREATE, 0, 257), (EXIT, 0, 257)]
+    yield "premature-exit-then-valid-exit", capture([START, END], generations), verdict(7, confirmed=1)
+
+    # The damaged third row may hide a GC_START. The retained PROCESS_START at 1 cannot.
+    for context in (1, 3):
+        phases = [(kind, context, 0) for kind in (MARK_START, MARK_END, SWEEP_START, SWEEP_END, RECLAIM, GC_END)]
+        data = capture([START, ALLOC, (GC_START, 3, 0), *phases, END])
+        data[offset(0, 3) + 56] ^= 1
+        yield f"gc-origin-after-gap-{context}", data, verdict(9, confirmed="+" if context == 1 else 0,
+                                                             insufficient="+", bad=1)
+    for actor in (1, 257):
+        rows = [CREATE, EXIT, (CREATE, 0, 257), (ALLOC, 0, 257), (EXIT, 0, actor),
+                (CREATE, 0, actor + 256), (EXIT, 0, actor + 256)]
+        data = capture([START, END], rows)
+        data[offset(1, 4) + 56] ^= 1
+        yield f"worker-generation-after-gap-{actor}", data, verdict(8, confirmed="+" if actor == 1 else 0,
+                                                                   insufficient="+", bad=1)
+
+    collector = [START, *(event for n in range(1, 9) for event in epoch(n)), END]
+    first_park = [(PARK_ENTER, 8, 1), (PARK_EXIT, 8, 1)]
+    # During an owner handoff, both completed calls can read epoch 8.
+    yield "same-epoch-two-park-calls", capture(collector, [CREATE, *first_park, *first_park, EXIT]), verdict(32)
+    reversed_park = [(PARK_ENTER, 7, 1), (PARK_EXIT, 7, 1)]
+    yield "park-epoch-regression", capture(collector, [CREATE, *first_park, *reversed_park, EXIT]), verdict(32, confirmed="+")
+
 
 def check(name, stdout, expected):
     raw = stdout.decode("ascii").splitlines()

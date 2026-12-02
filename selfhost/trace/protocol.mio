@@ -21,6 +21,10 @@ teisu request_slot = 6;
 teisu gc_next = 7;
 teisu cycle_seq = 8;
 teisu start_tick = 9;
+teisu highest_request = 10;
+teisu last_exit_actor = 11;
+teisu missing_since_actor = 12;
+teisu completed_park_epoch = 13;
 
 teisu observed_ok = 0;
 teisu need_prefix = 1;
@@ -29,7 +33,7 @@ teisu contradiction = 2;
 waza protocol_state(known: bool) -> []int64 {
     kaku initial = -1;
     moshi (known) { initial = 0; }
-    kaesu [initial, -1, initial, initial, initial, initial, initial, initial, -1, -1];
+    kaesu [initial, -1, initial, initial, initial, initial, initial, initial, -1, -1, 0, -1, 0, 0];
 }
 
 waza observed_open(state: []int64) -> bool {
@@ -39,16 +43,15 @@ waza observed_open(state: []int64) -> bool {
 
 waza pair_transition(state: []int64, field: int64, token: int64, opening: bool) -> int64 {
     kaku before = state[field];
-    state[field] = 0;
+    moshi (token <= 0) { kaesu contradiction; }
     moshi (opening) {
-        state[field] = token;
-        moshi (token <= 0) { state[field] = -1; kaesu contradiction; }
         moshi (before > 0) { kaesu contradiction; }
+        state[field] = token;
         kaesu observed_ok;
     }
-    moshi (token <= 0) { kaesu contradiction; }
+    moshi (before >= 0 && before != token) { kaesu contradiction; }
+    state[field] = 0;
     moshi (before < 0) { kaesu need_prefix; }
-    moshi (before != token) { kaesu contradiction; }
     kaesu observed_ok;
 }
 
@@ -66,26 +69,36 @@ waza worker_lifetime(state: []int64, slot: int64, event: Event) -> int64 {
         moshi (event.kind == mttd.thread_create || event.kind == mttd.thread_exit) { kaesu contradiction; }
         kaesu observed_ok;
     }
+    // A hole can hide a later generation. It cannot resurrect an older one.
+    moshi (event.actor < actor || event.actor <= state[last_exit_actor]) { kaesu contradiction; }
+    moshi (actor >= 0 && event.actor > actor) {
+        // Each crossed generation requires EXIT and CREATE. An observed
+        // endpoint supplies its own row. Divide handles before doubling.
+        kaku required = (event.actor / 256 - actor / 256) * 2;
+        moshi (state[last_exit_actor] == actor) { required = required - 1; }
+        moshi (event.kind == mttd.thread_create) { required = required - 1; }
+        moshi (required > state[missing_since_actor]) { kaesu contradiction; }
+    }
     moshi (event.kind == mttd.thread_create) {
-        kaku bad = life == 1;
+        moshi (life == 1 || actor == event.actor) { kaesu contradiction; }
         moshi (life == 0) {
-            moshi (actor < 0) { bad = event.actor != slot; }
-            sore { bad = event.actor / 256 != actor / 256 + 1; }
+            moshi ((actor < 0 && event.actor != slot) ||
+                (actor >= 0 && event.actor / 256 != actor / 256 + 1)) { kaesu contradiction; }
         }
         clear_protocols(state);
         state[life_slot] = 1; state[actor_slot] = event.actor;
-        moshi (bad) { kaesu contradiction; }
+        moshi (life < 0 && actor >= 0) { kaesu need_prefix; }
         kaesu observed_ok;
     }
+    // A stale or premature EXIT cannot close the lifetime of a different actor.
+    moshi (life == 0 || (life == 1 && actor != event.actor)) { kaesu contradiction; }
     kaku verdict = observed_ok;
-    moshi (life == 0 || (life == 1 && actor != event.actor)) { verdict = contradiction; }
     moshi (life < 0) { verdict = need_prefix; }
     moshi (event.kind == mttd.thread_exit) {
-        moshi (observed_open(state)) { verdict = contradiction; }
+        moshi (observed_open(state)) { kaesu contradiction; }
         clear_protocols(state);
         state[life_slot] = 0; state[actor_slot] = event.actor;
-    } sore {
-        moshi (life < 0) { state[life_slot] = 1; state[actor_slot] = event.actor; }
+        state[last_exit_actor] = event.actor;
     }
     kaesu verdict;
 }
@@ -97,7 +110,20 @@ waza elapsed_ticks(total: int64, start: int64, end: int64) -> int64 {
     kaesu total + duration;
 }
 
-waza gc_transition(state: []int64, event: Event, first: int64, workers: bool, ticks: []int64) -> int64 {
+// Rows are sorted by producer sequence. Missing sequences may contain a start.
+waza retained_wrong_start(rows: []Event, event: Event) -> bool {
+    kaku lo = 0;
+    kaku hi = len(rows);
+    aida (lo < hi) {
+        kaku mid = lo + (hi - lo) / 2;
+        moshi (rows[mid].seq < event.context) { lo = mid + 1; }
+        sore { hi = mid; }
+    }
+    kaesu lo < len(rows) && rows[lo].seq == event.context &&
+        (rows[lo].kind != mttd.gc_start || rows[lo].actor != event.actor);
+}
+
+waza gc_transition(state: []int64, event: Event, first: int64, workers: bool, ticks: []int64, rows: []Event) -> int64 {
     kaku before = state[gc_next];
     kaku verdict = observed_ok;
     moshi (workers) {
@@ -122,7 +148,8 @@ waza gc_transition(state: []int64, event: Event, first: int64, workers: bool, ti
         moshi (before == mttd.allocator_reclaim && event.kind == mttd.gc_end) { expected = hai; }
         moshi (!expected || state[cycle_seq] != event.context) { verdict = contradiction; }
     }
-    moshi (event.context <= 0 || event.context >= event.seq) { verdict = contradiction; }
+    moshi (event.context <= 0 || event.context >= event.seq ||
+        (state[start_tick] < 0 && retained_wrong_start(rows, event))) { verdict = contradiction; }
     moshi (verdict == contradiction) { state[start_tick] = -1; }
     // An incorrect context in one phase does not change the observed GC_START.
     moshi (before <= 0) { state[cycle_seq] = event.context; }
@@ -141,30 +168,42 @@ waza gc_transition(state: []int64, event: Event, first: int64, workers: bool, ti
     kaesu verdict;
 }
 
-waza local_transition(state: []int64, event: Event, first: int64, workers: bool, ticks: []int64) -> int64 {
+waza local_transition(state: []int64, event: Event, first: int64, workers: bool, ticks: []int64, rows: []Event) -> int64 {
     kaku kind = event.kind;
     moshi ((kind >= mttd.gc_start && kind <= mttd.gc_sweep_end) || kind == mttd.allocator_reclaim) {
-        kaesu gc_transition(state, event, first, workers, ticks);
+        kaesu gc_transition(state, event, first, workers, ticks, rows);
     }
     moshi (kind == mttd.safepoint_request) {
         // The runtime can abandon a request before the world stops.
+        moshi (event.context <= state[highest_request] || state[epoch_slot] > 0) { kaesu contradiction; }
+        state[highest_request] = event.context;
         state[request_slot] = event.context;
-        moshi (event.context <= 0 || state[epoch_slot] > 0) { kaesu contradiction; }
     }
     moshi (kind == mttd.epoch_enter || kind == mttd.epoch_exit) {
         kaku opening = kind == mttd.epoch_enter;
         kaku request = state[request_slot];
-        state[request_slot] = 0;
-        kaku verdict = pair_transition(state, epoch_slot, event.context, opening);
         moshi (opening && request >= 0 && request != event.context) { kaesu contradiction; }
         moshi (!opening && state[gc_next] > 0) { kaesu contradiction; }
+        kaku verdict = pair_transition(state, epoch_slot, event.context, opening);
+        moshi (verdict == contradiction) { kaesu contradiction; }
+        state[request_slot] = 0;
         moshi (opening && request < 0 && verdict == observed_ok) { kaesu need_prefix; }
         kaesu verdict;
     }
     moshi (kind == mttd.safepoint_enter || kind == mttd.safepoint_exit) {
         // The EXIT names the first acknowledged epoch even after another
         // collection has stopped and resumed while this thread was parked.
-        kaesu pair_transition(state, ack_slot, event.context, kind == mttd.safepoint_enter);
+        // A producer cannot park for its own request or an earlier registry epoch.
+        moshi (event.context <= state[highest_request]) { kaesu contradiction; }
+        kaku opening = kind == mttd.safepoint_enter;
+        // The owner and epoch are separate loads. A repeated initial epoch
+        // is possible during owner handoff, but its value cannot decrease.
+        moshi (opening && event.context < state[completed_park_epoch]) { kaesu contradiction; }
+        kaku verdict = pair_transition(state, ack_slot, event.context, opening);
+        moshi (!opening && verdict == observed_ok && event.context > state[completed_park_epoch]) {
+            state[completed_park_epoch] = event.context;
+        }
+        kaesu verdict;
     }
     moshi (kind == mttd.thread_park || kind == mttd.thread_unpark) {
         kaesu pair_transition(state, park_slot, 1, kind == mttd.thread_park);
@@ -190,12 +229,31 @@ koukai waza check_window(window: Window, slot: int64, workers: bool, complete: b
     kaku i = 0;
     aida (i < len(window.events)) {
         kaku e = window.events[i];
-        moshi (e.seq != next) { state = protocol_state(iie); first = e.seq; }
+        moshi (e.seq != next) {
+            kaku previous = state;
+            state = protocol_state(iie);
+            state[actor_slot] = previous[actor_slot];
+            state[last_exit_actor] = previous[last_exit_actor];
+            state[highest_request] = previous[highest_request];
+            state[completed_park_epoch] = previous[completed_park_epoch];
+            state[missing_since_actor] = previous[missing_since_actor] + (e.seq - next);
+            first = e.seq;
+        }
         next = e.seq + 1;
-        kaku verdict = worker_lifetime(state, slot, e);
-        moshi (verdict != contradiction) {
-            kaku phase = local_transition(state, e, first, workers, ticks);
-            moshi (phase > verdict) { verdict = phase; }
+        kaku verdict = contradiction;
+        // The safepoint wait loop emits only its matching EXIT before returning.
+        moshi (state[ack_slot] <= 0 || e.kind == mttd.safepoint_exit) {
+            verdict = worker_lifetime(state, slot, e);
+            moshi (verdict != contradiction) {
+                kaku phase = local_transition(state, e, first, workers, ticks, window.events);
+                moshi (phase > verdict) { verdict = phase; }
+            }
+        }
+        moshi (slot != 0 && verdict != contradiction) {
+            moshi (state[life_slot] < 0) {
+                state[life_slot] = 1; state[actor_slot] = e.actor;
+            }
+            state[missing_since_actor] = 0;
         }
         moshi (verdict == contradiction) {
             array.push(confirmed, e);
