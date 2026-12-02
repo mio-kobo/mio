@@ -20,7 +20,59 @@ koukai kata Recording { path: string; runtime: string; init_message: string; }
 
 koukai kata RecordingDiagnostics { sequence_limit: string; sync_failed: string; }
 
-kata RecordingImage { config: Recording; diagnostics: RecordingDiagnostics; }
+kata ClassRecording { bytes: []uint8; shape: mttd.V2Header; }
+kata RecordingImage { config: Recording; diagnostics: RecordingDiagnostics; classes: ClassRecording?; }
+koukai kata ClassRecordingOptions { capacities: []int64; budget: int64; }
+
+teisu trace_vm_page = 16384;
+teisu trace_writer_stack = 65536;
+// Include the requested writer stack, its guard, pthread storage and page rounding.
+teisu trace_writer_reservation = 131072;
+
+koukai waza class_recording_layout(workers: bool, persisted: bool) -> RecordingLayout {
+    moshi (workers || !persisted) { kaesu recording_layout(workers, persisted); }
+    kaesu RecordingLayout { imports: ["_pthread_create", "_pthread_attr_init",
+        "_pthread_attr_setstacksize", "_pthread_attr_destroy"], runtime_words: trace_runtime_words };
+}
+
+waza trace_rounded(bytes: int64) -> int64 {
+    kaesu ((bytes + trace_vm_page - 1) / trace_vm_page) * trace_vm_page;
+}
+
+// The geometry has already been checked by the header codec. Account for the
+// mapping, private words, per-context bindings and the maximum active hook frames.
+waza class_recording_bytes(shape: mttd.V2Header, persisted: bool) -> int64 {
+    kaku controls = trace_runtime_words * 8;
+    moshi (shape.producers > 1) { controls = controls + 8 + shape.producers * 16; }
+    sore { moshi (persisted) { controls = controls + 4 * 8; } }
+    kaku total = trace_rounded(shape.total) + trace_rounded(controls) + shape.producers * 128;
+    moshi (persisted) { total = total + trace_writer_reservation; }
+    kaesu total;
+}
+
+koukai waza compile_class_recorded(file: mochi.File, capacity: int64, gc_stress: bool, observation: bool,
+    start: int64, join: int64, recording: Recording, diagnostics: RecordingDiagnostics,
+    options: ClassRecordingOptions) -> LowerResult {
+    kaku producers = 1;
+    kaku bindings: []int64 = [];
+    moshi (start != -1 || join != -1) { producers = worker_slots + 1; bindings = [start, join, -1, -1]; }
+    kaku flags = 0;
+    moshi (gc_stress) { flags = 1; }
+    moshi (observation) { flags = flags + 2; }
+    kaku config = mttd.V2Config { producers: producers, budget: options.budget, capacities: options.capacities,
+        flags: flags, tick_hz: 1, runtime: recording.runtime, build: "pure Mio Native AOT", sealed: iie };
+    kaku encoded = mttd.encode_v2_header(config);
+    moshi (encoded.error != mttd.header_ok) { kaesu failed(LowerError.InvalidOperand(1)); }
+    kaku shape = mttd.decode_v2_header(encoded.data, len(encoded.data)).header;
+    moshi (shape == mu) { kaesu failed(LowerError.InvalidOperand(1)); }
+    moshi (class_recording_bytes(shape, recording.path != "") > options.budget) {
+        kaesu failed(LowerError.InvalidOperand(1));
+    }
+    kaku classes = ClassRecording { bytes: encoded.data, shape: shape };
+    kaku image = RecordingImage { config: recording, diagnostics: diagnostics, classes: classes };
+    kaesu compile_worker_recording(file, gc_stress, capacity, observation, iie, len(bindings) != 0,
+        bindings, iie, 32768, iie, iie, 3, hai, 0, iie, image);
+}
 
 // The three diagnostics occupy consecutive ranges in the read-only image.
 kata RecordingTextOffsets { init: int64; limit: int64; sync: int64; end: int64; }
@@ -58,7 +110,7 @@ koukai waza compile_recorded(file: mochi.File, capacity: int64, gc_stress: bool,
 
 koukai waza compile_recorded_with_diagnostics(file: mochi.File, capacity: int64, gc_stress: bool, observation: bool,
     start: int64, join: int64, recording: Recording, diagnostics: RecordingDiagnostics) -> LowerResult {
-    kaku image = RecordingImage { config: recording, diagnostics: diagnostics };
+    kaku image = RecordingImage { config: recording, diagnostics: diagnostics, classes: mu };
     kaku bindings: []int64 = [];
     moshi (start != -1 || join != -1) { bindings = [start, join, -1, -1]; }
     kaesu compile_worker_recording(file, gc_stress, capacity, observation, iie, len(bindings) != 0,
@@ -89,16 +141,19 @@ waza emit_recording_image_data(code: arm64.Assembler, patches: []macho.AddressPa
     kaku rings = 1;
     moshi (worker_roots_enabled(code)) { rings = worker_slots + 1; }
     kaku header_offset = len(constants);
-    array.append_all(constants, mttd.header(rings, recording.runtime, gc_stress, observation));
+    kaku classes = image.classes;
+    moshi (classes == mu) { array.append_all(constants, mttd.header(rings, recording.runtime, gc_stress, observation)); }
+    sore { array.append_all(constants, classes.bytes); }
     kaku path_offset = len(constants);
     array.append_all(constants, string.to_bytes(recording.path));
     array.push(constants, uint8(0));
     kaku messages = append_recording_messages(constants, recording.init_message, image.diagnostics);
     kaku persisted = recording.path != "";
     kaku layout = recording_layout(worker_roots_enabled(code), persisted);
+    moshi (classes != mu) { layout = class_recording_layout(worker_roots_enabled(code), persisted); }
     kaku trace_word = data_words + len(layout.imports);
     moshi (worker_roots_enabled(code)) { trace_word = trace_word + worker_root_words; }
-    emit_trace_runtime(code, patches, trace_word, header_offset, path_offset, messages, persisted, data_words);
+    emit_trace_runtime(code, patches, trace_word, header_offset, path_offset, messages, persisted, data_words, classes);
 }
 
 waza trace_enabled(code: arm64.Assembler) -> bool {
@@ -117,6 +172,12 @@ waza trace_event(code: arm64.Assembler, kind: int64, payload: int64, context: in
 waza trace_event_from(code: arm64.Assembler, kind: int64, payload: int64, context: int64,
     detail: int64, saved_ctx: int64) -> unit {
     moshi (!trace_enabled(code)) { kaesu; }
+    kaku target = "trace_record";
+    moshi (arm64.assembler_label_word(code, "trace_v2_enabled") >= 0) {
+        kaku id = mttd.class_for_kind(kind);
+        moshi (id == 0) { kaesu; }
+        target = trace_v2_entry(id);
+    }
     emit(code, arm64.sub_imm_x(31, 31, 112, iie));
     kaku r = 9;
     aida (r < 17) {
@@ -137,7 +198,7 @@ waza trace_event_from(code: arm64.Assembler, kind: int64, payload: int64, contex
         sore { move_x(code, 13, 26); }
     }
     emit(code, arm64.movz_x(9, kind, 0));
-    arm64.assembler_bl(code, "trace_record");
+    arm64.assembler_bl(code, target);
     emit(code, arm64.ldp_x(17, 30, 31, 64));
     r = 9;
     aida (r < 17) {
@@ -156,9 +217,14 @@ waza trace_image_address(code: arm64.Assembler, patches: []macho.AddressPatch, t
 }
 
 waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, data_word: int64,
-    header_offset: int64, path_offset: int64, messages: RecordingTextOffsets, persisted: bool, writer_import_word: int64) -> unit {
+    header_offset: int64, path_offset: int64, messages: RecordingTextOffsets, persisted: bool, writer_import_word: int64, classes: ClassRecording?) -> unit {
+    kaku shape: mttd.V2Header? = mu;
+    moshi (classes != mu) { shape = classes.shape; }
     kaku bytes = mttd.file_bytes(1);
     moshi (worker_roots_enabled(code)) { bytes = mttd.file_bytes(worker_slots + 1); }
+    kaku header_bytes = mttd.header_bytes;
+    kaku covered = 112;
+    moshi (shape != mu) { bytes = shape.total; header_bytes = mttd.v2_header_bytes; covered = header_bytes; }
     moshi (persisted) { emit_trace_writer(code, patches, data_word, bytes); }
     // Startup is the only place that opens, reserves and wires the mapping.
     // A diagnostic initialization failure exits before executing user code.
@@ -214,7 +280,7 @@ waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, da
     emit(code, arm64.ldr_x(0, 9, 0));
     trace_image_address(code, patches, macho.const_target(), header_offset, 1);
     kaku offset = 0;
-    aida (offset < 112) {
+    aida (offset < covered) {
         emit(code, arm64.ldp_x(9, 10, 1, offset));
         emit(code, arm64.stp_x(9, 10, 0, offset));
         offset = offset + 16;
@@ -222,9 +288,13 @@ waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, da
     observation_word(code, 3577470985); // MRS x9, CNTFRQ_EL0
     emit(code, arm64.str_x(9, 0, 48));
     move_x(code, 14, 0);
-    emit_trace_checksum(code, 112);
+    moshi (shape != mu) { emit(code, arm64.str_x(31, 0, 112)); }
+    emit_trace_checksum(code, covered);
     emit(code, arm64.str_x(16, 0, 112));
-    moshi (persisted) {
+    moshi (persisted && shape != mu) {
+        emit_class_writer_start(code, patches, writer_import_word);
+    }
+    moshi (persisted && shape == mu) {
         // The writer is outside the Mio registry. It never reads a root or
         // stores into the trace; it asks the kernel to sync dirty pages.
         move_x(code, 3, 0);
@@ -283,20 +353,53 @@ waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, da
     wr_num(code, 10, mttd.completed);
     emit(code, arm64.stlr_x(10, 9));
     moshi (persisted) {
-        emit_trace_sync(code, patches, data_word, mttd.header_bytes);
+        emit_trace_sync(code, patches, data_word, header_bytes);
         arm64.assembler_b_cond(code, 3, "trace_finish_return");
         attached_data_address(code, patches, data_word, 9);
         emit(code, arm64.ldr_x(9, 9, 0));
         emit(code, arm64.add_imm_x(9, 9, trace_done_offset, iie));
         emit(code, arm64.stlr_x(31, 9));
-        emit_trace_sync(code, patches, data_word, mttd.header_bytes);
+        emit_trace_sync(code, patches, data_word, header_bytes);
         arm64.assembler_b(code, "trace_sync_error");
     }
     arm64.assembler_label(code, "trace_finish_return");
     emit(code, arm64.ret());
 
-    emit_trace_record(code, patches, data_word);
-    moshi (worker_roots_enabled(code)) { emit_trace_threads(code, patches, data_word, writer_import_word); }
+    moshi (classes == mu) { emit_trace_record(code, patches, data_word); }
+    sore { emit_trace_record_v2(code, patches, data_word, classes.bytes); }
+    moshi (worker_roots_enabled(code)) { emit_trace_threads(code, patches, data_word, writer_import_word, shape); }
+}
+
+// LP64 Darwin pthread_attr_t occupies 64 bytes. The writer never enters Mio code.
+waza trace_import_call(code: arm64.Assembler, patches: []macho.AddressPatch, word: int64) -> unit {
+    attached_data_address(code, patches, word, 16);
+    emit(code, arm64.ldr_x(16, 16, 0));
+    emit(code, arm64.blr_x(16));
+}
+
+waza emit_class_writer_start(code: arm64.Assembler, patches: []macho.AddressPatch, imports: int64) -> unit {
+    kaku attr = imports + 1;
+    moshi (worker_roots_enabled(code)) { attr = imports + 21; }
+    move_x(code, 19, 0); // mapped trace across pthread calls
+    emit(code, arm64.sub_imm_x(31, 31, 80, iie));
+    emit(code, arm64.add_imm_x(0, 31, 16, iie));
+    trace_import_call(code, patches, attr);
+    arm64.assembler_cbnz_x(code, 0, "trace_io_error");
+    emit(code, arm64.add_imm_x(0, 31, 16, iie));
+    wr_num(code, 1, trace_writer_stack);
+    trace_import_call(code, patches, attr + 1);
+    arm64.assembler_cbnz_x(code, 0, "trace_io_error");
+    emit(code, arm64.add_imm_x(0, 31, 0, iie));
+    emit(code, arm64.add_imm_x(1, 31, 16, iie));
+    trace_image_address(code, patches, macho.text_target(), arm64.assembler_label_word(code, "trace_writer") * 4, 2);
+    move_x(code, 3, 19);
+    trace_import_call(code, patches, imports);
+    move_x(code, 20, 0);
+    emit(code, arm64.add_imm_x(0, 31, 16, iie));
+    trace_import_call(code, patches, attr + 2);
+    arm64.assembler_cbnz_x(code, 0, "trace_io_error");
+    arm64.assembler_cbnz_x(code, 20, "trace_io_error");
+    emit(code, arm64.add_imm_x(31, 31, 80, iie));
 }
 
 waza emit_trace_error(code: arm64.Assembler, patches: []macho.AddressPatch, label: string, start: int64, end: int64) -> unit {
@@ -466,7 +569,11 @@ waza emit_trace_checksum(code: arm64.Assembler, bytes: int64) -> unit {
 
 // A worker inherits the context slot only after its predecessor has joined.
 // The sequence belongs to that slot. The logical ID includes its generation.
-waza emit_trace_threads(code: arm64.Assembler, patches: []macho.AddressPatch, data_word: int64, worker_base: int64) -> unit {
+waza emit_trace_threads(code: arm64.Assembler, patches: []macho.AddressPatch, data_word: int64, worker_base: int64,
+    shape: mttd.V2Header?) -> unit {
+    kaku producer_start = mttd.header_bytes;
+    kaku stride = mttd.ring_bytes;
+    moshi (shape != mu) { producer_start = mttd.v2_header_bytes; stride = shape.stride; }
     arm64.assembler_label(code, "trace_main_context");
     wr_ctx(code, patches, worker_base, 26, 0);
     arm64.assembler_label(code, "trace_bind_context");
@@ -474,16 +581,27 @@ waza emit_trace_threads(code: arm64.Assembler, patches: []macho.AddressPatch, da
     emit(code, arm64.sub_x(10, 26, 9));
     wr_num(code, 9, wr_stride);
     emit(code, arm64.udiv_x(10, 10, 9));
-    wr_num(code, 9, mttd.ring_bytes);
+    wr_num(code, 9, stride);
     emit(code, arm64.mul_x(11, 10, 9));
     attached_data_address(code, patches, data_word, 9);
     emit(code, arm64.ldr_x(9, 9, 0));
-    emit(code, arm64.add_imm_x(9, 9, mttd.header_bytes, iie));
+    emit(code, arm64.add_imm_x(9, 9, producer_start, iie));
     emit(code, arm64.add_x(11, 9, 11));
     wr_addr(code, 9, 26, wr_generation);
     emit(code, arm64.ldr_x(9, 9, 0));
+    moshi (shape != mu) {
+        // Check before packing to keep a high generation from aliasing an old actor.
+        emit(code, arm64.lsr_x(12, 9, 52));
+        arm64.assembler_cbnz_x(code, 12, "trace_v2_invalid_generation");
+    }
     emit(code, arm64.lsl_x(9, 9, 8));
     emit(code, arm64.add_x(10, 10, 9));
+    moshi (shape != mu) {
+        arm64.assembler_b(code, "trace_v2_bound_actor");
+        arm64.assembler_label(code, "trace_v2_invalid_generation");
+        emit(code, arm64.movn_x(10, 0, 0));
+        arm64.assembler_label(code, "trace_v2_bound_actor");
+    }
     wr_addr(code, 9, 26, wr_trace_ring);
     emit(code, arm64.stp_x(11, 10, 9, 0));
     emit(code, arm64.ret());
@@ -511,5 +629,6 @@ waza emit_trace_threads(code: arm64.Assembler, patches: []macho.AddressPatch, da
     move_x(code, 11, 2);
     emit(code, arm64.movz_x(10, 0, 0));
     emit(code, arm64.movz_x(12, 0, 0));
-    arm64.assembler_b(code, "trace_record");
+    moshi (shape != mu) { emit_trace_v2_protocol_dispatch(code); }
+    sore { arm64.assembler_b(code, "trace_record"); }
 }

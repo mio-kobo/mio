@@ -1752,7 +1752,7 @@ def follower(args, target):
                      "" if same else "the Linux cross build (A) differs from this host's native build (B)")
         smoke(report, cli, target, work)
         if target == "darwin-arm64":
-            for suite in ("core", "publication", "writer", "seal", "handoff", "gc", "threads", "header", "geometry", "reader", "records", "classes", "class-bounds", "producer", "class-checks", "checks", "inspect", "inspect-v2", "listing-v2", "build", "options"):
+            for suite in ("core", "priority", "publication", "writer", "seal", "handoff", "gc", "threads", "header", "geometry", "reader", "records", "classes", "class-bounds", "producer", "class-checks", "checks", "inspect", "inspect-v2", "listing-v2", "build", "options"):
                 flight_recorder_check(report, cli, suite)
             flight_recorder_check(report, cli)
             darwin_profile(report, cli, work)
