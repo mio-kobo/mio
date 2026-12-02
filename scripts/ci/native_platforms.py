@@ -1743,6 +1743,13 @@ def follower(args, target):
                      "" if same else "the Linux cross build (A) differs from this host's native build (B)")
         smoke(report, cli, target, work)
         if target == "darwin-arm64":
+            code, out, err, seconds = run(
+                report, "flight-recorder-core",
+                [sys.executable, ROOT / "tests/runtime-flight-recorder/core/verify.py", "--mio", cli],
+                timeout=180,
+            )
+            report.check("flight-recorder-core", "PASS" if code == 0 else "FAIL", "native",
+                         brief(err or out), seconds=round(seconds, 1))
             darwin_profile(report, cli, work)
             darwin_worker_baseline(report, cli, work / "worker-baseline")
             darwin_thread_core(report, cli, work / "thread-core")
