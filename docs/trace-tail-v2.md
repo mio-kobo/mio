@@ -2,6 +2,24 @@
 
 The `kiso/encoding/mttd` package encodes and decodes the 320-byte `MIOTTD02` header. A producer owns four circular event buffers. Separate capacities let a program retain critical events when allocation or lock traffic is high. The native recording commands currently produce [V1 files](runtime-flight-recorder.md).
 
+## Inspect a V2 file
+
+Run the ordinary trace commands on a V2 file with either native reader.
+
+```sh
+mio trace inspect sample.mttd
+mio trace stats sample.mttd
+mio trace gc sample.mttd
+mio trace scheduler sample.mttd
+mio trace check sample.mttd
+```
+
+Each summary reports `format_version=2`, the mapped file and configured budget in bytes, and the producer stride. The `class.critical.*`, `class.alloc.*`, `class.lock.*` and `class.wait.*` fields give each class's capacity per producer and its observed history across slots. A first or last tick of −1 indicates an empty class. The total `events` counts merged, unambiguous rows. A duplicate producer ordinal can leave individually valid rows in two class counts.
+
+GC and scheduler listings are grouped by physical slot and ordered by producer sequence within the slot. Each row includes `class_seq`, `producer_seq`, hardware ticks, actor, payload and site ID. A confirmed transition in check output also includes the numeric event kind. Clock values from different slots do not establish execution order.
+
+A sealed stream with valid metadata can report `history=lossy` and exit successfully when it has overwritten or filtered events. An incomplete or corrupt file returns status 1. A confirmed protocol violation also makes `check` return 1. The other commands report the data available for inspection. Invalid command usage returns 2.
+
 ## Header layout
 
 Integers occupy eight bytes in little-endian order. Integer values with bit 63 set are invalid. Fixed-width text contains nonempty printable ASCII followed by zero padding up to the field width. A full-width string needs no terminator.
