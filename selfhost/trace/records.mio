@@ -1,0 +1,91 @@
+yobu "kiso/array";
+yobu "kiso/encoding/mttd";
+
+koukai kata Event {
+    seq: int64;
+    ticks: int64;
+    actor: int64;
+    kind: int64;
+    value: int64;
+    context: int64;
+    detail: int64;
+}
+
+// events contains only validated rows, in logical sequence order. A gap in
+// that sequence breaks any protocol inference that depends on adjacent rows.
+koukai kata Window {
+    first: int64;
+    head: int64;
+    dropped: int64;
+    missing: int64;
+    invalid: int64;
+    absent: bool;
+    events: []Event;
+}
+
+waza empty_window(absent: bool, invalid: int64) -> Window {
+    kaesu Window {first: 1, head: 0, dropped: 0, missing: 0,
+        invalid: invalid, absent: absent, events: []};
+}
+
+waza decode_event(data: []uint8, at: int64, seq: int64, slot: int64, last_tick: int64) -> Event? {
+    moshi (mttd.word(data, at) != seq || mttd.word(data, at + 56) != mttd.checksum(data, at, 56)) {
+        kaesu mu;
+    }
+    kaku ticks = mttd.word(data, at + 8);
+    kaku actor = mttd.word(data, at + 16);
+    kaku kind = mttd.word(data, at + 24);
+    kaku value = mttd.word(data, at + 32);
+    kaku context = mttd.word(data, at + 40);
+    kaku detail = mttd.word(data, at + 48);
+    moshi (ticks < 0 || ticks < last_tick || actor < 0 || (slot == 0 && actor != 0) ||
+        actor - (actor / 256) * 256 != slot || kind < mttd.process_start || kind > mttd.out_of_memory ||
+        value < 0 || context < 0 || detail < 0) { kaesu mu; }
+    kaesu Event {seq: seq, ticks: ticks, actor: actor, kind: kind, value: value, context: context, detail: detail};
+}
+
+koukai waza read_ring(input: Input, slot: int64) -> Window {
+    kaku header = input.header;
+    moshi (header == mu) { kaesu empty_window(iie, 1); }
+    moshi ((header.rings != 1 && header.rings != mttd.max_rings) || slot < 0 || slot >= header.rings ||
+        len(input.data) != mttd.file_bytes(header.rings) || input.size < mttd.header_bytes ||
+        input.size > len(input.data)) { kaesu empty_window(iie, 1); }
+    kaku base = mttd.header_bytes + slot * mttd.ring_bytes;
+    kaku rows = base + mttd.ring_header_bytes;
+    moshi (input.size < rows) { kaesu empty_window(hai, 0); }
+    kaku head = mttd.word(input.data, base);
+    moshi (head < 0 || head > mttd.max_sequence) { kaesu empty_window(iie, 1); }
+    kaku first = 1;
+    moshi (head > mttd.capacity) { first = head - mttd.capacity + 1; }
+    kaku events: []Event = [];
+    kaku missing = 0;
+    kaku invalid = 0;
+    kaku last_tick = 0;
+    kaku seq = first;
+    aida (seq <= head) {
+        kaku index = seq - 1;
+        kaku at = rows + (index - (index / mttd.capacity) * mttd.capacity) * mttd.record_bytes;
+        moshi (input.size < at + mttd.record_bytes) { missing = missing + 1; }
+        sore {
+            // An interrupted producer may have started to overwrite its oldest
+            // slot without publishing the next high-water sequence.
+            moshi (!header.sealed && seq == first && head >= mttd.capacity && mttd.word(input.data, at) == head + 1) {
+                missing = missing + 1;
+            } sore {
+                kaku event = decode_event(input.data, at, seq, slot, last_tick);
+                moshi (event == mu) { invalid = invalid + 1; }
+                sore { array.push(events, event); last_tick = event.ticks; }
+            }
+        }
+        seq = seq + 1;
+    }
+    moshi (header.sealed && input.size == len(input.data) && head < mttd.capacity) {
+        kaku at = rows + head * mttd.record_bytes;
+        aida (at < base + mttd.ring_bytes) {
+            moshi (input.data[at] != uint8(0)) { invalid = invalid + 1; nukeru; }
+            at = at + 1;
+        }
+    }
+    kaesu Window {first: first, head: head, dropped: first - 1, missing: missing,
+        invalid: invalid, absent: iie, events: events};
+}
