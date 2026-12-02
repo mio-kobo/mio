@@ -3,6 +3,8 @@
 Status: **in force for Mio-2.1 native targets** (darwin-arm64, linux-amd64, windows-amd64). Machine-checked by
 `bunko/kiso/runtime/abi` (declared profiles) and `tests/runtime-abi` (behaviour on every target).
 
+Recorded Darwin ARM64 executables use a separate [Runtime Flight Recorder trace format](runtime-flight-recorder.md).
+
 ## 1. Versions and what they name
 
 | name | what it versions | where |

@@ -1,0 +1,376 @@
+yobu "kiso/array";
+yobu "kiso/convert";
+yobu "kiso/encoding/mttd";
+yobu "kiso/fs";
+yobu "kiso/string";
+yobu "selfhost/i18n";
+
+kata TraceInput { data: []uint8; size: int64; error_key: string; status: string; }
+// The native compiler treats record fields as immutable. These slots hold
+// mutable, per-stream state for the five observed protocols.
+teisu check_gc = 0;
+teisu check_cycle = 1;
+teisu check_epoch = 2;
+teisu check_parked = 3;
+teisu check_safepoint = 4;
+teisu check_thread = 5;
+teisu check_life = 6;
+teisu check_known = 7;
+teisu check_request = 8;
+teisu check_lock = 9;
+teisu check_slots = 10;
+teisu observed_ok = 0;
+teisu observed_violation = 1;
+teisu observed_incomplete = 2;
+
+waza trace_command(args: []string, language: string) -> int64 {
+    moshi (len(args) != 4) {
+        show_help(language, "trace");
+        kaesu 2;
+    }
+    kaku mode = args[2];
+    moshi (mode != "inspect" && mode != "stats" && mode != "gc" && mode != "scheduler" && mode != "check") {
+        show_help(language, "trace");
+        kaesu 2;
+    }
+    kaku input = trace_read(args[3]);
+    moshi (input.error_key != "") {
+        moshi (input.status != "") { chant(input.status); }
+        chant(error_message("E_TRACE", input.error_key, ""));
+        kaesu 1;
+    }
+    kaku out = string.new_builder();
+    kaku data = input.data;
+    kaku rings = mttd.word(data, 24);
+    kaku sealed = mttd.word(data, 120) == mttd.completed;
+    kaku truncated = input.size != len(data);
+    kaku complete = sealed && !truncated;
+    kaku names = mttd.names();
+    kaku counts = array.make[int64](len(names), 0);
+    kaku events = 0; kaku dropped = 0; kaku missing = 0; kaku bad = 0;
+    kaku confirmed = 0; kaku possible = 0; kaku insufficient = 0;
+    kaku gc_ticks = 0;
+    kaku requests: []int64 = []; kaku acknowledgements: []int64 = [];
+    kaku outside_epoch_range = 0;
+    moshi (mode == "check" && rings > 1) {
+        requests = array.make[int64](rings * mttd.capacity + 1, 0);
+        acknowledgements = array.make[int64](len(requests), 0);
+    }
+    kaku stream = 0;
+    aida (stream < rings) {
+        kaku base = mttd.header_bytes + stream * mttd.ring_bytes;
+        moshi (base + mttd.ring_header_bytes > input.size) { nukeru; }
+        kaku head = mttd.word(data, base);
+        moshi (head < 0 || head > mttd.max_sequence) { bad = bad + 1; stream = stream + 1; tsuzuku; }
+        kaku first = 1;
+        moshi (head > mttd.capacity) { first = head - mttd.capacity + 1; dropped = dropped + first - 1; }
+        kaku checks = array.make[int64](check_slots, 0);
+        moshi (complete && first == 1) { checks[check_known] = 1; }
+        // A producer commits its high-water sequence after the record. Inspect
+        // the expected window in sequence order, including slots after wrap.
+        kaku previous_ticks = 0; kaku start_ticks = 0;
+        kaku seq = first;
+        aida (seq <= head) {
+            kaku index = seq - 1;
+            kaku at = base + mttd.ring_header_bytes + (index - (index / mttd.capacity) * mttd.capacity) * mttd.record_bytes;
+            moshi (at + mttd.record_bytes > input.size) {
+                missing = missing + 1;
+                trace_gap(checks);
+                seq = seq + 1; tsuzuku;
+            }
+            kaku found = mttd.word(data, at); kaku tick = mttd.word(data, at + 8);
+            kaku thread_id = mttd.word(data, at + 16); kaku kind = mttd.word(data, at + 24);
+            kaku payload = mttd.word(data, at + 32); kaku context = mttd.word(data, at + 40);
+            kaku detail = mttd.word(data, at + 48);
+            moshi (found != seq || tick < previous_ticks || thread_id < 0 ||
+                thread_id - (thread_id / 256) * 256 != stream || kind <= 0 || kind >= len(names) ||
+                payload < 0 || context < 0 || detail < 0 ||
+                mttd.word(data, at + 56) != mttd.checksum(data, at, 56)) {
+                bad = bad + 1;
+                trace_gap(checks);
+                start_ticks = 0;
+                seq = seq + 1; tsuzuku;
+            }
+            previous_ticks = tick;
+            counts[kind] = counts[kind] + 1;
+            events = events + 1;
+            moshi (kind == mttd.gc_start) { start_ticks = tick; }
+            moshi (kind == mttd.gc_end && start_ticks != 0 && checks[check_cycle] == context) {
+                gc_ticks = gc_ticks + tick - start_ticks; start_ticks = 0;
+            }
+            moshi (len(requests) > 0 && (kind == mttd.safepoint_request || kind == mttd.safepoint_enter)) {
+                moshi (context == 0 || context >= len(requests)) { outside_epoch_range = outside_epoch_range + 1; }
+                sore { moshi (kind == mttd.safepoint_request) { requests[context] = requests[context] + 1; }
+                    sore { acknowledgements[context] = acknowledgements[context] + 1; } }
+            }
+            kaku verdict = trace_check(checks, rings > 1, stream, thread_id, kind, seq, context);
+            moshi (verdict == observed_violation) {
+                confirmed = confirmed + 1;
+                moshi (mode == "check") {
+                    trace_event_line(out, "confirmed_transition", stream, thread_id, seq, tick, kind, context, 0);
+                }
+            }
+            moshi (verdict == observed_incomplete) { insufficient = insufficient + 1; }
+            kaku is_gc = (kind >= mttd.gc_start && kind <= mttd.safepoint_exit) ||
+            (kind >= mttd.allocator_reclaim && kind <= mttd.epoch_exit);
+            kaku is_scheduler = (kind >= mttd.thread_create && kind <= mttd.wake_event) || kind == mttd.lock_acquire || kind == mttd.lock_release;
+            moshi ((mode == "gc" && (is_gc || kind == mttd.allocator_expand || kind == mttd.out_of_memory)) || (mode == "scheduler" && is_scheduler)) {
+                trace_event_line(out, names[kind], stream, thread_id, seq, tick, payload, context, detail);
+            }
+            seq = seq + 1;
+        }
+        // An initialized but unused slot is all zero. On an incomplete image
+        // one producer may have written the next record without committing it.
+        moshi (complete && head < mttd.capacity) {
+            kaku at = base + mttd.ring_header_bytes + head * mttd.record_bytes;
+            kaku end = base + mttd.ring_bytes;
+            aida (at < end) {
+                moshi (data[at] != uint8(0)) { bad = bad + 1; nukeru; }
+                at = at + 1;
+            }
+        }
+        moshi (checks[check_gc] != 0 || checks[check_epoch] != 0 || checks[check_parked] != 0 ||
+            checks[check_safepoint] != 0 || checks[check_lock] != 0 || (stream != 0 && checks[check_life] == 1)) {
+            moshi (checks[check_known] != 0) { confirmed = confirmed + 1; }
+            sore { possible = possible + 1; }
+        }
+        stream = stream + 1;
+    }
+    moshi (complete && (counts[mttd.process_end] != 1 || (dropped == 0 && counts[mttd.process_start] != 1))) {
+        bad = bad + 1;
+    }
+    // Registry epochs start at one and advance once per recorded request.
+    // A missing request is conclusive only when every stream is available.
+    moshi (mode == "check" && complete && dropped == 0 && bad == 0) {
+        confirmed = confirmed + outside_epoch_range;
+        kaku epoch = 1;
+        aida (epoch < len(requests)) {
+            moshi (requests[epoch] > 1 ||
+                ((acknowledgements[epoch] > 0 || epoch <= counts[mttd.safepoint_request]) && requests[epoch] != 1)) {
+                confirmed = confirmed + 1;
+                trace_field(out, "invalid_safepoint_epoch", epoch);
+            }
+            epoch = epoch + 1;
+        }
+    }
+    kaku status = "complete";
+    moshi (!complete) { status = "incomplete"; }
+    moshi (bad > 0 && sealed && !truncated) { status = "corrupt"; }
+    string.write_string(out, string.concat("status=", string.concat(status, "\n")));
+    trace_field(out, "format_version", mttd.version);
+    string.write_string(out, string.concat("runtime=", string.concat(trace_text(data, 72, 16), "\n")));
+    string.write_string(out, string.concat("build=", string.concat(trace_text(data, 88, 24), "\n")));
+    string.write_string(out, "platform=darwin-arm64\n");
+    kaku flags = mttd.word(data, 40);
+    trace_field(out, "gc_stress", flags - (flags / 2) * 2);
+    trace_field(out, "gc_observe", flags / 2);
+    trace_field(out, "rings", rings);
+    trace_field(out, "ring_capacity", mttd.capacity);
+    trace_field(out, "tick_hz", mttd.word(data, 48));
+    trace_field(out, "events", events);
+    trace_field(out, "dropped", dropped);
+    kaku history = "intact";
+    moshi (dropped > 0) { history = "lossy"; }
+    moshi (status != "complete") { history = "partial"; }
+    string.write_string(out, string.concat("history=", string.concat(history, "\n")));
+    trace_field(out, "missing_records", missing);
+    trace_field(out, "invalid_records_or_metadata", bad);
+    trace_field(out, "gc_ticks", gc_ticks);
+    kaku at = 1;
+    aida (mode == "stats" && at < len(names)) { trace_field(out, names[at], counts[at]); at = at + 1; }
+    moshi (mode == "check") {
+        // Missing evidence across the whole recording is distinct from
+        // transitions whose local sequence can actually be checked.
+        moshi (dropped > 0 || !complete || bad > 0) { insufficient = insufficient + 1; }
+        trace_field(out, "confirmed", confirmed);
+        trace_field(out, "possible", possible);
+        trace_field(out, "insufficient", insufficient);
+        string.write_string(out, "coverage=");
+        string.write_string(out, i18n.text(language, i18n.key_trace_coverage));
+        string.write_string(out, "\n");
+    }
+    write_help(string.builder_string(out));
+    moshi (!complete || bad != 0 || (mode == "check" && confirmed > 0)) { kaesu 1; }
+    kaesu 0;
+}
+
+waza trace_read(path: string) -> TraceInput {
+    kaku opened = fs.open_read(path); kaku file = opened.file;
+    moshi (file == mu) { kaesu trace_read_error(i18n.key_err_trace_open, ""); }
+    kaku result = trace_read_open(file);
+    kaku closed = fs.close(file);
+    moshi (closed.error != mu && result.error_key == "") { kaesu trace_read_error(i18n.key_err_trace_close, ""); }
+    kaesu result;
+}
+
+waza trace_read_open(file: fs.File) -> TraceInput {
+    kaku header = array.make[uint8](mttd.header_bytes, uint8(0));
+    kaku got = trace_read_bytes(file, header, 0);
+    moshi (got < 0) { kaesu trace_read_error(i18n.key_err_trace_read_header, ""); }
+    moshi (got < len(header)) { kaesu trace_read_error(i18n.key_err_trace_truncated_header, "status=incomplete"); }
+    moshi (trace_text(header, 0, 8) != "MIOTTD01") { kaesu trace_read_error(i18n.key_err_trace_magic, "status=corrupt"); }
+    moshi (mttd.word(header, 8) != mttd.version) { kaesu trace_read_error(i18n.key_err_trace_version, ""); }
+    kaku rings = mttd.word(header, 24);
+    kaku total = mttd.word(header, 16);
+    kaku status = mttd.word(header, 120);
+    moshi ((rings != 1 && rings != mttd.max_rings) || mttd.word(header, 32) != mttd.capacity ||
+        total != mttd.file_bytes(rings) || mttd.word(header, 40) < 0 || mttd.word(header, 40) > 3 ||
+        mttd.word(header, 48) <= 0 || trace_text(header, 56, 8) != "darwin" || trace_text(header, 64, 8) != "arm64" ||
+        trace_text(header, 72, 16) == "" || trace_text(header, 88, 24) == "" ||
+        mttd.word(header, 112) != mttd.checksum(header, 0, 112) || (status != 0 && status != mttd.completed)) {
+        kaesu trace_read_error(i18n.key_err_trace_header, "status=corrupt");
+    }
+    kaku data = array.make[uint8](total, uint8(0));
+    kaku at = 0;
+    aida (at < len(header)) { data[at] = header[at]; at = at + 1; }
+    got = trace_read_bytes(file, data, at);
+    moshi (got < 0) { kaesu trace_read_error(i18n.key_err_trace_read_records, ""); }
+    moshi (got == total) {
+        kaku extra: []uint8 = [uint8(0)];
+        kaku tail = trace_read_bytes(file, extra, 0);
+        moshi (tail < 0) { kaesu trace_read_error(i18n.key_err_trace_read_end, ""); }
+        moshi (tail != 0) { kaesu trace_read_error(i18n.key_err_trace_trailing, "status=corrupt"); }
+    }
+    kaesu TraceInput { data: data, size: got, error_key: "", status: "" };
+}
+
+waza trace_read_bytes(file: fs.File, data: []uint8, at: int64) -> int64 {
+    kaku offset = at;
+    aida (offset < len(data)) {
+        kaku size = len(data) - offset;
+        moshi (size > 65536) { size = 65536; }
+        kaku chunk = fs.read(file, data, offset, size);
+        moshi (chunk.error != mu || chunk.count < 0 || chunk.count > size) { kaesu -1; }
+        offset = offset + chunk.count;
+        moshi (chunk.eof || chunk.count == 0) { nukeru; }
+    }
+    kaesu offset;
+}
+
+waza trace_read_error(key: string, status: string) -> TraceInput {
+    kaesu TraceInput { data: [], size: 0, error_key: key, status: status };
+}
+
+waza trace_text(data: []uint8, at: int64, width: int64) -> string {
+    kaku limit = at + width; kaku end = at;
+    aida (end < limit && data[end] != uint8(0)) {
+        moshi (data[end] < uint8(32) || data[end] > uint8(126)) { kaesu ""; }
+        end = end + 1;
+    }
+    kaesu slice(data, at, end);
+}
+
+waza trace_field(out: string.StringBuilder, key: string, value: int64) -> unit {
+    string.write_string(out, key);
+    string.write_string(out, "=");
+    string.write_string(out, convert.format_int(value));
+    string.write_string(out, "\n");
+}
+
+waza trace_event_line(out: string.StringBuilder, name: string, stream: int64, id: int64,
+    seq: int64, tick: int64, payload: int64, context: int64, detail: int64) -> unit {
+    string.write_string(out, name);
+    kaku keys = [" stream=", " thread=", " seq=", " ticks=", " value=", " context=", " detail="];
+    kaku values = [stream, id, seq, tick, payload, context, detail];
+    kaku at = 0;
+    aida (at < len(keys)) {
+        string.write_string(out, keys[at]);
+        string.write_string(out, convert.format_int(values[at]));
+        at = at + 1;
+    }
+    string.write_string(out, "\n");
+}
+
+// A hole invalidates local state until a fresh boundary is available.
+waza trace_gap(state: []int64) -> unit {
+    kaku at = 0;
+    aida (at < len(state)) { state[at] = 0; at = at + 1; }
+}
+
+waza trace_check(state: []int64, workers: bool, stream: int64, id: int64, kind: int64, seq: int64, context: int64) -> int64 {
+    moshi (kind >= mttd.gc_start && kind <= mttd.gc_sweep_end) {
+        kaku verdict = trace_check_gc(state, kind, seq, context);
+        moshi (kind == mttd.gc_start && workers &&
+            (state[check_lock] != 0 || (state[check_known] != 0 && state[check_epoch] == 0))) {
+            kaesu observed_violation;
+        }
+        kaesu verdict;
+    }
+    moshi (kind == mttd.safepoint_request) {
+        state[check_request] = context;
+        kaesu observed_ok;
+    }
+    moshi (kind == mttd.epoch_enter || kind == mttd.epoch_exit) {
+        kaku verdict = trace_check_pair(state, check_epoch, context, kind == mttd.epoch_enter);
+        moshi (kind == mttd.epoch_enter && (state[check_known] != 0 || state[check_request] != 0) &&
+            state[check_request] != context) { kaesu observed_violation; }
+        kaesu verdict;
+    }
+    moshi (kind == mttd.safepoint_enter || kind == mttd.safepoint_exit) {
+        kaesu trace_check_pair(state, check_safepoint, context, kind == mttd.safepoint_enter);
+    }
+    moshi (kind == mttd.thread_park || kind == mttd.thread_unpark) {
+        kaesu trace_check_pair(state, check_parked, 1, kind == mttd.thread_park);
+    }
+    moshi (kind == mttd.lock_acquire || kind == mttd.lock_release) {
+        kaesu trace_check_pair(state, check_lock, 1, kind == mttd.lock_acquire);
+    }
+    kaesu trace_check_thread(state, stream, id, kind);
+}
+
+waza trace_check_gc(state: []int64, kind: int64, seq: int64, context: int64) -> int64 {
+    kaku old = state[check_gc];
+    kaku cycle = state[check_cycle];
+    moshi (kind == mttd.gc_start) {
+        state[check_gc] = 1; state[check_cycle] = context;
+        moshi (old != 0 || seq != context) { kaesu observed_violation; }
+        kaesu observed_ok;
+    }
+    kaku next = kind - mttd.gc_mark_start + 2;
+    kaku expected = next - 1;
+    moshi (kind == mttd.gc_end) { next = 0; expected = 5; }
+    state[check_gc] = next;
+    state[check_cycle] = context;
+    moshi (next == 0) { state[check_cycle] = 0; }
+    moshi (cycle == 0 && state[check_known] == 0) { kaesu observed_incomplete; }
+    moshi (cycle != context || old != expected) { kaesu observed_violation; }
+    kaesu observed_ok;
+}
+
+waza trace_check_pair(state: []int64, slot: int64, context: int64, opening: bool) -> int64 {
+    kaku prior = state[slot];
+    moshi (opening) {
+        state[slot] = context;
+        moshi (prior != 0 || context <= 0) { kaesu observed_violation; }
+        kaesu observed_ok;
+    }
+    state[slot] = 0;
+    moshi (prior == 0 && state[check_known] == 0) { kaesu observed_incomplete; }
+    moshi (prior != context || context <= 0) { kaesu observed_violation; }
+    kaesu observed_ok;
+}
+
+waza trace_check_thread(state: []int64, stream: int64, id: int64, kind: int64) -> int64 {
+    kaku life = state[check_life]; kaku thread_id = state[check_thread];
+    moshi (kind == mttd.thread_create) {
+        state[check_thread] = id; state[check_life] = 1;
+        moshi (stream == 0 || life == 1 || (life == 2 && id <= thread_id)) { kaesu observed_violation; }
+        kaesu observed_ok;
+    }
+    moshi (kind == mttd.thread_exit) {
+        state[check_thread] = id; state[check_life] = 2;
+        moshi (stream == 0 || life == 2 || (life == 1 && thread_id != id) ||
+            state[check_epoch] != 0 || state[check_safepoint] != 0 || state[check_parked] != 0 || state[check_gc] != 0 || state[check_lock] != 0) {
+            kaesu observed_violation;
+        }
+        moshi (life == 0) {
+            moshi (state[check_known] != 0) { kaesu observed_violation; }
+            kaesu observed_incomplete;
+        }
+        kaesu observed_ok;
+    }
+    moshi (stream != 0 && (state[check_known] != 0 || life != 0) && (life != 1 || thread_id != id)) {
+        kaesu observed_violation;
+    }
+    kaesu observed_ok;
+}
