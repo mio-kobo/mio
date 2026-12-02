@@ -1746,6 +1746,10 @@ def follower(args, target):
             darwin_profile(report, cli, work)
             darwin_worker_baseline(report, cli, work / "worker-baseline")
             darwin_thread_core(report, cli, work / "thread-core")
+            code, out, err, seconds = run(report, "darwin-flight-recorder-tests",
+                [sys.executable, ROOT / "tests/runtime-flight-recorder/verify.py", "--mio", cli], timeout=420)
+            report.check("darwin-flight-recorder", "PASS" if code == 0 else "FAIL", "native",
+                         "" if code == 0 else (err or out)[-700:], seconds=round(seconds, 1))
             darwin_thread_probe(report, cli, work / "thread-probe")
             darwin_thread_programs(report, cli, work / "thread-programs")
             darwin_thread_epochs(report, cli, work / "thread-epochs")
