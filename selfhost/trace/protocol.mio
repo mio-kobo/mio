@@ -36,9 +36,12 @@ waza protocol_state(known: bool) -> []int64 {
     kaesu [initial, -1, initial, initial, initial, initial, initial, initial, -1, -1, 0, -1, 0, 0];
 }
 
+waza open_critical_protocol(state: []int64) -> bool {
+    kaesu state[park_slot] > 0 || state[ack_slot] > 0 || state[epoch_slot] > 0 || state[gc_next] > 0;
+}
+
 waza observed_open(state: []int64) -> bool {
-    kaesu state[lock_slot] > 0 || state[park_slot] > 0 || state[ack_slot] > 0 ||
-        state[epoch_slot] > 0 || state[gc_next] > 0;
+    kaesu state[lock_slot] > 0 || open_critical_protocol(state);
 }
 
 waza pair_transition(state: []int64, field: int64, token: int64, opening: bool) -> int64 {
@@ -219,11 +222,12 @@ waza local_transition(state: []int64, event: Event, first: int64, workers: bool,
 
 // A wrong EXIT proves a token mismatch. Only another retained EXIT for the
 // original park can establish that the producer stayed parked afterwards.
-waza matching_park_exit(rows: []Event, at: int64, epoch: int64) -> int64 {
+waza matching_park_exit(rows: []Event, at: int64, epoch: int64, critical_from: int64) -> int64 {
     kaku i = at + 1;
     aida (i < len(rows)) {
         kaku e = rows[i];
-        moshi (e.seq != rows[i - 1].seq + 1 || e.actor != rows[at].actor ||
+        kaku next = rows[i - 1].seq + 1;
+        moshi ((e.seq != next && next < critical_from) || e.actor != rows[at].actor ||
             e.kind == mttd.safepoint_enter || e.kind == mttd.thread_create || e.kind == mttd.thread_exit) { nukeru; }
         moshi (e.kind == mttd.safepoint_exit && e.context == epoch) { kaesu e.seq; }
         i = i + 1;
@@ -232,6 +236,12 @@ waza matching_park_exit(rows: []Event, at: int64, epoch: int64) -> int64 {
 }
 
 koukai waza check_window(window: Window, slot: int64, workers: bool, complete: bool) -> LocalCheck {
+    // V1 has a single ring, so any missing sequence can hide any event.
+    kaesu check_protocol_rows(window, slot, workers, complete, mttd.max_sequence + 1, mttd.max_sequence + 1);
+}
+
+waza check_protocol_rows(window: Window, slot: int64, workers: bool, complete: bool,
+    critical_from: int64, lock_from: int64) -> LocalCheck {
     kaku state = protocol_state(window.first == 1);
     kaku confirmed: []Event = [];
     kaku insufficient = 0;
@@ -244,7 +254,7 @@ koukai waza check_window(window: Window, slot: int64, workers: bool, complete: b
     kaku i = 0;
     aida (i < len(window.events)) {
         kaku e = window.events[i];
-        moshi (e.seq != next) {
+        moshi (e.seq != next && next < critical_from) {
             kaku previous = state;
             state = protocol_state(iie);
             state[actor_slot] = previous[actor_slot];
@@ -253,6 +263,8 @@ koukai waza check_window(window: Window, slot: int64, workers: bool, complete: b
             state[completed_park_epoch] = previous[completed_park_epoch];
             state[missing_since_actor] = previous[missing_since_actor] + (e.seq - next);
             first = e.seq;
+        } sore {
+            moshi (e.seq != next && next < lock_from) { state[lock_slot] = -1; }
         }
         next = e.seq + 1;
         // A rejected observation cannot establish a new lifetime or its protocols.
@@ -277,7 +289,7 @@ koukai waza check_window(window: Window, slot: int64, workers: bool, complete: b
             state = previous;
             moshi (e.kind == mttd.safepoint_exit && state[ack_slot] > 0 && e.context != state[ack_slot] &&
                 (slot == 0 || e.actor == state[actor_slot])) {
-                moshi (e.seq >= witnessed_exit) { witnessed_exit = matching_park_exit(window.events, i, state[ack_slot]); }
+                moshi (e.seq >= witnessed_exit) { witnessed_exit = matching_park_exit(window.events, i, state[ack_slot], critical_from); }
                 moshi (witnessed_exit == 0) { state[ack_slot] = -1; }
             }
             array.push(confirmed, e);
@@ -287,7 +299,11 @@ koukai waza check_window(window: Window, slot: int64, workers: bool, complete: b
         i = i + 1;
     }
     moshi (observed_open(state) || (slot != 0 && state[life_slot] == 1)) {
-        moshi (complete && next == window.head + 1) { open_at_seal = 1; }
+        kaku reliable_tail = next == window.head + 1;
+        moshi (!reliable_tail && next < window.head + 1 && next >= critical_from) {
+            reliable_tail = next >= lock_from || open_critical_protocol(state) || (slot != 0 && state[life_slot] == 1);
+        }
+        moshi (complete && reliable_tail) { open_at_seal = 1; }
         sore { possible = 1; }
     }
     kaesu LocalCheck {confirmed: confirmed, possible: possible, insufficient: insufficient,
