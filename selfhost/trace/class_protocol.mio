@@ -1,0 +1,44 @@
+yobu "kiso/array";
+yobu "kiso/encoding/mttd";
+
+// A missing ordinal at or after this boundary cannot contain a row of this class.
+// Filters can occur anywhere. Overwrites precede the oldest retained class row.
+waza class_proof_start(c: ClassWindow) -> int64 {
+    moshi (c.metadata_invalid != 0 || c.invalid != 0 || c.missing != 0 || c.filtered != 0 || c.capacity < 1) {
+        kaesu mttd.max_sequence + 1;
+    }
+    moshi (c.overwritten == 0) { kaesu 1; }
+    moshi (len(c.events) == 0) { kaesu mttd.max_sequence + 1; }
+    kaesu c.events[0].producer_seq;
+}
+
+koukai waza check_class_protocol(producer: ProducerWindow, slot: int64, workers: bool, sealed: bool) -> LocalCheck {
+    kaku rows = array.with_capacity[Event](len(producer.events));
+    kaku last = 0;
+    kaku i = 0;
+    aida (i < len(producer.events)) {
+        kaku e = producer.events[i];
+        moshi (e.producer_seq <= last || e.producer_seq > mttd.max_sequence) {
+            kaesu LocalCheck {confirmed: [], possible: 0, insufficient: 1, open_at_seal: 0, gc_ticks: 0};
+        }
+        array.push(rows, Event {seq: e.producer_seq, ticks: e.ticks, actor: e.actor, kind: e.kind,
+            value: e.value, context: e.context, detail: e.detail});
+        last = e.producer_seq;
+        i = i + 1;
+    }
+    kaku trusted = sealed && producer.metadata_invalid == 0 && len(producer.duplicate_sequences) == 0 &&
+        len(producer.classes) == mttd.v2_class_count && class_counter(producer.issued) && producer.issued >= last;
+    kaku critical_from = mttd.max_sequence + 1;
+    kaku lock_from = mttd.max_sequence + 1;
+    kaku end = last;
+    moshi (trusted) {
+        critical_from = class_proof_start(producer.classes[0]);
+        lock_from = class_proof_start(producer.classes[2]);
+        end = producer.issued;
+    }
+    kaku window = Window {first: 1, head: end, dropped: 0, missing: 0, invalid: 0, absent: iie, events: rows};
+    kaku check = check_protocol_rows(window, slot, workers, trusted, critical_from, lock_from);
+    moshi (len(producer.clock_regressions) == 0) { kaesu check; }
+    kaesu LocalCheck {confirmed: check.confirmed, possible: check.possible, insufficient: check.insufficient,
+        open_at_seal: check.open_at_seal, gc_ticks: -1};
+}
