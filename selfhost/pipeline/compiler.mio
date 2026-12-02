@@ -1,4 +1,5 @@
 yobu "selfhost/frontend";
+yobu "selfhost/i18n";
 yobu "kiso/encoding/mochi";
 yobu "kiso/aot/lower";
 yobu "kiso/aot/macho";
@@ -106,16 +107,37 @@ koukai waza build_signed_source_diagnostic(root: string, entry: string, bunko_ro
 
 koukai waza build_signed_source_linked(root: string, entry: string, bunko_root: string, gc_stress: bool,
     observation: bool, symbols: string, link_options: []string) -> NativeBuildResult {
+    kaesu build_signed_source_options(root, entry, bunko_root, gc_stress, observation, symbols, link_options, mu, "");
+}
+
+koukai waza build_recorded_source(root: string, entry: string, bunko_root: string, gc_stress: bool,
+    observation: bool, path: string, runtime: string, language: string) -> NativeBuildResult {
+    kaku message = string.concat("E_TRACE ", string.concat(i18n.text(language, i18n.key_trace_init_failed), "\n"));
+    kaku recording = lower.Recording { path: path, runtime: runtime, init_message: message };
+    kaesu build_signed_source_options(root, entry, bunko_root, gc_stress, observation, "", [], recording, language);
+}
+
+waza build_signed_source_options(root: string, entry: string, bunko_root: string, gc_stress: bool,
+    observation: bool, symbols: string, link_options: []string, recording: lower.Recording?, language: string) -> NativeBuildResult {
     kaku checked = frontend.compile_source_target(root, entry, bunko_root, hai);
     moshi (checked.error != "") { kaesu NativeBuildResult { bytes: [], error: checked.error }; }
     kaku decoded = mochi.decode(checked.bytes); kaku file = decoded.value;
     moshi (decoded.error != mu) { kaesu NativeBuildResult { bytes: [], error: "E_IR frontend produced invalid Mochi" }; }
     moshi (file == mu) { kaesu NativeBuildResult { bytes: [], error: "E_IR frontend returned no module" }; }
-    kaesu build_signed_file(file, gc_stress, observation, symbols, link_options);
+    kaesu build_signed_file_options(file, gc_stress, observation, symbols, link_options, recording, language);
 }
 
 waza build_signed_file(file: mochi.File, gc_stress: bool, observation: bool, symbols: string,
     link_options: []string) -> NativeBuildResult {
+    kaesu build_signed_file_options(file, gc_stress, observation, symbols, link_options, mu, "");
+}
+
+waza build_signed_file_options(file: mochi.File, gc_stress: bool, observation: bool, symbols: string,
+    link_options: []string, recording: lower.Recording?, language: string) -> NativeBuildResult {
+    kaku has_c = has_c_declarations(file);
+    moshi (recording != mu && (has_c || mochi.has_win64_c(file))) {
+        kaesu c_link_error(string.concat("E_TRACE ", i18n.text(language, i18n.key_trace_unsupported_c_abi)));
+    }
     moshi (mochi.has_win64_c(file)) { kaesu NativeBuildResult { bytes: [], error: "E_FFI_TARGET Windows AMD64 C ABI requires windows-amd64" }; }
     kaku thread_start = -1; kaku thread_join = -1; kaku scan = 0;
     aida (scan < len(file.functions)) {
@@ -124,22 +146,34 @@ waza build_signed_file(file: mochi.File, gc_stress: bool, observation: bool, sym
         sore { moshi (string.has_prefix(name, "$mma::mio/thread/runtime::join::")) { thread_join = scan; } }
         scan = scan + 1;
     }
-    moshi (has_c_declarations(file)) {
-        kaku workers = thread_start >= 0 && thread_join >= 0;
-        moshi ((thread_start >= 0 || thread_join >= 0) && !workers) {
-            kaesu c_link_error("E_THREAD darwin-arm64 thread programs must declare start and join together");
+    moshi (!has_c && len(link_options) != 0) { kaesu c_link_error("E_CABI link options require a C ABI declaration"); }
+    kaku workers = thread_start >= 0 && thread_join >= 0;
+    moshi ((thread_start >= 0 || thread_join >= 0) && !workers) {
+        kaesu c_link_error("E_THREAD darwin-arm64 thread programs must declare start and join together");
+    }
+    moshi (recording != mu) {
+        moshi (workers && observation) {
+            kaku lock = os.getenv("MIO_ALLOC_LOCK_STRESS");
+            kaku wait = os.getenv("MIO_ALLOC_WAIT_TEST");
+            moshi (lock == "1" || lock == "violate" || wait == "owner" || wait == "errno" ||
+                wait == "park" || os.getenv("MIO_OBSERVE_NO_RETENTION") == "1") {
+                kaesu c_link_error("E_LOWER RECORDING_UNSUPPORTED_WORKER_PROFILE");
+            }
         }
+        kaku lowered = lower.compile_recorded(file, 1073741824, gc_stress, observation, thread_start, thread_join, recording);
+        kaku layout = lower.recording_layout(workers, recording.path != "");
+        kaesu finish_runtime_image(lowered, layout.imports, layout.runtime_words);
+    }
+    moshi (has_c) {
         kaku retention = !observation || os.getenv("MIO_OBSERVE_NO_RETENTION") != "1";
         kaku lowered = lower.compile_with_c(file, 1073741824, gc_stress, observation, thread_start, thread_join, retention);
         kaesu finish_c_build(file, lowered, workers, symbols, link_options);
     }
-    moshi (len(link_options) != 0) { kaesu c_link_error("E_CABI link options require a C ABI declaration"); }
     // Programs that reference the OS thread natives take the cooperative multi-mutator build (the Darwin worker bridge); every other
     // program takes the ordinary build below, byte for byte as before.
     // (Other thread natives, such as the word natives of kiso/thread, are declared too; one that the program really calls has no arm64
     // routine yet and the lowering rejects the build.)
-    moshi (thread_start >= 0 || thread_join >= 0) {
-        moshi (thread_start < 0 || thread_join < 0) { kaesu NativeBuildResult { bytes: [], error: "E_THREAD darwin-arm64 thread programs must declare start and join together" }; }
+    moshi (workers) {
         kaesu build_signed_thread_image(file, 1073741824, gc_stress, thread_start, thread_join, symbols, observation);
     }
     kaku compiled = build_file_observed(file, 1073741824, gc_stress, observation, symbols);
@@ -194,13 +228,38 @@ waza build_signed_thread_image(file: mochi.File, capacity: int64, gc_stress: boo
         kaku written = write_symbols(symbols, file, lowered);
         moshi (written != "") { kaesu NativeBuildResult { bytes: [], error: written }; }
     }
+    kaesu finish_runtime_image(lowered, darwin.worker_symbols(), lower.worker_root_words);
+}
+
+waza image_error_name(problem: macho.MachOError) -> string {
+    awase (problem) {
+        baai EmptyText { kaesu "EmptyText"; }
+        baai TooManyGlobals { kaesu "TooManyGlobals"; }
+        baai ImageTooLarge { kaesu "ImageTooLarge"; }
+        baai LoadCommandsTooLarge { kaesu "LoadCommandsTooLarge"; }
+        baai InvalidPatch { kaesu "InvalidPatch"; }
+        baai EncodeFailure { kaesu "EncodeFailure"; }
+        baai WriteFailure { kaesu "WriteFailure"; }
+        baai InvalidExport { kaesu "InvalidExport"; }
+    }
+}
+
+waza finish_runtime_image(lowered: lower.LowerResult, imports: []string, runtime_words: int64) -> NativeBuildResult {
     kaku problem = lowered.error;
     moshi (problem != mu) {
         kaku detail = string.concat(convert.format_int(lower.error_code(problem)), string.concat(" / ", convert.format_int(lower.error_detail(problem))));
         kaesu NativeBuildResult { bytes: [], error: string.concat("E_LOWER ", detail) };
     }
-    kaku linked = darwin.executable_appended(macho.ImageSpec { words: lowered.words, constants: lowered.constants, globals: lowered.globals, patches: lowered.patches },
-        darwin.worker_symbols(), lower.worker_root_words);
+    kaku spec = macho.ImageSpec { words: lowered.words, constants: lowered.constants, globals: lowered.globals, patches: lowered.patches };
+    moshi (len(imports) == 0) {
+        kaku image = macho.executable_with_runtime_data(spec, runtime_words);
+        kaku encoding = image.error;
+        moshi (encoding != mu) { kaesu c_link_error(string.concat("E_MACHO ", image_error_name(encoding))); }
+        kaku signed = sign.adhoc(image.bytes);
+        moshi (signed.error != "") { kaesu c_link_error(string.concat("E_SIGN ", signed.error)); }
+        kaesu NativeBuildResult { bytes: signed.bytes, error: "" };
+    }
+    kaku linked = darwin.executable_appended(spec, imports, runtime_words);
     moshi (linked.error != "") { kaesu NativeBuildResult { bytes: [], error: string.concat("E_MACHO ", linked.error) }; }
     kaku signed = sign.adhoc_linked(linked.bytes);
     moshi (signed.error != "") { kaesu NativeBuildResult { bytes: [], error: string.concat("E_SIGN ", signed.error) }; }
