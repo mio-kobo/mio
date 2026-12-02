@@ -1732,7 +1732,8 @@ def linux(args, target="linux-amd64"):
         return finish(report)
     if target == "linux-amd64":
         linux_ffi_embedded(report, cli, core, work)
-        flight_recorder_check(report, cli, "header")
+        for suite in ("header", "reader"):
+            flight_recorder_check(report, cli, suite)
     smoke(report, cli, target, work)
     mio_run_protocol(report, cli, work)
     os_process_protocol(report, cli, work)
@@ -1853,7 +1854,7 @@ def follower(args, target):
             return finish(report)
         smoke(report, cli, target, work)
         if target == "darwin-arm64":
-            for suite in ("core", "gc", "threads", "header"):
+            for suite in ("core", "gc", "threads", "header", "reader"):
                 flight_recorder_check(report, cli, suite)
             darwin_profile(report, cli, work)
             darwin_worker_baseline(report, cli, work / "worker-baseline")
