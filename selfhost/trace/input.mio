@@ -1,18 +1,21 @@
 yobu "kiso/array";
+yobu "kiso/bytes";
 yobu "kiso/encoding/mttd";
 yobu "kiso/fs";
 yobu "kiso/io";
+yobu "kiso/string";
 yobu "selfhost/i18n";
 
 koukai kata Input {
     header: mttd.Header?;
+    v2: mttd.V2Header?;
     data: []uint8;
     size: int64;
     diagnostic: Diagnostic;
 }
 
 waza input_error(problem: Diagnostic) -> Input {
-    kaesu Input { header: mu, data: [], size: 0, diagnostic: problem };
+    kaesu Input { header: mu, v2: mu, data: [], size: 0, diagnostic: problem };
 }
 
 kata ReadPrefix { end: int64; eof: bool; }
@@ -32,31 +35,50 @@ waza read_prefix(reader: io.Reader, destination: []uint8, at: int64) -> ReadPref
     kaesu ReadPrefix { end: end, eof: iie };
 }
 
-waza read_input(reader: io.Reader) -> Input {
-    kaku prefix = array.make[uint8](mttd.header_bytes, uint8(0));
-    kaku got = read_prefix(reader, prefix, 0);
-    moshi (got.end < 0) { kaesu input_error(Diagnostic { key: i18n.key_trace_read_header, status: "" }); }
-    kaku decoded = mttd.decode_header(prefix, got.end);
-    kaku header = decoded.header;
-    moshi (header == mu) { kaesu input_error(header_diagnostic(decoded.error)); }
-    kaku data = array.make[uint8](header.total, uint8(0));
-    kaku at = 0;
-    aida (at < len(prefix)) { data[at] = prefix[at]; at = at + 1; }
+waza read_body(reader: io.Reader, prefix: []uint8, initial: ReadPrefix, total: int64,
+        header: mttd.Header?, v2: mttd.V2Header?) -> Input {
+    kaku got = initial;
+    kaku short_body = Diagnostic { key: i18n.key_trace_read_records, status: "status=incomplete" };
+    moshi (v2 != mu && got.eof && got.end < total) { kaesu input_error(short_body); }
+    kaku data = array.make[uint8](total, uint8(0));
+    bytes.copy(data, prefix);
     moshi (!got.eof) {
-        got = read_prefix(reader, data, at);
+        got = read_prefix(reader, data, got.end);
         moshi (got.end < 0) { kaesu input_error(Diagnostic { key: i18n.key_trace_read_records, status: "" }); }
     }
+    moshi (v2 != mu && got.end < total) { kaesu input_error(short_body); }
     moshi (!got.eof) {
         kaku tail: []uint8 = [uint8(0)];
         kaku extra = read_prefix(reader, tail, 0);
         moshi (extra.end < 0) { kaesu input_error(Diagnostic { key: i18n.key_trace_read_end, status: "" }); }
         moshi (extra.end != 0) { kaesu input_error(Diagnostic { key: i18n.key_trace_trailing_bytes, status: "status=corrupt" }); }
     }
-    kaesu Input { header: header, data: data, size: got.end, diagnostic: header_diagnostic(mttd.header_ok) };
+    kaesu Input { header: header, v2: v2, data: data, size: got.end, diagnostic: header_diagnostic(mttd.header_ok) };
 }
 
-waza read_owned(reader: io.Reader, close: () -> bool) -> Input {
-    kaku result = read_input(reader);
+waza read_input(reader: io.Reader, versioned: bool) -> Input {
+    kaku prefix = array.make[uint8](mttd.header_bytes, uint8(0));
+    kaku got = read_prefix(reader, prefix, 0);
+    kaku read_failure = Diagnostic { key: i18n.key_trace_read_header, status: "" };
+    moshi (got.end < 0) { kaesu input_error(read_failure); }
+    moshi (versioned && got.end == mttd.header_bytes && bytes.has_prefix(prefix, string.to_bytes("MIOTTD02"))) {
+        kaku expanded = array.make[uint8](mttd.v2_header_bytes, uint8(0));
+        bytes.copy(expanded, prefix);
+        moshi (!got.eof) { got = read_prefix(reader, expanded, got.end); }
+        moshi (got.end < 0) { kaesu input_error(read_failure); }
+        kaku result = mttd.decode_v2_header(expanded, got.end);
+        kaku v2 = result.header;
+        moshi (v2 == mu) { kaesu input_error(header_diagnostic(result.error)); }
+        kaesu read_body(reader, expanded, got, v2.total, mu, v2);
+    }
+    kaku decoded = mttd.decode_header(prefix, got.end);
+    kaku header = decoded.header;
+    moshi (header == mu) { kaesu input_error(header_diagnostic(decoded.error)); }
+    kaesu read_body(reader, prefix, got, header.total, header, mu);
+}
+
+waza read_owned(reader: io.Reader, close: () -> bool, versioned: bool) -> Input {
+    kaku result = read_input(reader, versioned);
     kaku closed = close();
     moshi (!closed && result.diagnostic.key == "") {
         kaesu input_error(Diagnostic { key: i18n.key_trace_close_failed, status: "" });
@@ -64,10 +86,15 @@ waza read_owned(reader: io.Reader, close: () -> bool) -> Input {
     kaesu result;
 }
 
-koukai waza read(path: string) -> Input {
+waza open_input(path: string, versioned: bool) -> Input {
     kaku opened = fs.open_read(path);
     kaku file = opened.file;
     moshi (file == mu) { kaesu input_error(Diagnostic { key: i18n.key_trace_open_failed, status: "" }); }
     kaku owned: fs.File = file;
-    kaesu read_owned(fs.reader(owned), waza () -> bool { kaesu fs.close(owned).error == mu; });
+    kaesu read_owned(fs.reader(owned), waza () -> bool { kaesu fs.close(owned).error == mu; }, versioned);
 }
+
+// The V1 entry point preserves its original magic and short-file diagnostics.
+koukai waza read(path: string) -> Input { kaesu open_input(path, iie); }
+
+koukai waza read_tail(path: string) -> Input { kaesu open_input(path, hai); }

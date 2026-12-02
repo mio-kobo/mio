@@ -38,3 +38,22 @@ The default budget is 16 MiB and the maximum is 64 MiB. The declared budget must
 `encode_v2_header` returns a fresh byte array. Out-of-range values, including text that would need truncation, produce an error and an empty array. `decode_v2_header(data, available)` reads only the header from the supplied prefix. A successful result owns its class capacities and offsets. A caller reading a whole file must additionally verify that its actual size equals the decoded total. The four-byte completion seal alone supplies no evidence about a class's retained events.
 
 The golden vectors are constructed independently with Python's little-endian binary packing. Run the encoder and decoder against them with `python3 tests/runtime-flight-recorder/geometry/verify.py --mio /path/to/mio`.
+
+## Reading a file and its class windows
+
+On Darwin ARM64 and Linux x64, `selfhost/trace.read_tail(path)` identifies V1 and V2 files from their magic. A successful V2 read returns the complete byte image and its validated header. A short V2 file reports incomplete, even when its seal says `DONE`. An extra byte reports corrupt. V1 keeps its earlier partial-file recovery.
+
+Stream zero belongs to the main thread. A physical worker slot can serve several joined generations. The first three words of each producer header contain the highest issued producer sequence, current generation and most recent GC start's producer sequence. The first four words of each class header contain its committed head, overwritten count, filtered count and last committed producer sequence. Remaining header words are reserved and must be zero.
+
+| Class | Events |
+| --- | --- |
+| 1, critical | Process boundaries, GC phases, safepoints, epoch transitions, worker creation, exit, park and unpark, allocation failure, reclaim, expansion and out of memory |
+| 2, allocation | ALLOC |
+| 3, lock | LOCK_ACQUIRE, LOCK_RELEASE |
+| 4, wait | WAIT, WAKE |
+
+A row holds ten words in order — class sequence, ticks, logical actor, event kind, value, context, detail, producer sequence, site ID and checksum. Site ID zero means unavailable. The checksum covers the first 72 bytes with the same recurrence as the header. Each class starts at sequence 1. A producer assigns one sequence per issued event across its four classes, including filtered events. Joining and reusing a worker slot preserves both sequences. Heads and issue counters range from zero through `2^52 − 1`.
+
+`read_class(input, slot, class_id)` returns the validated rows of one class in increasing class sequence. Its window starts at `max(1, head − capacity + 1)`. Only the committed head makes rows visible. A full-sized unsealed file can contain an interrupted overwrite of the oldest row. If that slot now names the next legal sequence, the reader marks one row missing and continues with the rest of the committed window. An unpublished row beyond the head contributes no event, even with a valid checksum.
+
+A class window counts invalid rows and metadata contradictions separately. In an unsealed file the issued and loss counters may reflect different stages of publication. A sealed class must account for its overwrites, respect the producer's issue and generation bounds, and have zeroes in unused slots. Bounds, event classes and the physical placement of each record are validated before the returned rows can serve as evidence. Comparing events from different classes uses producer sequences within the same physical slot.
