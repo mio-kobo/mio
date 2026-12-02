@@ -86,7 +86,7 @@ def main():
             raise ValueError("anonymous capture acquired file or writer dependencies")
         bad = work / "writer-error"
         run([builder, bad, "writer-error"], work)
-        run([bad], work, status=74, error=ERROR)
+        run([bad], work, status=74, error=b"canary sync error\n")
         if struct.unpack_from("<QQ", trace.read_bytes(), 120) != (0, 522):
             raise ValueError("failed writer must leave the committed ring unsealed")
     print("ARM64 register and stack canaries, wrapped records, and I/O failures verified")

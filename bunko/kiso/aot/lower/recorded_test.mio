@@ -6,13 +6,14 @@ yobu "kiso/testing";
 waza test_recording_layout_matches_native_imports_and_context_words() -> unit {
     kaku anonymous = recording_layout(iie, iie);
     kaku persisted = recording_layout(iie, hai);
-    testing.expect(len(anonymous.imports) == 0 && anonymous.runtime_words == 2, "anonymous single producer");
+    testing.expect(trace_overflow_word == 2 && trace_producer_word == 3, "separate overflow flag and worker count");
+    testing.expect(len(anonymous.imports) == 0 && anonymous.runtime_words == 3, "anonymous single producer");
     testing.expect(len(persisted.imports) == 1 && persisted.imports[0] == "_pthread_create" &&
-        persisted.runtime_words == 2, "single producer plus the writer import");
+        persisted.runtime_words == 3, "single producer plus the writer import");
     kaku expected = darwin.worker_symbols();
     kaku memory = recording_layout(hai, iie);
     kaku file = recording_layout(hai, hai);
-    testing.expect(memory.runtime_words == worker_root_words + 3 && memory.runtime_words == file.runtime_words,
+    testing.expect(memory.runtime_words == worker_root_words + 4 && memory.runtime_words == file.runtime_words,
         "worker mappings add a separate producer counter");
     testing.expect(len(memory.imports) == len(expected) && len(file.imports) == len(expected), "worker import count");
     kaku i = 0;
@@ -49,4 +50,19 @@ waza test_recorded_lowering_produces_v1_data_and_validates_bindings() -> unit {
     testing.expect(compile_recorded(file, 1048576, iie, iie, -1, -1, invalid_version).error != mu, "printable runtime metadata");
     kaku bad = Recording { path: path, runtime: "v1", init_message: "" };
     testing.expect(compile_recorded(file, 1048576, iie, iie, -1, -1, bad).error != mu, "embedded NUL in output path");
+}
+
+waza test_recorded_diagnostics_use_separate_byte_ranges() -> unit {
+    kaku config = Recording { path: "diagnostics.mttd", runtime: "v1", init_message: "INIT\n" };
+    kaku errors = RecordingDiagnostics { sequence_limit: "LIMIT\n", sync_failed: "SYNC\n" };
+    kaku lowered = compile_recorded_with_diagnostics(empty_v14([]), 1048576, iie, iie, -1, -1, config, errors);
+    kaku expected = string.to_bytes("INIT\nLIMIT\nSYNC\n");
+    kaku offset = len(lowered.constants) - len(expected);
+    testing.expect(lowered.error == mu && offset >= mttd.header_bytes, "image includes diagnostic strings");
+    moshi (offset < 0) { kaesu; }
+    kaku i = 0;
+    aida (i < len(expected)) {
+        testing.expect(lowered.constants[offset + i] == expected[i], "diagnostic byte");
+        i = i + 1;
+    }
 }

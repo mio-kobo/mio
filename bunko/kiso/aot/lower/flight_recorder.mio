@@ -2,11 +2,11 @@ yobu "kiso/aot/arm64";
 yobu "kiso/aot/macho";
 yobu "kiso/encoding/mttd";
 
-// Runtime data words after the globals and the writer's import slot. Neither
-// the mapping pointer nor the helper state participates in GC root scanning.
-teisu trace_runtime_words = 2;
-// Worker images append a producer count after the mapping and writer state.
-teisu trace_producer_word = 2;
+// The mapping, writer state and sequence-limit flag live outside the GC roots.
+teisu trace_overflow_word = 2;
+teisu trace_runtime_words = 3;
+// Worker images append the number of active producers.
+teisu trace_producer_word = 3;
 // Two words in the native context tail, after wr_wait_test_gc_count and
 // outside its root snapshot. Join releases this slot after pthread cleanup.
 teisu wr_trace_ring = 41544;
@@ -16,6 +16,23 @@ teisu trace_closing = 1;
 teisu trace_writer_failed = 2;
 
 koukai kata Recording { path: string; runtime: string; init_message: string; }
+
+koukai kata RecordingDiagnostics { sequence_limit: string; sync_failed: string; }
+
+kata RecordingImage { config: Recording; diagnostics: RecordingDiagnostics; }
+
+// The three diagnostics occupy consecutive ranges in the read-only image.
+kata RecordingTextOffsets { init: int64; limit: int64; sync: int64; end: int64; }
+
+waza append_recording_messages(constants: []uint8, init: string, diagnostics: RecordingDiagnostics) -> RecordingTextOffsets {
+    kaku init_offset = len(constants);
+    array.append_all(constants, string.to_bytes(init));
+    kaku limit_offset = len(constants);
+    array.append_all(constants, string.to_bytes(diagnostics.sequence_limit));
+    kaku sync_offset = len(constants);
+    array.append_all(constants, string.to_bytes(diagnostics.sync_failed));
+    kaesu RecordingTextOffsets { init: init_offset, limit: limit_offset, sync: sync_offset, end: len(constants) };
+}
 
 koukai kata RecordingLayout { imports: []string; runtime_words: int64; }
 
@@ -33,10 +50,18 @@ koukai waza recording_layout(workers: bool, persisted: bool) -> RecordingLayout 
 
 koukai waza compile_recorded(file: mochi.File, capacity: int64, gc_stress: bool, observation: bool,
     start: int64, join: int64, recording: Recording) -> LowerResult {
+    // Preserve the original API for clients that supply a single I/O diagnostic.
+    kaku diagnostics = RecordingDiagnostics { sequence_limit: "E_TRACE_SEQUENCE_LIMIT\n", sync_failed: recording.init_message };
+    kaesu compile_recorded_with_diagnostics(file, capacity, gc_stress, observation, start, join, recording, diagnostics);
+}
+
+koukai waza compile_recorded_with_diagnostics(file: mochi.File, capacity: int64, gc_stress: bool, observation: bool,
+    start: int64, join: int64, recording: Recording, diagnostics: RecordingDiagnostics) -> LowerResult {
+    kaku image = RecordingImage { config: recording, diagnostics: diagnostics };
     kaku bindings: []int64 = [];
     moshi (start != -1 || join != -1) { bindings = [start, join, -1, -1]; }
     kaesu compile_worker_recording(file, gc_stress, capacity, observation, iie, len(bindings) != 0,
-        bindings, iie, 32768, iie, iie, 3, hai, 0, iie, recording);
+        bindings, iie, 32768, iie, iie, 3, hai, 0, iie, image);
 }
 
 // Recorded worker images require the public managed start/join pair. Internal
@@ -57,7 +82,8 @@ waza recording_threads_valid(file: mochi.File, attached: bool, bindings: []int64
 // The image linker appends one pthread import for a persisted image, followed
 // by the recorder's private words. Source globals retain their original indices.
 waza emit_recording_image_data(code: arm64.Assembler, patches: []macho.AddressPatch, constants: []uint8,
-    data_words: int64, gc_stress: bool, observation: bool, recording: Recording) -> unit {
+    data_words: int64, gc_stress: bool, observation: bool, image: RecordingImage) -> unit {
+    kaku recording = image.config;
     aida (len(constants) != (len(constants) / 16) * 16) { array.push(constants, uint8(0)); }
     kaku rings = 1;
     moshi (worker_roots_enabled(code)) { rings = worker_slots + 1; }
@@ -66,15 +92,12 @@ waza emit_recording_image_data(code: arm64.Assembler, patches: []macho.AddressPa
     kaku path_offset = len(constants);
     array.append_all(constants, string.to_bytes(recording.path));
     array.push(constants, uint8(0));
-    kaku error_offset = len(constants);
-    kaku message = string.to_bytes(recording.init_message);
-    array.append_all(constants, message);
+    kaku messages = append_recording_messages(constants, recording.init_message, image.diagnostics);
     kaku persisted = recording.path != "";
     kaku layout = recording_layout(worker_roots_enabled(code), persisted);
     kaku trace_word = data_words + len(layout.imports);
     moshi (worker_roots_enabled(code)) { trace_word = trace_word + worker_root_words; }
-    emit_trace_runtime(code, patches, trace_word, header_offset, path_offset, error_offset,
-        len(message), persisted, data_words);
+    emit_trace_runtime(code, patches, trace_word, header_offset, path_offset, messages, persisted, data_words);
 }
 
 waza trace_enabled(code: arm64.Assembler) -> bool {
@@ -132,7 +155,7 @@ waza trace_image_address(code: arm64.Assembler, patches: []macho.AddressPatch, t
 }
 
 waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, data_word: int64,
-    header_offset: int64, path_offset: int64, error_offset: int64, error_size: int64, persisted: bool, writer_import_word: int64) -> unit {
+    header_offset: int64, path_offset: int64, messages: RecordingTextOffsets, persisted: bool, writer_import_word: int64) -> unit {
     kaku bytes = mttd.file_bytes(1);
     moshi (worker_roots_enabled(code)) { bytes = mttd.file_bytes(worker_slots + 1); }
     moshi (persisted) { emit_trace_writer(code, patches, data_word, bytes); }
@@ -218,10 +241,11 @@ waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, da
     emit(code, arm64.ldp_post_x(19, 20, 31, 16));
     emit(code, arm64.ret());
 
-    arm64.assembler_label(code, "trace_io_error");
-    trace_image_address(code, patches, macho.const_target(), error_offset, 1);
+    emit_trace_error(code, patches, "trace_limit_error", messages.limit, messages.sync);
+    emit_trace_error(code, patches, "trace_sync_error", messages.sync, messages.end);
+    emit_trace_error(code, patches, "trace_io_error", messages.init, messages.limit);
+    arm64.assembler_label(code, "trace_write_error_message");
     wr_num(code, 0, 2);
-    wr_num(code, 2, error_size);
     trace_syscall(code, 4); // write
     wr_num(code, 0, 74);
     trace_syscall(code, 1); // exit
@@ -231,9 +255,13 @@ waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, da
     trace_event(code, mttd.process_end, 31, 31, 31);
     moshi (worker_roots_enabled(code)) {
         attached_data_address(code, patches, data_word + trace_producer_word, 9);
-        emit(code, arm64.ldar_x(10, 9));
-        arm64.assembler_cbnz_x(code, 10, "trace_finish_return");
+        // Acquire the final producer's departure before checking its overflow flag.
+        emit(code, arm64.ldar_x(11, 9));
     }
+    attached_data_address(code, patches, data_word + trace_overflow_word, 9);
+    emit(code, arm64.ldar_x(10, 9));
+    arm64.assembler_cbnz_x(code, 10, "trace_limit_error");
+    moshi (worker_roots_enabled(code)) { arm64.assembler_cbnz_x(code, 11, "trace_finish_return"); }
     moshi (persisted) {
         // Closing takes over durability from the periodic writer. The helper
         // only ever syncs existing bytes, so an overlapping flush is harmless.
@@ -242,11 +270,11 @@ waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, da
         wr_num(code, 10, trace_closing);
         arm64.assembler_label(code, "trace_claim_close");
         emit(code, arm64.ldxr_x(11, 9, hai));
-        arm64.assembler_cbnz_x(code, 11, "trace_io_error");
+        arm64.assembler_cbnz_x(code, 11, "trace_sync_error");
         emit(code, arm64.stxr_x(12, 10, 9, hai));
         arm64.assembler_cbnz_x(code, 12, "trace_claim_close");
         emit_trace_sync(code, patches, data_word, bytes);
-        arm64.assembler_b_cond(code, 2, "trace_io_error");
+        arm64.assembler_b_cond(code, 2, "trace_sync_error");
     }
     attached_data_address(code, patches, data_word, 9);
     emit(code, arm64.ldr_x(9, 9, 0));
@@ -261,13 +289,20 @@ waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, da
         emit(code, arm64.add_imm_x(9, 9, trace_done_offset, iie));
         emit(code, arm64.stlr_x(31, 9));
         emit_trace_sync(code, patches, data_word, mttd.header_bytes);
-        arm64.assembler_b(code, "trace_io_error");
+        arm64.assembler_b(code, "trace_sync_error");
     }
     arm64.assembler_label(code, "trace_finish_return");
     emit(code, arm64.ret());
 
     emit_trace_record(code, patches, data_word);
     moshi (worker_roots_enabled(code)) { emit_trace_threads(code, patches, data_word, writer_import_word); }
+}
+
+waza emit_trace_error(code: arm64.Assembler, patches: []macho.AddressPatch, label: string, start: int64, end: int64) -> unit {
+    arm64.assembler_label(code, label);
+    trace_image_address(code, patches, macho.const_target(), start, 1);
+    wr_num(code, 2, end - start);
+    arm64.assembler_b(code, "trace_write_error_message");
 }
 
 waza trace_syscall(code: arm64.Assembler, number: int64) -> unit {
@@ -337,6 +372,9 @@ waza emit_trace_record(code: arm64.Assembler, patches: []macho.AddressPatch, dat
     }
     emit(code, arm64.ldr_x(16, 14, 0));
     emit(code, arm64.add_imm_x(17, 16, 1, iie));
+    // V1 sequence numbers have 52 bits. Preserve the final ring and GC cycle.
+    emit(code, arm64.lsr_x(13, 17, 52));
+    arm64.assembler_cbnz_x(code, 13, "trace_record_overflow");
     // Context -1 stores and reuses the local sequence of the GC_START.
     emit(code, arm64.lsr_x(13, 11, 63));
     arm64.assembler_cbz_x(code, 13, "trace_record_context");
@@ -351,8 +389,11 @@ waza emit_trace_record(code: arm64.Assembler, patches: []macho.AddressPatch, dat
     emit(code, arm64.lsl_x(16, 16, 6));
     emit(code, arm64.add_x(16, 14, 16));
     emit(code, arm64.add_imm_x(16, 16, mttd.ring_header_bytes, iie));
+    // A reader of the old head must see the new sequence before any new payload.
+    emit(code, arm64.str_x(17, 16, 0));
+    emit(code, arm64.dmb_ishst());
     observation_word(code, 3577471053); // MRS x13, CNTVCT_EL0
-    emit(code, arm64.stp_x(17, 13, 16, 0));
+    emit(code, arm64.str_x(13, 16, 8));
     emit(code, arm64.stp_x(15, 9, 16, 16));
     emit(code, arm64.stp_x(10, 11, 16, 32));
     emit(code, arm64.str_x(12, 16, 48));
@@ -361,6 +402,12 @@ waza emit_trace_record(code: arm64.Assembler, patches: []macho.AddressPatch, dat
     emit_trace_checksum(code, 56);
     emit(code, arm64.str_x(16, 14, 56));
     emit(code, arm64.stlr_x(17, 15));
+    emit(code, arm64.ret());
+
+    arm64.assembler_label(code, "trace_record_overflow");
+    attached_data_address(code, patches, data_word + trace_overflow_word, 9);
+    wr_num(code, 10, 1);
+    emit(code, arm64.stlr_x(10, 9)); // Every exhausted producer publishes the same sticky value.
     emit(code, arm64.ret());
 }
 
