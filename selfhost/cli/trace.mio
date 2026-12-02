@@ -1,0 +1,117 @@
+yobu "kiso/convert";
+yobu "kiso/encoding/mttd";
+yobu "kiso/string";
+yobu "selfhost/i18n";
+yobu "selfhost/trace";
+
+waza trace_text_field(out: string.StringBuilder, key: string, value: string) -> unit {
+    string.write_string(out, key);
+    string.write_string(out, "=");
+    string.write_string(out, value);
+    string.write_string(out, "\n");
+}
+
+waza trace_field(out: string.StringBuilder, key: string, value: int64) -> unit {
+    trace_text_field(out, key, convert.format_int(value));
+}
+
+waza trace_line(name: string, slot: int64, e: trace.Event, value: int64, detail: int64) -> unit {
+    kaku out = string.new_builder();
+    string.write_string(out, name);
+    kaku keys = [" stream=", " thread=", " seq=", " ticks=", " value=", " context=", " detail="];
+    kaku values = [slot, e.actor, e.seq, e.ticks, value, e.context, detail];
+    kaku i = 0;
+    aida (i < len(keys)) {
+        string.write_string(out, keys[i]);
+        string.write_string(out, convert.format_int(values[i]));
+        i = i + 1;
+    }
+    chant(string.builder_string(out));
+}
+
+waza trace_listing(input: trace.Input, mode: string, rings: int64, names: []string) -> unit {
+    kaku slot = 0;
+    aida (slot < rings) {
+        kaku rows = trace.read_ring(input, slot).events;
+        kaku i = 0;
+        aida (i < len(rows)) {
+            kaku e = rows[i];
+            kaku gc = (e.kind >= mttd.gc_start && e.kind <= mttd.safepoint_exit) ||
+                (e.kind >= mttd.allocator_reclaim && e.kind <= mttd.epoch_exit) ||
+                e.kind == mttd.allocator_expand || e.kind == mttd.out_of_memory;
+            kaku scheduler = (e.kind >= mttd.thread_create && e.kind <= mttd.wake_event) ||
+                e.kind == mttd.lock_acquire || e.kind == mttd.lock_release;
+            moshi ((mode == "gc" && gc) || (mode == "scheduler" && scheduler)) {
+                trace_line(names[e.kind], slot, e, e.value, e.detail);
+            }
+            i = i + 1;
+        }
+        slot = slot + 1;
+    }
+}
+
+waza trace_command(args: []string, language: string) -> int64 {
+    moshi (len(args) != 4) { show_help(language, "trace"); kaesu 2; }
+    kaku mode = args[2];
+    moshi (mode != "inspect" && mode != "stats" && mode != "gc" && mode != "scheduler" && mode != "check") {
+        show_help(language, "trace"); kaesu 2;
+    }
+    kaku input = trace.read(args[3]);
+    kaku header = input.header;
+    moshi (header == mu) {
+        moshi (input.diagnostic.status != "") { chant(input.diagnostic.status); }
+        chant(error_message("E_TRACE", input.diagnostic.key, ""));
+        kaesu 1;
+    }
+    kaku report = trace.check(input);
+    kaku names = mttd.names();
+    kaku out = string.new_builder();
+    moshi (mode == "gc" || mode == "scheduler") { trace_listing(input, mode, header.rings, names); }
+    moshi (mode == "check") {
+        kaku i = 0;
+        aida (i < len(report.transitions)) {
+            kaku tr = report.transitions[i];
+            trace_line("confirmed_transition", tr.slot, tr.event, tr.event.kind, 0);
+            i = i + 1;
+        }
+        i = 0;
+        aida (i < len(report.invalid_epochs)) {
+            trace_field(out, "invalid_safepoint_epoch", report.invalid_epochs[i]);
+            i = i + 1;
+        }
+    }
+    kaku status = "complete";
+    kaku history = "intact";
+    moshi (report.dropped > 0) { history = "lossy"; }
+    moshi (!report.complete) { status = "incomplete"; history = "partial"; }
+    sore { moshi (report.bad != 0) { status = "corrupt"; history = "partial"; } }
+    trace_text_field(out, "status", status);
+    trace_field(out, "format_version", mttd.version);
+    trace_text_field(out, "runtime", header.runtime);
+    trace_text_field(out, "build", header.build);
+    trace_text_field(out, "platform", "darwin-arm64");
+    trace_field(out, "gc_stress", header.flags - (header.flags / 2) * 2);
+    trace_field(out, "gc_observe", header.flags / 2);
+    trace_field(out, "rings", header.rings);
+    trace_field(out, "ring_capacity", mttd.capacity);
+    trace_field(out, "tick_hz", header.tick_hz);
+    trace_field(out, "events", report.events);
+    trace_field(out, "dropped", report.dropped);
+    trace_text_field(out, "history", history);
+    trace_field(out, "missing_records", report.missing);
+    trace_field(out, "invalid_records_or_metadata", report.bad);
+    trace_field(out, "gc_ticks", report.gc_ticks);
+    moshi (mode == "stats") {
+        kaku at = 1;
+        aida (at < len(names)) { trace_field(out, names[at], report.counts[at]); at = at + 1; }
+    }
+    moshi (mode == "check") {
+        trace_field(out, "confirmed", report.confirmed);
+        trace_field(out, "possible", report.possible);
+        trace_field(out, "insufficient", report.insufficient);
+        trace_text_field(out, "coverage", i18n.text(language, i18n.key_trace_coverage));
+    }
+    write_help(string.builder_string(out));
+    moshi (!report.complete || report.bad != 0 || (mode == "check" && report.confirmed > 0)) { kaesu 1; }
+    kaesu 0;
+}
