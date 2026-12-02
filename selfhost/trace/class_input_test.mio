@@ -1,0 +1,94 @@
+yobu "kiso/array";
+yobu "kiso/bytes";
+yobu "kiso/encoding/mttd";
+yobu "kiso/io";
+yobu "kiso/testing";
+
+waza smallest_v2_file() -> []uint8 {
+    kaku cfg = mttd.V2Config { producers: 1, budget: 960, capacities: [1, 1, 1, 1],
+        flags: 0, tick_hz: 1, runtime: "mio", build: "test", sealed: iie };
+    kaku header = mttd.encode_v2_header(cfg);
+    kaku data = array.make[uint8](cfg.budget, uint8(0));
+    bytes.copy(data, header.data);
+    kaesu data;
+}
+
+// Bound individual transfers and optionally inject a read error between them.
+waza read_fragmented(data: []uint8, stop: int64, fail_at_end: bool, closed: []int64) -> Input {
+    kaku state = [0];
+    kaku stream = io.Reader { read: waza (destination: []uint8, offset: int64, request: int64) -> io.ReadResult {
+        moshi (state[0] == stop && fail_at_end) {
+            kaesu io.ReadResult { count: 0, eof: iie, error: io.IoError.Closed() };
+        }
+        kaku count = request;
+        moshi (count > 17) { count = 17; }
+        moshi (count > stop - state[0]) { count = stop - state[0]; }
+        kaku i = 0;
+        aida (i < count) { destination[offset + i] = data[state[0] + i]; i = i + 1; }
+        state[0] = state[0] + count;
+        kaesu io.ReadResult { count: count, eof: !fail_at_end && state[0] == stop, error: mu };
+    } };
+    kaesu read_owned(stream, waza () -> bool { closed[0] = closed[0] + 1; kaesu hai; }, hai);
+}
+
+waza test_class_file_reader_distinguishes_bounds_from_transport_errors() -> unit {
+    kaku data = smallest_v2_file();
+    kaku closed = [0];
+    kaku at = [127, 128, 305, 319, 320, 321, 959];
+    kaku i = 0;
+    aida (i < len(at)) {
+        kaku short = read_fragmented(data, at[i], iie, closed);
+        kaku key = "trace.truncated_header";
+        moshi (at[i] >= 320) { key = "trace.read_records"; }
+        testing.expect(short.diagnostic.key == key && short.diagnostic.status == "status=incomplete",
+            "physical truncation reports incomplete");
+        testing.expect(short.v2 == mu && short.header == mu && len(short.data) == 0, "no partial image");
+        kaku failed = read_fragmented(data, at[i], hai, closed);
+        key = "trace.read_header";
+        moshi (at[i] >= 320) { key = "trace.read_records"; }
+        testing.expect(failed.diagnostic.key == key && failed.diagnostic.status == "", "input failed");
+        i = i + 1;
+    }
+    kaku good = read_fragmented(data, 960, iie, closed);
+    testing.expect(good.diagnostic.key == "" && good.header == mu && good.v2 != mu &&
+        good.size == len(data) && bytes.equal(good.data, data), "versioned input owns the whole image");
+    kaku failed_probe = read_fragmented(data, 960, hai, closed);
+    testing.expect(failed_probe.diagnostic.key == "trace.read_end", "end probe can fail");
+    array.push(data, uint8(0));
+    kaku trailing = read_fragmented(data, 961, iie, closed);
+    testing.expect(trailing.diagnostic.key == "trace.trailing_bytes" &&
+        trailing.diagnostic.status == "status=corrupt" && trailing.v2 == mu, "one extra byte is corrupt");
+    testing.expect(closed[0] == len(at) * 2 + 3, "close once per stream");
+}
+
+waza test_legacy_file_entry_retains_its_schema() -> unit {
+    kaku data = smallest_v2_file();
+    kaku v1_only = read_input(io.reader_from_bytes(data), iie);
+    testing.expect(v1_only.diagnostic.key == "trace.invalid_magic" && v1_only.v2 == mu, "V1 reader contract");
+    kaku v2 = read_input(io.reader_from_bytes(data), hai);
+    testing.expect(v2.header == mu && v2.v2 != mu && v2.size == 960, "V2 magic dispatch");
+}
+
+waza test_class_reader_checks_public_input_before_indexing() -> unit {
+    kaku data = smallest_v2_file();
+    kaku input = read_input(io.reader_from_bytes(data), hai);
+    kaku header = input.v2;
+    moshi (header == mu) { testing.fail("fixture header"); kaesu; }
+    kaku fourth = read_class(input, 0, 4);
+    testing.expect(fourth.capacity == 1 && fourth.first == 1 && fourth.head == 0 &&
+        fourth.metadata_invalid == 0 && len(fourth.events) == 0, "empty fourth window");
+    kaku slots = [-1, 1, 9223372036854775807];
+    kaku i = 0;
+    aida (i < len(slots)) {
+        testing.expect(read_class(input, slots[i], 1).metadata_invalid == 1, "slot out of range");
+        i = i + 1;
+    }
+    kaku caps = header.capacities;
+    array.truncate(caps, 0);
+    kaku invalid = read_class(input, 0, 4);
+    testing.expect(invalid.metadata_invalid == 1 && invalid.capacity == 0 && len(invalid.events) == 0,
+        "a caller can shorten the decoded descriptor array");
+    kaku original = mttd.decode_v2_header(input.data, input.size).header;
+    moshi (original == mu) { testing.fail("original file bytes"); kaesu; }
+    testing.expect(len(original.capacities) == 4, "changing the public header leaves the file intact");
+}
