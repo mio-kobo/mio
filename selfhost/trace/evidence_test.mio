@@ -83,3 +83,22 @@ waza test_rejected_epoch_pairs_preserve_the_last_valid_transition() -> unit {
     testing.expect(len(owner.confirmed) == 1 && owner.confirmed[0].seq == 2 && owner.open_at_seal == 0,
         "a mismatched entry leaves the owner request available for its real epoch");
 }
+
+waza test_mismatched_park_exit_has_no_unwitnessed_consequences() -> unit {
+    kaku start = sample(1, mttd.thread_create, 0, 1);
+    kaku enter = sample(2, mttd.safepoint_enter, 1, 1);
+    kaku wrong = sample(3, mttd.safepoint_exit, 2, 1);
+    kaku end = sample(4, mttd.thread_exit, 0, 1);
+    kaku closed = check_rows([start, enter, wrong, end], 1, 4, 1, hai, hai);
+    testing.expect(len(closed.confirmed) == 1 && closed.confirmed[0].seq == 3 && closed.open_at_seal == 0 &&
+        closed.possible == 0 && closed.insufficient == 0, "one mismatched token does not prove the worker stayed parked");
+    kaku work = sample(4, mttd.alloc, 0, 1);
+    kaku late = sample(6, mttd.safepoint_exit, 1, 1);
+    kaku gap = check_rows([start, enter, wrong, work, late], 1, 6, 1, hai, iie);
+    testing.expect(len(gap.confirmed) == 1 && gap.confirmed[0].seq == 3 && gap.insufficient > 0,
+        "a matching exit beyond a hole cannot prove the intervening allocation was parked");
+    kaku reenter = sample(5, mttd.safepoint_enter, 1, 1);
+    kaku new_park = check_rows([start, enter, wrong, work, reenter, late], 1, 6, 1, hai, iie);
+    testing.expect(len(new_park.confirmed) == 1 && new_park.confirmed[0].seq == 3,
+        "a later park supplies its own matching exit");
+}

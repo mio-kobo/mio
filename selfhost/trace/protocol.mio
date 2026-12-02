@@ -217,6 +217,20 @@ waza local_transition(state: []int64, event: Event, first: int64, workers: bool,
     kaesu observed_ok;
 }
 
+// A wrong EXIT proves a token mismatch. Only another retained EXIT for the
+// original park can establish that the producer stayed parked afterwards.
+waza matching_park_exit(rows: []Event, at: int64, epoch: int64) -> int64 {
+    kaku i = at + 1;
+    aida (i < len(rows)) {
+        kaku e = rows[i];
+        moshi (e.seq != rows[i - 1].seq + 1 || e.actor != rows[at].actor ||
+            e.kind == mttd.safepoint_enter || e.kind == mttd.thread_create || e.kind == mttd.thread_exit) { nukeru; }
+        moshi (e.kind == mttd.safepoint_exit && e.context == epoch) { kaesu e.seq; }
+        i = i + 1;
+    }
+    kaesu 0;
+}
+
 koukai waza check_window(window: Window, slot: int64, workers: bool, complete: bool) -> LocalCheck {
     kaku state = protocol_state(window.first == 1);
     kaku confirmed: []Event = [];
@@ -226,6 +240,7 @@ koukai waza check_window(window: Window, slot: int64, workers: bool, complete: b
     kaku ticks = [0];
     kaku first = window.first;
     kaku next = first;
+    kaku witnessed_exit = 0;
     kaku i = 0;
     aida (i < len(window.events)) {
         kaku e = window.events[i];
@@ -240,6 +255,9 @@ koukai waza check_window(window: Window, slot: int64, workers: bool, complete: b
             first = e.seq;
         }
         next = e.seq + 1;
+        // A rejected observation cannot establish a new lifetime or its protocols.
+        kaku previous = state;
+        moshi (slot != 0 && state[life_slot] < 0) { state = array.clone(previous); }
         kaku verdict = contradiction;
         // The safepoint wait loop emits only its matching EXIT before returning.
         moshi (state[ack_slot] <= 0 || e.kind == mttd.safepoint_exit) {
@@ -256,6 +274,12 @@ koukai waza check_window(window: Window, slot: int64, workers: bool, complete: b
             state[missing_since_actor] = 0;
         }
         moshi (verdict == contradiction) {
+            state = previous;
+            moshi (e.kind == mttd.safepoint_exit && state[ack_slot] > 0 && e.context != state[ack_slot] &&
+                (slot == 0 || e.actor == state[actor_slot])) {
+                moshi (e.seq >= witnessed_exit) { witnessed_exit = matching_park_exit(window.events, i, state[ack_slot]); }
+                moshi (witnessed_exit == 0) { state[ack_slot] = -1; }
+            }
             array.push(confirmed, e);
             state[start_tick] = -1;
         }
