@@ -1,0 +1,213 @@
+yobu "kiso/array";
+yobu "kiso/encoding/mttd";
+
+koukai kata LocalCheck {
+    confirmed: []Event;
+    possible: int64;
+    insufficient: int64;
+    open_at_seal: int64;
+    gc_ticks: int64;
+}
+
+// Each slot holds its own evidence. A gap can hide an entire lifetime or any
+// pair transition. A subsequent close establishes "closed" for that pair.
+teisu life_slot = 0;
+teisu actor_slot = 1;
+teisu lock_slot = 2;
+teisu park_slot = 3;
+teisu ack_slot = 4;
+teisu epoch_slot = 5;
+teisu request_slot = 6;
+teisu gc_next = 7;
+teisu cycle_seq = 8;
+teisu start_tick = 9;
+
+teisu observed_ok = 0;
+teisu need_prefix = 1;
+teisu contradiction = 2;
+
+waza protocol_state(known: bool) -> []int64 {
+    kaku initial = -1;
+    moshi (known) { initial = 0; }
+    kaesu [initial, -1, initial, initial, initial, initial, initial, initial, -1, -1];
+}
+
+waza observed_open(state: []int64) -> bool {
+    kaesu state[lock_slot] > 0 || state[park_slot] > 0 || state[ack_slot] > 0 ||
+        state[epoch_slot] > 0 || state[gc_next] > 0;
+}
+
+waza pair_transition(state: []int64, field: int64, token: int64, opening: bool) -> int64 {
+    kaku before = state[field];
+    state[field] = 0;
+    moshi (opening) {
+        state[field] = token;
+        moshi (token <= 0) { state[field] = -1; kaesu contradiction; }
+        moshi (before > 0) { kaesu contradiction; }
+        kaesu observed_ok;
+    }
+    moshi (token <= 0) { kaesu contradiction; }
+    moshi (before < 0) { kaesu need_prefix; }
+    moshi (before != token) { kaesu contradiction; }
+    kaesu observed_ok;
+}
+
+waza clear_protocols(state: []int64) -> unit {
+    kaku i = lock_slot;
+    aida (i <= gc_next) { state[i] = 0; i = i + 1; }
+    state[cycle_seq] = -1;
+    state[start_tick] = -1;
+}
+
+waza worker_lifetime(state: []int64, slot: int64, event: Event) -> int64 {
+    kaku life = state[life_slot];
+    kaku actor = state[actor_slot];
+    moshi (slot == 0) {
+        moshi (event.kind == mttd.thread_create || event.kind == mttd.thread_exit) { kaesu contradiction; }
+        kaesu observed_ok;
+    }
+    moshi (event.kind == mttd.thread_create) {
+        kaku bad = life == 1;
+        moshi (life == 0) {
+            moshi (actor < 0) { bad = event.actor != slot; }
+            sore { bad = event.actor / 256 != actor / 256 + 1; }
+        }
+        clear_protocols(state);
+        state[life_slot] = 1; state[actor_slot] = event.actor;
+        moshi (bad) { kaesu contradiction; }
+        kaesu observed_ok;
+    }
+    kaku verdict = observed_ok;
+    moshi (life == 0 || (life == 1 && actor != event.actor)) { verdict = contradiction; }
+    moshi (life < 0) { verdict = need_prefix; }
+    moshi (event.kind == mttd.thread_exit) {
+        moshi (observed_open(state)) { verdict = contradiction; }
+        clear_protocols(state);
+        state[life_slot] = 0; state[actor_slot] = event.actor;
+    } sore {
+        moshi (life < 0) { state[life_slot] = 1; state[actor_slot] = event.actor; }
+    }
+    kaesu verdict;
+}
+
+waza elapsed_ticks(total: int64, start: int64, end: int64) -> int64 {
+    moshi (total < 0 || end < start) { kaesu -1; }
+    kaku duration = end - start;
+    moshi (total > 9223372036854775807 - duration) { kaesu -1; }
+    kaesu total + duration;
+}
+
+waza gc_transition(state: []int64, event: Event, first: int64, workers: bool, ticks: []int64) -> int64 {
+    kaku before = state[gc_next];
+    kaku verdict = observed_ok;
+    moshi (workers) {
+        moshi (state[epoch_slot] < 0 || state[lock_slot] < 0) { verdict = need_prefix; }
+        moshi (state[epoch_slot] == 0 || state[lock_slot] > 0) { verdict = contradiction; }
+    }
+    moshi (event.kind == mttd.gc_start) {
+        moshi (before > 0 || event.context != event.seq) { verdict = contradiction; }
+        state[gc_next] = mttd.gc_mark_start;
+        state[cycle_seq] = event.seq;
+        state[start_tick] = event.ticks;
+        moshi (verdict == contradiction) { state[start_tick] = -1; }
+        kaesu verdict;
+    }
+    moshi (before < 0) {
+        // The first retained phase can belong to a GC_START lost to the left.
+        moshi (event.context >= first) { verdict = contradiction; }
+        sore { moshi (verdict == observed_ok) { verdict = need_prefix; } }
+    } sore {
+        kaku expected = before == event.kind;
+        // Reclaim carries an aggregate for this collection, when present.
+        moshi (before == mttd.allocator_reclaim && event.kind == mttd.gc_end) { expected = hai; }
+        moshi (!expected || state[cycle_seq] != event.context) { verdict = contradiction; }
+    }
+    moshi (event.context <= 0 || event.context >= event.seq) { verdict = contradiction; }
+    moshi (verdict == contradiction) { state[start_tick] = -1; }
+    // An incorrect context in one phase does not change the observed GC_START.
+    moshi (before <= 0) { state[cycle_seq] = event.context; }
+    moshi (event.kind == mttd.gc_end) {
+        moshi (state[start_tick] >= 0) {
+            ticks[0] = elapsed_ticks(ticks[0], state[start_tick], event.ticks);
+        }
+        state[gc_next] = 0; state[cycle_seq] = -1; state[start_tick] = -1;
+    } sore {
+        moshi (event.kind == mttd.allocator_reclaim) { state[gc_next] = mttd.gc_end; }
+        sore {
+            moshi (event.kind == mttd.gc_sweep_end) { state[gc_next] = mttd.allocator_reclaim; }
+            sore { state[gc_next] = event.kind + 1; }
+        }
+    }
+    kaesu verdict;
+}
+
+waza local_transition(state: []int64, event: Event, first: int64, workers: bool, ticks: []int64) -> int64 {
+    kaku kind = event.kind;
+    moshi ((kind >= mttd.gc_start && kind <= mttd.gc_sweep_end) || kind == mttd.allocator_reclaim) {
+        kaesu gc_transition(state, event, first, workers, ticks);
+    }
+    moshi (kind == mttd.safepoint_request) {
+        // The runtime can abandon a request before the world stops.
+        state[request_slot] = event.context;
+        moshi (event.context <= 0 || state[epoch_slot] > 0) { kaesu contradiction; }
+    }
+    moshi (kind == mttd.epoch_enter || kind == mttd.epoch_exit) {
+        kaku opening = kind == mttd.epoch_enter;
+        kaku request = state[request_slot];
+        state[request_slot] = 0;
+        kaku verdict = pair_transition(state, epoch_slot, event.context, opening);
+        moshi (opening && request >= 0 && request != event.context) { kaesu contradiction; }
+        moshi (!opening && state[gc_next] > 0) { kaesu contradiction; }
+        moshi (opening && request < 0 && verdict == observed_ok) { kaesu need_prefix; }
+        kaesu verdict;
+    }
+    moshi (kind == mttd.safepoint_enter || kind == mttd.safepoint_exit) {
+        // The EXIT names the first acknowledged epoch even after another
+        // collection has stopped and resumed while this thread was parked.
+        kaesu pair_transition(state, ack_slot, event.context, kind == mttd.safepoint_enter);
+    }
+    moshi (kind == mttd.thread_park || kind == mttd.thread_unpark) {
+        kaesu pair_transition(state, park_slot, 1, kind == mttd.thread_park);
+    }
+    moshi (kind == mttd.lock_acquire || kind == mttd.lock_release) {
+        kaku verdict = pair_transition(state, lock_slot, 1, kind == mttd.lock_acquire);
+        moshi (kind == mttd.lock_acquire && state[gc_next] > 0) { kaesu contradiction; }
+        kaesu verdict;
+    }
+    // WAIT and WAKE are requests. Neither proves that another thread ran.
+    kaesu observed_ok;
+}
+
+koukai waza check_window(window: Window, slot: int64, workers: bool, complete: bool) -> LocalCheck {
+    kaku state = protocol_state(window.first == 1);
+    kaku confirmed: []Event = [];
+    kaku insufficient = 0;
+    kaku possible = 0;
+    kaku open_at_seal = 0;
+    kaku ticks = [0];
+    kaku first = window.first;
+    kaku next = first;
+    kaku i = 0;
+    aida (i < len(window.events)) {
+        kaku e = window.events[i];
+        moshi (e.seq != next) { state = protocol_state(iie); first = e.seq; }
+        next = e.seq + 1;
+        kaku verdict = worker_lifetime(state, slot, e);
+        moshi (verdict != contradiction) {
+            kaku phase = local_transition(state, e, first, workers, ticks);
+            moshi (phase > verdict) { verdict = phase; }
+        }
+        moshi (verdict == contradiction) {
+            array.push(confirmed, e);
+            state[start_tick] = -1;
+        }
+        moshi (verdict == need_prefix) { insufficient = insufficient + 1; }
+        i = i + 1;
+    }
+    moshi (observed_open(state) || (slot != 0 && state[life_slot] == 1)) {
+        moshi (complete && next == window.head + 1) { open_at_seal = 1; }
+        sore { possible = 1; }
+    }
+    kaesu LocalCheck {confirmed: confirmed, possible: possible, insufficient: insufficient,
+        open_at_seal: open_at_seal, gc_ticks: ticks[0]};
+}
