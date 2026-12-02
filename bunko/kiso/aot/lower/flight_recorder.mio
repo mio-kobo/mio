@@ -142,19 +142,18 @@ waza emit_recording_image_data(code: arm64.Assembler, patches: []macho.AddressPa
     moshi (worker_roots_enabled(code)) { rings = worker_slots + 1; }
     kaku header_offset = len(constants);
     kaku classes = image.classes;
-    kaku shape: mttd.V2Header? = mu;
     moshi (classes == mu) { array.append_all(constants, mttd.header(rings, recording.runtime, gc_stress, observation)); }
-    sore { shape = classes.shape; array.append_all(constants, classes.bytes); }
+    sore { array.append_all(constants, classes.bytes); }
     kaku path_offset = len(constants);
     array.append_all(constants, string.to_bytes(recording.path));
     array.push(constants, uint8(0));
     kaku messages = append_recording_messages(constants, recording.init_message, image.diagnostics);
     kaku persisted = recording.path != "";
     kaku layout = recording_layout(worker_roots_enabled(code), persisted);
-    moshi (shape != mu) { layout = class_recording_layout(worker_roots_enabled(code), persisted); }
+    moshi (classes != mu) { layout = class_recording_layout(worker_roots_enabled(code), persisted); }
     kaku trace_word = data_words + len(layout.imports);
     moshi (worker_roots_enabled(code)) { trace_word = trace_word + worker_root_words; }
-    emit_trace_runtime(code, patches, trace_word, header_offset, path_offset, messages, persisted, data_words, shape);
+    emit_trace_runtime(code, patches, trace_word, header_offset, path_offset, messages, persisted, data_words, classes);
 }
 
 waza trace_enabled(code: arm64.Assembler) -> bool {
@@ -218,7 +217,9 @@ waza trace_image_address(code: arm64.Assembler, patches: []macho.AddressPatch, t
 }
 
 waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, data_word: int64,
-    header_offset: int64, path_offset: int64, messages: RecordingTextOffsets, persisted: bool, writer_import_word: int64, shape: mttd.V2Header?) -> unit {
+    header_offset: int64, path_offset: int64, messages: RecordingTextOffsets, persisted: bool, writer_import_word: int64, classes: ClassRecording?) -> unit {
+    kaku shape: mttd.V2Header? = mu;
+    moshi (classes != mu) { shape = classes.shape; }
     kaku bytes = mttd.file_bytes(1);
     moshi (worker_roots_enabled(code)) { bytes = mttd.file_bytes(worker_slots + 1); }
     kaku header_bytes = mttd.header_bytes;
@@ -364,8 +365,8 @@ waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, da
     arm64.assembler_label(code, "trace_finish_return");
     emit(code, arm64.ret());
 
-    moshi (shape == mu) { emit_trace_record(code, patches, data_word); }
-    sore { emit_trace_record_v2(code, patches, data_word, shape); }
+    moshi (classes == mu) { emit_trace_record(code, patches, data_word); }
+    sore { emit_trace_record_v2(code, patches, data_word, classes.bytes); }
     moshi (worker_roots_enabled(code)) { emit_trace_threads(code, patches, data_word, writer_import_word, shape); }
 }
 
