@@ -1,0 +1,48 @@
+yobu "kiso/array";
+yobu "kiso/testing";
+
+waza test_decode_header_metadata_and_seal() -> unit {
+    kaku data = header(max_rings, "0123456789ABCDEF", hai, hai);
+    put_word(data, 48, 24000000);
+    put_word(data, 112, checksum(data, 0, 112));
+    kaku result = decode_header(data, len(data));
+    kaku parsed = result.header;
+    testing.expect(result.error == header_ok && parsed != mu, "decode unsealed header");
+    moshi (parsed == mu) { kaesu; }
+    testing.expect(parsed.total == 4235456 && parsed.rings == 129 && parsed.flags == 3, "trusted geometry and flags");
+    testing.expect(parsed.runtime == "0123456789ABCDEF" && parsed.build == "pure Mio Native AOT", "full and padded text");
+    testing.expect(parsed.tick_hz == 24000000 && !parsed.sealed, "unsealed producer clock");
+    put_word(data, 120, completed);
+    array.push(data, uint8(42));
+    kaku sealed = decode_header(data, len(data)).header;
+    moshi (sealed == mu) { testing.fail("full file buffer must allow header decoding"); kaesu; }
+    testing.expect(sealed.sealed, "DONE records the producer seal");
+}
+
+waza test_decode_header_boundaries_and_diagnostics() -> unit {
+    kaku data = header(1, "v1", iie, iie);
+    testing.expect(decode_header(data, -1).error == header_invalid, "negative length");
+    testing.expect(decode_header(data, 129).error == header_invalid, "length exceeds buffer");
+    testing.expect(decode_header(data, 127).error == header_truncated, "unread final byte");
+    put_word(data, 8, 9);
+    testing.expect(decode_header(data, 128).error == header_unknown_version, "unknown schema");
+    data[0] = uint8(0);
+    testing.expect(decode_header(data, 128).error == header_invalid_magic, "magic precedes schema");
+}
+
+waza test_decode_header_rejects_untrusted_metadata() -> unit {
+    kaku data = header(1, "v1", iie, iie);
+    put_word(data, 48, 1);
+    kaku bad_sum = decode_header(data, 128);
+    testing.expect(bad_sum.error == header_invalid && bad_sum.header == mu, "unsealed checksum mismatch");
+    kaku offsets = [16, 24, 32, 40, 48, 63, 71, 87, 111, 120];
+    kaku values = [1, 2, 1, 4, 0, 1, 1, 1, 1, 1];
+    kaku at = 0;
+    aida (at < len(offsets)) {
+        kaku changed = array.clone(data);
+        changed[offsets[at]] = uint8(values[at]);
+        put_word(changed, 112, checksum(changed, 0, 112));
+        testing.expect(decode_header(changed, 128).error == header_invalid, "invalid V1 metadata");
+        at = at + 1;
+    }
+}

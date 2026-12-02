@@ -1552,6 +1552,13 @@ def formatter_checks(report, cli, work):
                  required=False, seconds=round(seconds, 1))
 
 
+def flight_recorder_check(report, cli, suite):
+    name = "flight-recorder-" + suite
+    script = ROOT / "tests/runtime-flight-recorder" / suite / "verify.py"
+    code, out, err, seconds = run(report, name, [sys.executable, script, "--mio", cli], timeout=180)
+    report.check(name, "PASS" if code == 0 else "FAIL", "native", brief(err or out), seconds=round(seconds, 1))
+
+
 def linux(args, target="linux-amd64"):
     profile = LINUX_PROFILES[target]
     report = Report(target, args.output)
@@ -1636,6 +1643,7 @@ def linux(args, target="linux-amd64"):
     embedded_checks(report, cli, core, target, work)
     if target == "linux-amd64":
         linux_ffi_embedded(report, cli, core, work)
+        flight_recorder_check(report, cli, "header")
     smoke(report, cli, target, work)
     mio_run_protocol(report, cli, work)
     os_process_protocol(report, cli, work)
@@ -1743,11 +1751,8 @@ def follower(args, target):
                      "" if same else "the Linux cross build (A) differs from this host's native build (B)")
         smoke(report, cli, target, work)
         if target == "darwin-arm64":
-            for suite in ("core", "gc", "threads"):
-                name = "flight-recorder-" + suite
-                script = ROOT / "tests/runtime-flight-recorder" / suite / "verify.py"
-                code, out, err, seconds = run(report, name, [sys.executable, script, "--mio", cli], timeout=180)
-                report.check(name, "PASS" if code == 0 else "FAIL", "native", brief(err or out), seconds=round(seconds, 1))
+            for suite in ("core", "gc", "threads", "header"):
+                flight_recorder_check(report, cli, suite)
             darwin_profile(report, cli, work)
             darwin_worker_baseline(report, cli, work / "worker-baseline")
             darwin_thread_core(report, cli, work / "thread-core")
