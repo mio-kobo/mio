@@ -1552,10 +1552,10 @@ def formatter_checks(report, cli, work):
                  required=False, seconds=round(seconds, 1))
 
 
-def flight_recorder_check(report, cli, suite):
-    name = "flight-recorder-" + suite
+def flight_recorder_check(report, cli, suite=""):
+    name = "flight-recorder-" + suite if suite else "darwin-flight-recorder"
     script = ROOT / "tests/runtime-flight-recorder" / suite / "verify.py"
-    code, out, err, seconds = run(report, name, [sys.executable, script, "--mio", cli], timeout=180)
+    code, out, err, seconds = run(report, name, [sys.executable, script, "--mio", cli], timeout=180 if suite else 420)
     report.check(name, "PASS" if code == 0 else "FAIL", "native", brief(err or out), seconds=round(seconds, 1))
 
 
@@ -1754,6 +1754,7 @@ def follower(args, target):
         if target == "darwin-arm64":
             for suite in ("core", "gc", "threads", "header", "reader", "records", "checks", "inspect", "build", "options"):
                 flight_recorder_check(report, cli, suite)
+            flight_recorder_check(report, cli)
             darwin_profile(report, cli, work)
             darwin_worker_baseline(report, cli, work / "worker-baseline")
             darwin_thread_core(report, cli, work / "thread-core")
