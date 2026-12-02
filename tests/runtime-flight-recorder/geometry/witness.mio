@@ -1,0 +1,57 @@
+yobu "kiso/array";
+yobu "kiso/bytes";
+yobu "kiso/convert";
+yobu "kiso/encoding/mttd";
+yobu "kiso/fs";
+yobu "kiso/math";
+yobu "kiso/os";
+
+waza number(text: string) -> int64 {
+    kaku value = convert.parse_int(text);
+    moshi (value == mu) { math.fail("expected integer"); kaesu 0; }
+    kaesu value;
+}
+
+waza decode(path: string, available: int64) -> unit {
+    kaku source = fs.read_all(path);
+    moshi (source.error != mu) { math.fail("cannot read fixture"); }
+    kaku before = array.clone(source.data);
+    kaku result = mttd.decode_v2_header(source.data, available);
+    moshi (!bytes.equal(before, source.data)) { math.fail("decoder mutated input"); }
+    chant(result.error);
+    kaku h = result.header;
+    moshi (h == mu) { chant("absent"); kaesu; }
+    chant(h.producers); chant(h.total); chant(h.stride); chant(h.budget);
+    chant(h.flags); chant(h.tick_hz); chant(h.runtime); chant(h.build); chant(h.sealed);
+    moshi (len(h.capacities) != 4 || len(h.offsets) != 4) { math.fail("expected four descriptors"); }
+    kaku i = 0;
+    aida (i < 4) { chant(h.capacities[i]); chant(h.offsets[i]); i = i + 1; }
+}
+
+waza encode(args: []string) -> unit {
+    kaku caps: []int64 = [];
+    kaku i = 10;
+    aida (i < len(args)) { array.push(caps, number(args[i])); i = i + 1; }
+    kaku before = array.clone(caps);
+    kaku config = mttd.V2Config { producers: number(args[3]), budget: number(args[4]), flags: number(args[5]),
+        tick_hz: number(args[6]), runtime: args[7], build: args[8], sealed: args[9] == "1", capacities: caps };
+    kaku result = mttd.encode_v2_header(config);
+    moshi (len(before) != len(config.capacities)) { math.fail("encoder resized capacities"); }
+    i = 0;
+    aida (i < len(before)) {
+        moshi (before[i] != config.capacities[i]) { math.fail("encoder mutated capacities"); }
+        i = i + 1;
+    }
+    moshi (result.error == 0) {
+        kaku copy = mttd.encode_v2_header(config);
+        moshi (copy.error != 0 || len(copy.data) != 320) { math.fail("second encoding failed"); }
+        copy.data[0] = uint8(0);
+        moshi (result.data[0] != uint8(77)) { math.fail("encoded headers share storage"); }
+    }
+    chant(result.error); chant(len(result.data));
+    moshi (result.error == 0 && fs.write_all(args[2], result.data).error != mu) { math.fail("cannot write header"); }
+}
+
+kaku args = os.arguments();
+moshi (len(args) == 4 && args[1] == "decode") { decode(args[2], number(args[3])); }
+sore { moshi (len(args) >= 10 && args[1] == "encode") { encode(args); } sore { os.exit(64); } }

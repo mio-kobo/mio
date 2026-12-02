@@ -61,6 +61,8 @@ Each producer stores the new slot sequence before replacing its payload. An ARM6
 
 V1 supports local sequence numbers through `2^52 − 1`. An attempted event beyond this limit leaves the final window and GC cycle counter intact. At normal shutdown the program reports `E_TRACE_SEQUENCE_LIMIT` on stderr, exits with status 74 and leaves the file unsealed. A reported synchronization failure uses `E_TRACE_SYNC`. Initialization errors use `E_TRACE`.
 
+The V2 header codec defines configurable per-class capacities and a total byte budget. [V2 header layout](trace-tail-v2.md)
+
 ## Supported profiles and limits
 
 The recording backend currently supports pure Mio Darwin ARM64 executables, including GC stress and observation. The Linux x64 compiler can cross-build a Darwin ARM64 image and inspect traces offline. External C ABI, shared libraries and concurrent Old GC diagnostic worker profiles are outside this recorder profile. Ordinary builds omit the recorder.
