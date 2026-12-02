@@ -34,6 +34,8 @@ Inspect and stats report both the completion seal and retained history. A sealed
 
 `check` distinguishes contradictions in the available evidence (`confirmed`), open transitions at a history boundary (`possible`) and comparisons that lack necessary evidence (`insufficient`). A confirmed violation gives `check` exit status 1. An epoch request may abort before the world stops. A parked mutator can acknowledge a later epoch before resuming. Compare events by local sequence within each ring. Use `tick_hz` to convert elapsed ticks into seconds.
 
+The checker uses the order of events from each producer to validate worker generations and registry requests. A damaged row can hide a later generation or the start of a collection. A retained row at the named start sequence can still disprove a GC context. A worker can acknowledge one epoch and remain parked across later epochs. Its exit from the safepoint refers to the first acknowledged epoch. Two separate park calls can also observe the same epoch during a change of registry owner.
+
 | Evidence | Meaning |
 | --- | --- |
 | Process and managed-thread lifetimes | Main emits process boundaries. A worker emits create and exit with a generation-tagged ID, plus park and unpark around supported native blocking regions. |

@@ -1,0 +1,208 @@
+yobu "kiso/runtime/gc";
+yobu "kiso/runtime/ir";
+yobu "kiso/runtime/cpu/aarch64";
+yobu "kiso/aot/arm64";
+yobu "kiso/aot/macho";
+yobu "kiso/aot/sign";
+yobu "kiso/array";
+yobu "kiso/fs";
+yobu "kiso/os";
+
+waza emit(code: arm64.Assembler, instruction: arm64.Instruction) -> unit {
+    moshi (arm64.assembler_emit(code, instruction) != mu) { os.exit(70); }
+}
+
+waza load_literal(code: arm64.Assembler, register: int64, value: int64) -> unit {
+    emit(code, arm64.movz_x(register, value, 0));
+}
+
+waza load_globals(code: arm64.Assembler, patches: []macho.AddressPatch, register: int64) -> unit {
+    kaku at = len(code.words);
+    emit(code, arm64.movz_x(register, 0, 0));
+    emit(code, arm64.movz_x(register, 0, 0));
+    array.push(patches, macho.AddressPatch {at_word: at, add_at_word: at + 1,
+        target: macho.data_target(), target_offset: 0, register: register});
+}
+
+teisu read_clock = 9000;
+teisu wait_for_release = 9001;
+teisu publish_next_epoch = 9002;
+teisu context_offset = 64;
+teisu registry_offset = 512;
+teisu events_offset = 640;
+teisu next_event_pointer = 56;
+teisu publication_flag = 48;
+
+// Insert one collector handoff between the initial owner and epoch loads.
+// The wait loop's separate epoch load must remain exactly as emitted.
+waza handoff_functions() -> []ir.Function {
+    kaku source = gc.safepoint_program_recorded(1, hai);
+    kaku functions: []ir.Function = [];
+    kaku owner_reads = 0;
+    kaku initial_reads = 0;
+    kaku loop_reads = 0;
+    kaku index = 0;
+    aida (index < len(source)) {
+        kaku original = source[index];
+        moshi (original.name == "gc_park_locked") {
+            kaku parked = ir.function(original.name);
+            kaku waiting = iie;
+            kaku cursor = 0;
+            aida (cursor < len(original.steps)) {
+                kaku step = original.steps[cursor];
+                moshi (step.kind == ir.label && step.name == "wait") { waiting = hai; }
+                moshi (!waiting && step.kind == ir.acquire_load && step.left == 10 &&
+                    step.immediate == gc.gc_registry_owner && step.destination == 11) {
+                    owner_reads = owner_reads + 1;
+                }
+                moshi (step.kind == ir.acquire_load && step.left == 10 &&
+                    step.immediate == gc.gc_registry_epoch && step.destination == 12) {
+                    moshi (waiting) { loop_reads = loop_reads + 1; }
+                    sore {
+                        moshi (owner_reads != 1) { os.exit(71); }
+                        ir.call(parked, publish_next_epoch, 23, [0]);
+                        initial_reads = initial_reads + 1;
+                    }
+                }
+                array.push(parked.steps, step);
+                cursor = cursor + 1;
+            }
+            array.push(functions, parked);
+        }
+        index = index + 1;
+    }
+    moshi (len(functions) != 1 || owner_reads != 1 || initial_reads != 1 || loop_reads != 1) {
+        os.exit(71);
+    }
+    kaku clock = ir.function("platform_now");
+    ir.call(clock, read_clock, 1, []);
+    ir.put(clock, ir.result, 0, 1, 0, 0);
+    array.push(functions, clock);
+    kaku wait = ir.function("platform_wait");
+    ir.call(wait, wait_for_release, 1, []);
+    ir.put(wait, ir.result, 0, 1, 0, 0);
+    array.push(functions, wait);
+    kaesu functions;
+}
+
+waza main() -> unit {
+    kaku args = os.arguments();
+    moshi (len(args) != 2) { os.exit(64); kaesu; }
+    kaku functions = handoff_functions();
+    kaku bindings = [
+        ir.Binding {operation: read_clock, slot: 0, arguments: [], result_bits: 64},
+        ir.Binding {operation: wait_for_release, slot: 1, arguments: [], result_bits: 64},
+        ir.Binding {operation: publish_next_epoch, slot: 2, arguments: [0], result_bits: 64},
+        ir.Binding {operation: gc.abort_runtime, slot: 3, arguments: [0], result_bits: 64},
+        ir.Binding {operation: gc.flight_event_operation, slot: 4, arguments: [0, 1, 2], result_bits: 64}
+    ];
+    kaku code = arm64.assembler();
+    kaku patches: []macho.AddressPatch = [];
+    load_globals(code, patches, 7);
+    kaku binding_patches: []int64 = [];
+    kaku index = 0;
+    aida (index < len(bindings)) {
+        array.push(binding_patches, len(code.words));
+        emit(code, arm64.movz_x(9, 0, 0));
+        emit(code, arm64.movz_x(9, 0, 0));
+        emit(code, arm64.str_x(9, 7, index * 8));
+        index = index + 1;
+    }
+    emit(code, arm64.add_imm_x(9, 7, events_offset, iie));
+    emit(code, arm64.str_x(9, 7, next_event_pointer));
+    emit(code, arm64.add_imm_x(0, 7, context_offset, iie));
+    emit(code, arm64.str_x(7, 0, gc.thread_imports));
+    emit(code, arm64.add_imm_x(10, 7, registry_offset, iie));
+    emit(code, arm64.str_x(10, 0, gc.thread_registry));
+    load_literal(code, 9, 7);
+    emit(code, arm64.str_x(9, 10, gc.gc_registry_epoch));
+    load_literal(code, 9, 4096);
+    emit(code, arm64.str_x(9, 10, gc.gc_registry_owner));
+    load_literal(code, 9, 9);
+    emit(code, arm64.str_x(9, 10, gc.gc_registry_heartbeat));
+    arm64.assembler_bl(code, "probe_gc_park_locked");
+    load_globals(code, patches, 7);
+    // The next collector publishes its owner after the prior park observed zero.
+    emit(code, arm64.add_imm_x(10, 7, registry_offset, iie));
+    load_literal(code, 9, 8192);
+    emit(code, arm64.str_x(9, 10, gc.gc_registry_owner));
+    emit(code, arm64.add_imm_x(0, 7, context_offset, iie));
+    arm64.assembler_bl(code, "probe_gc_park_locked");
+    load_globals(code, patches, 7);
+    load_literal(code, 0, 1);
+    emit(code, arm64.add_imm_x(1, 7, events_offset, iie));
+    load_literal(code, 2, 64);
+    load_literal(code, 16, 4);
+    emit(code, arm64.svc(128));
+    load_literal(code, 0, 0);
+    load_literal(code, 16, 1);
+    emit(code, arm64.svc(128));
+    kaku error = aarch64.emit_program(code, functions, bindings, 5, "probe");
+    moshi (error != "") {
+        chant(error);
+        os.exit(72);
+        kaesu;
+    }
+    kaku callback_offsets: []int64 = [];
+    // A constant clock and a releasing wait bound the second park.
+    array.push(callback_offsets, len(code.words));
+    load_literal(code, 0, 100);
+    emit(code, arm64.ret());
+    array.push(callback_offsets, len(code.words));
+    emit(code, arm64.str_x(31, 19, registry_offset + gc.gc_registry_owner));
+    load_literal(code, 0, 0);
+    emit(code, arm64.ret());
+    // Only the first callback injects collector writes: registry owner clears,
+    // then the next collector publishes its epoch before publishing its owner.
+    array.push(callback_offsets, len(code.words));
+    emit(code, arm64.ldr_x(9, 19, publication_flag));
+    arm64.assembler_cbnz_x(code, 9, "already_published");
+    load_literal(code, 9, 1);
+    emit(code, arm64.str_x(9, 19, publication_flag));
+    emit(code, arm64.ldr_x(10, 0, gc.thread_registry));
+    emit(code, arm64.str_x(31, 10, gc.gc_registry_owner));
+    load_literal(code, 9, 8);
+    emit(code, arm64.str_x(9, 10, gc.gc_registry_epoch));
+    arm64.assembler_label(code, "already_published");
+    load_literal(code, 0, 0);
+    emit(code, arm64.ret());
+    array.push(callback_offsets, len(code.words));
+    load_literal(code, 16, 1);
+    emit(code, arm64.svc(128));
+    array.push(callback_offsets, len(code.words));
+    // The production callback supplies the event kind and initial epoch.
+    emit(code, arm64.ldr_x(9, 19, next_event_pointer));
+    emit(code, arm64.str_x(1, 9, 0));
+    emit(code, arm64.str_x(2, 9, 8));
+    emit(code, arm64.add_imm_x(9, 9, 16, iie));
+    emit(code, arm64.str_x(9, 19, next_event_pointer));
+    load_literal(code, 0, 0);
+    emit(code, arm64.ret());
+    index = 0;
+    aida (index < len(bindings)) {
+        array.push(patches, macho.AddressPatch {
+            at_word: binding_patches[index], add_at_word: binding_patches[index] + 1,
+            target: macho.text_target(), target_offset: callback_offsets[index] * 4, register: 9});
+        index = index + 1;
+    }
+    kaku assembled = arm64.assembler_assemble(code);
+    moshi (assembled.error != mu) {
+        os.exit(73);
+        kaesu;
+    }
+    kaku image = macho.executable(macho.ImageSpec {
+            words: assembled.words, constants: [], globals: 96, patches: patches });
+    moshi (image.error != mu) {
+        os.exit(74);
+        kaesu;
+    }
+    kaku signed = sign.adhoc(image.bytes);
+    moshi (signed.error != "") {
+        os.exit(75);
+        kaesu;
+    }
+    moshi (fs.write_all(args[1], signed.bytes).error != mu || os.chmod(args[1], 448) != 0) {
+        os.exit(76);
+    }
+}
+main();
