@@ -58,6 +58,7 @@ func nativeRuntimeDeclarations(path string) *packageUnit {
 		}
 		add("arg_copy", integer, bytes)
 		add("chmod", text, integer)
+		add("replace_file", text, text)
 		add("spawn_test", text, arguments, text, text, text, integer)
 	}
 	return unit

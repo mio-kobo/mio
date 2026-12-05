@@ -243,7 +243,7 @@ def cli_build(report, label, cli, entry, target, output, extra=(), cwd=ROOT, env
     return ok, reason, seconds
 
 
-def cli_chain(report, first, target, work, engine="native", checks=False):
+def cli_chain(report, first, target, work, engine="native", checks=False, validate_image=None):
     """first builds selfhost/cli -> B, B -> C, C -> D for `target`; requires B == C == D. Returns the path of B."""
     suffix = EXE.get(target, "")
     paths = {"A": Path(first)}
@@ -253,6 +253,8 @@ def cli_chain(report, first, target, work, engine="native", checks=False):
         if not report.check("cli-stage-" + name, "PASS" if ok else "FAIL", engine,
                             "" if ok else "%s could not build stage %s: %s" % (previous, name, reason),
                             seconds=round(seconds, 1), built_by=previous, detail=reason if ok else ""):
+            return None
+        if validate_image is not None and not validate_image(report, name, output):
             return None
         paths[name] = output
         report.hashes["cli-" + name] = sha256(output)

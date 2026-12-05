@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import uuid
+import tempfile
 import math
 from contextlib import contextmanager
 
@@ -21,6 +22,7 @@ for extra_dir in (ROOT / "scripts/ci", ROOT / "scripts/distribution"):
 
 from seed_evidence import NATIVE_V21, seed_identity
 import seed_source
+import native_bootstrap
 
 TARGETS = {"linux-amd64": ("Linux", "x86_64"), "macos-arm64": ("Darwin", "arm64")}
 ACTIVE_SEED = seed_identity(NATIVE_V21)
@@ -112,6 +114,50 @@ def execute(argv, timeout, env=None):
     if status == "FAIL" and not reason:
         reason = "process exited with code " + str(code)
     return code, out, err, status, reason, round((time.monotonic() - started) * 1000)
+
+
+def build_native_compiler(seed, compiler, directory, timeout, env):
+    records = []
+    build = dict(name="current-source-native-compiler", seed_kind=NATIVE_V21, seed_sha256=SEED_SHA256,
+                 stages=records, artifacts=[], duration_ms=0)
+    # Quick results often live under SOURCE. Only copy verified binaries there
+    # after building in a private directory outside the read-only checkout.
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="mio-bootstrap-") as tmp:
+        output = Path(tmp).resolve()
+        prefix = native_bootstrap.sandbox(ROOT, seed, output)
+        for name, image, command in native_bootstrap.stages(ROOT, seed, output):
+            argv = list(map(str, [*prefix, *command]))
+            _, out, err, status, reason, duration = execute(argv, timeout, env)
+            log = directory / (name + "-build.log")
+            log.write_bytes(out + err)
+            build["artifacts"].append(str(log))
+            build["duration_ms"] += duration
+            row = dict(name=name, command=argv, status=status)
+            records.append(row)
+            if status == "PASS":
+                try:
+                    seed_source.verify_macho_arm64(image)
+                except (OSError, ValueError) as error:
+                    status, reason = "FAIL", str(error)
+            if status == "PASS":
+                verify = ["/usr/bin/codesign", "--verify", "--strict", str(image)]
+                _, out, err, status, reason, duration = execute(verify, 60, env)
+                signature = directory / (name + "-signature.log")
+                signature.write_bytes(out + err)
+                build["artifacts"].append(str(signature))
+                build["duration_ms"] += duration
+                row["signature_command"] = verify
+            row["status"] = status
+            build.update(status=status, reason=reason)
+            if status != "PASS":
+                return build
+            row["sha256"] = sha256(image)
+            if name == "bootstrap-stage":
+                build["stage_sha256"] = row["sha256"]
+            else:
+                shutil.copy2(image, compiler)
+                build["compiler_sha256"] = row["sha256"]
+    return build
 
 
 def assess(kind, code, out, status, reason):
@@ -371,17 +417,7 @@ def run(args):
                     exit_code = 2
                     continue
                 if native_build is None:
-                    argv = [str(seed.resolve()), "build", "selfhost/cli", "--bunko-root", str(ROOT / "bunko"), "-o", str(native_compiler)]
-                    code, out, err, status, reason, duration = execute(argv, module_timeout, env)
-                    log = directory / "native-compiler-build.log"
-                    log.write_bytes(out + err)
-                    if status == "PASS" and (not native_compiler.is_file() or native_compiler.stat().st_size == 0):
-                        status, reason = "FAIL", "compiler build produced no binary"
-                    native_build = dict(name="current-source-native-compiler", command=argv, status=status,
-                                        reason=reason, duration_ms=duration, artifacts=[str(log)],
-                                        seed_kind=NATIVE_V21, seed_sha256=SEED_SHA256)
-                    if status == "PASS":
-                        native_build["compiler_sha256"] = sha256(native_compiler)
+                    native_build = build_native_compiler(seed.resolve(), native_compiler, directory, module_timeout, env)
                     report["builds"].append(native_build)
                 if native_build["status"] != "PASS":
                     item.update(status="NOT_RUN", reason="current-source compiler build failed; see builds",
@@ -391,7 +427,7 @@ def run(args):
                 module_env["MIO_CI_MIO"] = str(native_compiler)
                 module_env["MIO_CI_SEED"] = str(seed.resolve())
                 item["compiler"] = dict(path=str(native_compiler), sha256=native_build["compiler_sha256"],
-                                        seed_kind=NATIVE_V21, seed_sha256=SEED_SHA256)
+                                        seed_kind=NATIVE_V21, seed_sha256=SEED_SHA256, stage_sha256=native_build["stage_sha256"])
             elif engine == "reference":
                 tools = module.get("reference_tools", ["mio"])
                 for tool in tools:

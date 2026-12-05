@@ -6,7 +6,7 @@ tags, releases and archive branches through one reviewed implementation.
 from dataclasses import dataclass
 import re
 
-from versions import STABLE_VERSION, stable_version  # noqa: F401  (re-exported API)
+from versions import STABLE_VERSION, parse_version, stable_version  # noqa: F401  (re-exported API)
 
 # DEPRECATED: the frozen GF4 executable is no longer a trusted seed for any CI run. This pin only identifies the historical immutable v2.1.0
 # release asset (it must keep matching that asset); CI bootstraps from NATIVE_V21_SEED_SHA256 below.
@@ -47,6 +47,18 @@ NATIVE_V21 = 'native-v21'
 ACTIVE_SEED_KIND = NATIVE_V21
 SEED_KINDS = (GF4, NATIVE_V21)
 GF4_LOGS = SEED_LOGS  # Historical evidence uses the same set of execution logs.
+
+
+def uses_bootstrap_stage(version, kind):
+    return kind == NATIVE_V21 and stable_version(version) and parse_version(version).base >= (2, 2, 0)
+
+
+def seed_logs(version, kind):
+    if not uses_bootstrap_stage(version, kind):
+        return SEED_LOGS
+    return tuple(name for name in SEED_LOGS if name != 'seed-build-A.log') + (
+        'seed-build-stage.log', 'stage-build-A.log',
+        *(f'signature-{name}.log' for name in ('stage', 'A', 'B', 'C', 'D')))
 
 
 @dataclass(frozen=True)
@@ -112,10 +124,11 @@ def valid_run(run):
 def validate_seed(seed, source, version, run, kind=ACTIVE_SEED_KIND):
     """Require complete hosted evidence for the selected seed, release and attempt."""
     identity = seed_identity(kind)
+    staged = uses_bootstrap_stage(version, kind)
     if (identity is None or not stable_version(version)
             or not re.fullmatch(r'[0-9a-f]{40}', source)
             or not valid_run(run)
-            or seed['schema_version'] != 2 or seed['suite'] != identity.suite
+            or seed['schema_version'] != (3 if staged else 2) or seed['suite'] != identity.suite
             or seed['status'] != 'PASS'
             or seed['seed'] != seed_record(identity, kind)
             or seed['target'] != 'darwin-arm64' or seed['source_sha'] != source
@@ -135,9 +148,14 @@ def validate_seed(seed, source, version, run, kind=ACTIVE_SEED_KIND):
     checks = {c['name']: c for c in seed['checks']}
     required = dict.fromkeys(('distribution-input', 'release-context', 'runner-os-arch',
                               'seed-source', 'seed-pin', 'seed-release-attestation', 'seed-signature'), 'host')
-    required.update(dict.fromkeys(('seed-build-A', 'cli-fixed-point',
+    required.update(dict.fromkeys(('cli-fixed-point',
                                   *('cli-stage-' + stage for stage in 'BCD'),
                                   *('cross-stage-a ' + name for name in CROSS_TARGETS)), 'native'))
+    if staged:
+        required.update({'seed-build-stage': 'native', 'stage-build-A': 'native'})
+        required.update({f'signature-{name}': 'host' for name in ('stage', 'A', 'B', 'C', 'D')})
+    else:
+        required['seed-build-A'] = 'native'
     if (len(checks) != len(seed['checks'])
             or any(c['required'] and c['status'] != 'PASS' for c in seed['checks'])
             or any(checks.get(name, {}).get('status') != 'PASS'
@@ -147,13 +165,23 @@ def validate_seed(seed, source, version, run, kind=ACTIVE_SEED_KIND):
             or not hashes['cli-B'] == hashes['cli-C'] == hashes['cli-D']):
         raise ValueError('Trusted seed chain is incomplete or differs at the fixed point')
 
+    if staged:
+        stage_hash = hashes.get('bootstrap-stage', '')
+        stage = checks['seed-build-stage']
+        if (not re.fullmatch(r'[0-9a-f]{64}', stage_hash)
+                or stage.get('package') != 'selfhost/bootstrap-stage'
+                or stage.get('built_by_sha256') != identity.sha256
+                or checks['stage-build-A'].get('built_by_sha256') != stage_hash
+                or checks['signature-stage'].get('sha256') != stage_hash
+                or any(checks['signature-' + name].get('sha256') != hashes['cli-' + name] for name in 'ABCD')):
+            raise ValueError('Trusted bootstrap stage is not bound to the seed and signed CLI chain')
     for target in CROSS_TARGETS:
         cross = checks['cross-stage-a ' + target]
         sha = hashes.get('stage-a-' + target, '')
         if not re.fullmatch(r'[0-9a-f]{64}', sha) or cross.get('B') != sha or cross.get('C') != sha:
             raise ValueError('Trusted seed cross builds must agree')
     logs = seed['logs']
-    if set(logs) != set(SEED_LOGS) or any(not re.fullmatch(r'[0-9a-f]{64}', sha) for sha in logs.values()):
+    if set(logs) != set(seed_logs(version, kind)) or any(not re.fullmatch(r'[0-9a-f]{64}', sha) for sha in logs.values()):
         raise ValueError('Trusted seed execution logs are incomplete')
 
 

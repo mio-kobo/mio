@@ -46,6 +46,7 @@ type directoryState struct {
 func Register(registry *mma.ModuleRegistry) error {
 	return registry.RegisterModule(mma.ModuleDefinition{Path: modulePath, Functions: []mma.FunctionDefinition{
 		definition("open", []mma.Type{mma.TypeString, mma.TypeInt64}, mma.TypeResource, openFile),
+		definition("create_exclusive", []mma.Type{mma.TypeString}, mma.TypeResource, createExclusive),
 		definition("file_status", []mma.Type{mma.TypeResource, mma.TypeBytes}, mma.TypeString, fileStatus),
 		definition("read", []mma.Type{mma.TypeResource, mma.TypeBytes, mma.TypeInt64, mma.TypeInt64, mma.TypeBytes}, mma.TypeString, readFile),
 		definition("write", []mma.Type{mma.TypeResource, mma.TypeBytes, mma.TypeInt64, mma.TypeInt64, mma.TypeBytes}, mma.TypeString, writeFile),
@@ -106,12 +107,24 @@ func openFile(call *mma.CallContext) error {
 	default:
 		err = errors.New("invalid file open mode")
 	}
+	return openHandle(call, path, flags, 0o666, err)
+}
+
+func createExclusive(call *mma.CallContext) error {
+	path, err := argumentString(call, 0)
+	if err != nil {
+		return err
+	}
+	return openHandle(call, path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600, nil)
+}
+
+func openHandle(call *mma.CallContext, path string, flags int, perm os.FileMode, err error) error {
 	state := &fileState{err: err}
 	if err == nil {
 		if strings.IndexByte(path, 0) >= 0 {
 			state.err = syscall.EINVAL
 		} else {
-			state.file, state.err = os.OpenFile(path, flags, 0o666)
+			state.file, state.err = os.OpenFile(path, flags, perm)
 		}
 	}
 	resource, err := call.CreateResource(fileResource, state, func(value any) error {
