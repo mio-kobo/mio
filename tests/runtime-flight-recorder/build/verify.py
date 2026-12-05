@@ -55,6 +55,31 @@ def signed_pages(image):
     return hashlib.sha256(data).hexdigest()
 
 
+def verify_rebuild(mio, work, bunko):
+    source, image = work / "rebuild.mio", work / "rebuild"
+    command = [mio, "build", source, "--bunko-root", bunko, "-o", image]
+    source.write_text("chant(17);\n")
+    run(command, ROOT)
+    require(run([image], work) == b"17\n", "first executable")
+    with image.open("rb") as previous:
+        old_bytes = previous.read()
+        old_inode = image.stat().st_ino
+        source.write_text("chant(83);\n")
+        capture = work / "replacement.mttd"
+        run(command + ["--record=" + str(capture)], ROOT)
+        require(image.stat().st_ino != old_inode, "reused executed inode")
+        previous.seek(0)
+        require(previous.read() == old_bytes, "changed previously published bytes")
+        signed_pages(image)
+        require(run([image], work) == b"83\n", "replacement executable")
+        trace_streams(capture.read_bytes(), 1)
+    published = image.stat().st_ino, image.read_bytes()
+    source.write_text("chant(\n")
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=60)
+    require(result.returncode == 1, "invalid rebuild succeeded")
+    require((image.stat().st_ino, image.read_bytes()) == published, "failed rebuild changed executable")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mio", required=True, type=Path)
@@ -73,6 +98,8 @@ def main():
         run([mio, "build", HERE / "witness.mio", "--bunko-root", bunko, "-o", builder], ROOT)
         scalar = work / "scalar.mio"
         scalar.write_text("chant(42);\n")
+        if not args.cross:
+            verify_rebuild(mio, work, bunko)
         cases = [("single", scalar, b"42\n", "normal"), ("workers", WORKER, JOINED, "normal"),
                  ("observe", HERE.parent / "gc/live.mio", b"125\n", "stress-observed"),
                  ("anonymous", scalar, b"42\n", "normal"), ("anonymous-worker", WORKER, JOINED, "normal")]

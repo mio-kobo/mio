@@ -150,12 +150,19 @@ class ContractTests(unittest.TestCase):
     def test_native_current_source_build_is_reused(self):
         modules = {name: dict(module=name, targets=["linux-amd64"], suites=["quick"], script="fake.sh") for name in ("one", "two")}
         builds = []
+        signatures = []
+        image = bytes.fromhex("cffaedfe0c0000010000000002000000") + bytes(16)
         def execute(argv, timeout, env):
-            if argv[1] == "build":
+            if "/usr/bin/sandbox-exec" in argv:
+                self.assertIn("PATH=", argv)
+                self.assertIn("SOURCE=" + str(runner.ROOT), argv)
+                self.assertNotIn(runner.ROOT, Path(argv[-1]).parents)
                 builds.append(argv)
-                Path(argv[-1]).write_bytes(b"current compiler")
+                Path(argv[-1]).write_bytes(image)
+            elif argv[0] == "/usr/bin/codesign":
+                signatures.append(Path(argv[-1]).name)
             else:
-                self.assertEqual(Path(env["MIO_CI_MIO"]).read_bytes(), b"current compiler")
+                self.assertEqual(Path(env["MIO_CI_MIO"]).read_bytes(), image)
                 Path(env["MIO_CI_CHECKS"]).write_text('{"name":"native","kind":"mio","layer":"native","status":"PASS"}\n')
             return 0, b"", b"", "PASS", "", 1
         with tempfile.TemporaryDirectory() as directory:
@@ -163,7 +170,11 @@ class ContractTests(unittest.TestCase):
             seed.write_bytes(b"seed")
             with patch.object(runner, "SEED_SHA256", runner.hashlib.sha256(b"seed").hexdigest()):
                 code, report = self.dispatch(modules, execute=execute, MIO_NATIVE_SEED=str(seed))
-        self.assertEqual((code, report["status"], len(builds)), (0, "PASS", 1))
+        self.assertEqual((code, report["status"], len(builds)), (0, "PASS", 2))
+        self.assertEqual(signatures, ["bootstrap-stage", "mio-A"])
+        self.assertIn("selfhost/bootstrap-stage", builds[0])
+        self.assertEqual(builds[1][-2], builds[0][-1])
+        self.assertEqual(report["builds"][0]["stage_sha256"], runner.hashlib.sha256(image).hexdigest())
 
     def test_failed_source_build_cannot_pass_or_rebuild_per_module(self):
         modules = {name: dict(module=name, targets=["linux-amd64"], suites=["quick"], script="fake.sh", required_checks=["native", "independent"]) for name in ("one", "two")}
@@ -403,9 +414,9 @@ exit "$result"
     def test_reference_check_cannot_satisfy_native_module(self):
         modules = {"fake": dict(module="fake", targets=["linux-amd64"], suites=["quick"], script="fake.sh")}
         def execute(argv, timeout, env):
-            if argv[1] == "build":
-                Path(argv[-1]).write_bytes(b"compiler")
-            else:
+            if "/usr/bin/sandbox-exec" in argv:
+                Path(argv[-1]).write_bytes(bytes.fromhex("cffaedfe0c0000010000000002000000") + bytes(16))
+            elif argv[0] != "/usr/bin/codesign":
                 Path(env["MIO_CI_CHECKS"]).write_text('{"name":"native","kind":"go","layer":"supplementary","status":"PASS"}\n')
             return 0, b"", b"", "PASS", "", 1
         with tempfile.TemporaryDirectory() as directory:

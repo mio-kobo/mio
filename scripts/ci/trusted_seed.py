@@ -9,10 +9,11 @@ import shutil
 import sys
 from urllib.error import URLError
 
+import native_bootstrap
 from native_platforms import (ROOT, Report, brief, cli_build,
                               cli_chain, run, sha256, verify_host)
 from seed_source import SeedUnavailable, download_seed, verify_macho_arm64
-from seed_evidence import (ACTIVE_SEED_KIND, CROSS_TARGETS, GF4, SEED_KINDS, SEED_LOGS,
+from seed_evidence import (ACTIVE_SEED_KIND, CROSS_TARGETS, GF4, SEED_KINDS, seed_logs, uses_bootstrap_stage,
                            REPOSITORY, WORKFLOW, release_context, seed_identity, seed_record,
                            stable_version, valid_run)
 
@@ -21,6 +22,21 @@ from seed_evidence import (ACTIVE_SEED_KIND, CROSS_TARGETS, GF4, SEED_KINDS, SEE
 # Darwin ARM64. Keep the existing seed-build budget. The generated stages
 # and cross builds use the shorter current compiler timeout.
 SEED_BUILD_TIMEOUT = 7200
+
+
+def signed_generation(report, name, image):
+    try:
+        verify_macho_arm64(image)
+    except (OSError, ValueError) as error:
+        return report.check('signature-' + name, 'FAIL', 'host', str(error))
+    prefix = report.exec_prefix
+    try:
+        report.exec_prefix = []
+        code, out, err, _ = run(report, 'signature-' + name, ['/usr/bin/codesign', '--verify', '--strict', image])
+    finally:
+        report.exec_prefix = prefix
+    return report.check('signature-' + name, 'PASS' if code == 0 else 'FAIL', 'host',
+                        brief(err or out), sha256=sha256(image))
 
 
 def verify(output, local_seed=None, kind=ACTIVE_SEED_KIND):
@@ -32,6 +48,8 @@ def verify(output, local_seed=None, kind=ACTIVE_SEED_KIND):
     inputs = report.data.get('distribution_input', {})
     version = inputs.get('version', '')
     source = report.data['source_sha']
+    staged = uses_bootstrap_stage(version, kind)
+    report.data['schema_version'] = 3 if staged else 2
     inputs_match = (stable_version(version) and inputs.get('embedded_bunko') is True
                     and re.fullmatch(r'[0-9a-f]{40}', source) and inputs.get('source_sha') == source)
     if not report.check('distribution-input', 'PASS' if inputs_match else 'FAIL', 'host',
@@ -104,24 +122,34 @@ def verify(output, local_seed=None, kind=ACTIVE_SEED_KIND):
         return 1
     # The existing production sandbox denies network, source writes and
     # execution outside the seed and generated output directories.
-    report.exec_prefix = [
-        '/usr/bin/env', '-u', 'GH_TOKEN',
-        '/usr/bin/sandbox-exec', '-D', 'SEED=' + str(seed),
-        '-D', 'SOURCE=' + str(ROOT), '-D', 'OUT=' + str(work),
-        '-f', ROOT / 'tools/native-ci/production.sb',
-    ]
+    report.exec_prefix = native_bootstrap.sandbox(ROOT, seed, work)
     seed.chmod(0o500)
     first = work / 'mio-A'
-    code, out, err, seconds = run(report, 'seed-build-A',
-                            [seed, 'build', 'selfhost/cli', '--bunko-root', ROOT / 'bunko', '-o', first],
-                            timeout=SEED_BUILD_TIMEOUT, env={'PATH': ''})
-    if not report.check('seed-build-A', 'PASS' if code == 0 and first.is_file() else 'FAIL', 'native',
-                        '' if code == 0 and first.is_file() else f'exit {code}: {brief(err or out)}',
-                        seconds=round(seconds, 1)):
-        return 1
-    first.chmod(0o700)
-    report.hashes['cli-A'] = sha256(first)
-    compiler = cli_chain(report, first, report.target, work)
+    if staged:
+        for name, image, command in native_bootstrap.stages(ROOT, seed, work):
+            is_stage = name == 'bootstrap-stage'
+            label = 'seed-build-stage' if is_stage else 'stage-build-A'
+            builder = identity.sha256 if is_stage else report.hashes['bootstrap-stage']
+            code, out, err, seconds = run(report, label, command, timeout=SEED_BUILD_TIMEOUT)
+            ok = code == 0 and image.is_file()
+            if not report.check(label, 'PASS' if ok else 'FAIL', 'native', '' if ok else f'exit {code}: {brief(err or out)}',
+                                built_by_sha256=builder, package=native_bootstrap.PACKAGE if is_stage else 'selfhost/cli',
+                                seconds=round(seconds, 1)):
+                return 1
+            if not signed_generation(report, 'stage' if is_stage else 'A', image):
+                return 1
+            image.chmod(0o700)
+            report.hashes[name] = sha256(image)
+    else:
+        code, out, err, seconds = run(report, 'seed-build-A',
+                              [seed, 'build', 'selfhost/cli', '--bunko-root', ROOT / 'bunko', '-o', first],
+                              timeout=SEED_BUILD_TIMEOUT)
+        if not report.check('seed-build-A', 'PASS' if code == 0 and first.is_file() else 'FAIL', 'native',
+                            f'exit {code}: {brief(err or out)}', seconds=round(seconds, 1)):
+            return 1
+        first.chmod(0o700)
+        report.hashes['cli-A'] = sha256(first)
+    compiler = cli_chain(report, first, report.target, work, validate_image=signed_generation if staged else None)
     if compiler is None:
         return 1
     for target in CROSS_TARGETS:
@@ -137,7 +165,7 @@ def verify(output, local_seed=None, kind=ACTIVE_SEED_KIND):
                             '' if match else reason, B=hash_b, C=hash_c):
             return 1
         report.hashes['stage-a-' + target] = hash_b
-    report.data['logs'] = {name: sha256(report.logs / name) for name in SEED_LOGS
+    report.data['logs'] = {name: sha256(report.logs / name) for name in seed_logs(version, kind)
                            if local_seed is None or name != 'seed-release-attestation.log'}
     report.data['seed']['status'] = 'PASS'
     report.save()

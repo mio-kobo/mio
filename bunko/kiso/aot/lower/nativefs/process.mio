@@ -566,3 +566,48 @@ waza emit_real_path_runtime(code: arm64.Assembler) -> unit {
     emit(code, arm64.add_imm_x(31, 31, 64, iie));
     leave(code);
 }
+
+waza emit_replace_file(code: arm64.Assembler) -> unit {
+    arm64.assembler_label(code, "nativeos_replace_file");
+    moshi (arm64.assembler_label_word(code, "linux_abi") >= 0 || arm64.assembler_label_word(code, "windows_abi") >= 0) {
+        emit(code, arm64.movn_x(0, 0, 0));
+        emit(code, arm64.ret());
+        kaesu;
+    }
+    enter(code);
+    emit(code, arm64.sub_imm_x(31, 31, 64, iie));
+    emit(code, arm64.str_x(1, 31, 32));
+    emit(code, arm64.str_x(31, 31, 0));
+    emit(code, arm64.str_x(31, 31, 16));
+    arm64.assembler_bl(code, "nativefs_cpath");
+    arm64.assembler_cbz_x(code, 0, "nativeos_replace_bad");
+    emit(code, arm64.stp_x(0, 1, 31, 0));
+    emit(code, arm64.ldr_x(0, 31, 32));
+    arm64.assembler_bl(code, "nativefs_cpath");
+    arm64.assembler_cbz_x(code, 0, "nativeos_replace_bad");
+    emit(code, arm64.stp_x(0, 1, 31, 16));
+    emit(code, arm64.add_imm_x(1, 0, 0, iie));
+    emit(code, arm64.ldr_x(0, 31, 0));
+    bits(code, 16, 128);
+    emit(code, arm64.svc(128));
+    arm64.assembler_b_cond(code, 3, "nativeos_replace_release");
+    emit(code, arm64.sub_x(0, 31, 0));
+    arm64.assembler_b(code, "nativeos_replace_release");
+    arm64.assembler_label(code, "nativeos_replace_bad");
+    emit(code, arm64.movn_x(0, 21, 0));
+    arm64.assembler_label(code, "nativeos_replace_release");
+    emit(code, arm64.str_x(0, 31, 40));
+    emit(code, arm64.ldp_x(0, 1, 31, 16));
+    arm64.assembler_cbz_x(code, 0, "nativeos_replace_release_first");
+    bits(code, 16, 73);
+    emit(code, arm64.svc(128));
+    arm64.assembler_label(code, "nativeos_replace_release_first");
+    emit(code, arm64.ldp_x(0, 1, 31, 0));
+    arm64.assembler_cbz_x(code, 0, "nativeos_replace_done");
+    bits(code, 16, 73);
+    emit(code, arm64.svc(128));
+    arm64.assembler_label(code, "nativeos_replace_done");
+    emit(code, arm64.ldr_x(0, 31, 40));
+    emit(code, arm64.add_imm_x(31, 31, 64, iie));
+    leave(code);
+}

@@ -211,6 +211,45 @@ class TrustedSeedTests(unittest.TestCase):
                         with patch('seed_evidence.GF4_SOURCE', PIN), self.assertRaises(ValueError):
                             validate_seed(report, SOURCE, VERSION, report['run'], GF4)
 
+    def test_22_stage_signatures_and_source_binding(self):
+        version = '2.2.0'
+        ref = 'refs/tags/v' + version
+        env = dict(HOSTED, GITHUB_REF=ref, GITHUB_WORKFLOW_REF=f'{REPOSITORY}/{WORKFLOW}@{ref}')
+        self.inputs.write_text(json.dumps(dict(source_sha=SOURCE, version=version, embedded_bunko=True)))
+        self.download_seed.side_effect = lambda _, path: path.write_bytes(BYTES)
+        def execute(report, label, argv, **kwargs):
+            (report.logs / (label + '.log')).write_text(label)
+            if label in ('seed-release-attestation', 'seed-signature') or label.startswith('signature-'):
+                self.assertEqual(report.exec_prefix, [])
+            else:
+                self.assertIn('PATH=', report.exec_prefix)
+                self.assertIn('/usr/bin/sandbox-exec', report.exec_prefix)
+                if label == 'stage-build-A':
+                    self.assertEqual(len(argv), 2)
+                    self.assertEqual(Path(argv[0]).name, 'bootstrap-stage')
+                    output = argv[1]
+                else:
+                    output = argv[argv.index('-o') + 1]
+                Path(output).write_bytes(b'stage' if label == 'seed-build-stage' else b'compiler')
+            return int(label == rejected), '', '', 0
+        self.run.side_effect = execute
+        with patch('seed_evidence.NATIVE_V21_SEED_SHA256', HASH), patch('native_platforms.run', self.run):
+            for rejected in ('signature-stage', 'signature-A', 'signature-B', 'signature-C', 'signature-D', None):
+                self.run.reset_mock()
+                result, report = self.verify(env, kind=NATIVE_V21)
+                labels = [call.args[1] for call in self.run.call_args_list]
+                if rejected:
+                    self.assertEqual(result, 1)
+                    self.assertEqual(labels[-1], rejected)
+                    continue
+                self.assertEqual(result, 0)
+                self.assertEqual(labels[2:12], ['seed-build-stage', 'signature-stage', 'stage-build-A', 'signature-A',
+                                                'cli-B', 'signature-B', 'cli-C', 'signature-C', 'cli-D', 'signature-D'])
+                validate_seed(report, SOURCE, version, report['run'], NATIVE_V21)
+                report['hashes']['bootstrap-stage'] = '1' * 64
+                with self.assertRaises(ValueError):
+                    validate_seed(report, SOURCE, version, report['run'], NATIVE_V21)
+
 
 class DownloadTests(unittest.TestCase):
     def release(self, identity, asset=None):
