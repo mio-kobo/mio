@@ -55,6 +55,15 @@ try:
   if code==0:assert m['oom_request_bytes']==0
   if mode=='garbage':assert m['los_reclaimed_bytes']>=262240000 and m['los_objects']==1
   if mode=='preserved':assert m['los_objects']==2
+ # Interleaved live storage leaves enough aggregate space but no span for
+ # a page-sized request below the normal LOS threshold.
+ fragmented=out/'fragmented-native'
+ run('fragmented-generate',[builder,r,fixture.with_name('fragmented.mio'),bunko,fragmented,4194304])
+ run('fragmented-signature',['codesign','--verify','--strict',fragmented])
+ assert run('fragmented',[fragmented],timeout=30)==b'123\n'
+ fragmented_metrics=metrics('fragmented')
+ assert fragmented_metrics['heap_capacity']==4194304 and fragmented_metrics['oom_request_bytes']==0
+ assert fragmented_metrics['los_objects']==1 and fragmented_metrics['heap_live_bytes']<=4194304
  # Test-only adapter copy: every pressure-pass munmap gets an unaligned
  # address and must fail through the real public kernel ABI. Production source
  # is untouched; retained dead mappings must remain charged and OOM bounded.

@@ -38,7 +38,7 @@ DIRECT_OUTPUT = re.compile(
 CLI_SOURCE_ROOTS = ("cmd/mio", "selfhost/cli", "selfhost/usage", "selfhost/bunkopath",
                     "selfhost/diagnostic", "selfhost/testrunner", "selfhost/lsp/rpc")
 # Developer executables have their own stable logs and compiler-driver protocols.
-DEVELOPER_ROOTS = {"bootstrap", "embed-bunko", "frontend-driver", "native-driver", "unicodegen"}
+DEVELOPER_ROOTS = {"bootstrap", "bootstrap-stage", "embed-bunko", "frontend-driver", "native-driver", "unicodegen"}
 TECHNICAL_OUTPUT = {
     ("cmd/mio/main.go", r"  Function %d %s params=%d locals=%d returns=%s:\n"),
     ("selfhost/lsp/rpc/session.mio", "Method not found: "),
