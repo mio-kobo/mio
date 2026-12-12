@@ -55,7 +55,7 @@ bash scripts/ci/run.sh macos-arm64 native-release release
 
 会核对真实 OS 和架构。交叉编译不等于原生执行：darwin/windows 的 Stage A 由 Linux 原生 CLI 交叉构建，只在对应 runner 上执行后才计为 PASS。
 
-开发驱动要求 Bash、Python 3.9+、Git；参考测试另需 Go（版本见 go.mod）。原生测试先用主机提供的 `MIO_NATIVE_SEED` 构建当前工作树的 `selfhost/cli`，整次运行只构建一次，再由各模块复用当前源码编译器。Native Seed（bootstrap-v2.1.0-seed.1 的 mio-v2.1.0-darwin-arm64）的 SHA256 必须为：
+开发驱动要求 Bash、Python 3.9+、Git；参考测试另需 Go（版本见 go.mod）。Darwin 原生测试先用固定的 `MIO_NATIVE_SEED` 构建当前源码中的纯 Mio 编译阶段，再由该阶段构建 `selfhost/cli`，整次运行只构建一次，再由各模块复用当前源码编译器。Native Seed（bootstrap-v2.1.0-seed.1 的 mio-v2.1.0-darwin-arm64）的 SHA256 必须为：
 
 ```text
 be555a5e51380a0151c3e4b17d57dd79120123ab170dae3103146d32ab5a0c79
@@ -258,8 +258,10 @@ bootstrap profile uses a separate GitHub-hosted Darwin ARM64 job.
    The branch does not need to be merged into the default branch. The workflow
    rejects a missing branch, a moved branch, an unrelated tag commit, a source
    revision mismatch, and mixed stable/RC inputs. Every job prepares the same
-   committed Full inputs with embedded Bunko. The seed builds Darwin CLI A, then
-   A builds B, B builds C, and C builds D. Darwin B, C, and D must match byte for
+   committed Full inputs with embedded Bunko. For the 2.2 source tree the frozen seed builds the pure Mio compiler stage
+   from `selfhost/bootstrap-stage`. That signed native stage compiles the
+   formal Darwin CLI A from `selfhost/cli` using the same source revision
+   and Bunko inputs. A builds B, B builds C, and C builds D. Darwin B, C, and D must match byte for
    byte. The verified Full compiler also builds a disposable Core source with an
    empty resource table; Core B, C, and D must match. Darwin B and C
    independently build Linux and Windows outputs, which must match for each
