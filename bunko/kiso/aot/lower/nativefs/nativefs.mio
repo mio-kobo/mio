@@ -22,6 +22,8 @@ koukai teisu op_open_dir = 11;
 koukai teisu op_read = 12;
 koukai teisu op_stat = 13;
 koukai teisu op_write = 14;
+koukai teisu op_create_exclusive = 71;
+koukai teisu op_replace_file = 72;
 
 koukai waza operation(name: string) -> int64 {
     moshi (name == "$mma::mio/sys/socket::open::2bd390f6a00486b5badde861e398d7014c8e331b8946668924bd7048c8bd76d7") { kaesu 32; }
@@ -62,6 +64,8 @@ koukai waza operation(name: string) -> int64 {
     moshi (name == "$mma::mio/fs/runtime::file_status::513a084e5a0291e2893cce23d944461f99797716df1ab69f0acf49b3f195be93") {
         kaesu op_file_status;
     }
+    moshi (name == "$mma::mio/fs/runtime::create_exclusive::7128dadd824bee38c385b052b0d86ff37b801ae61b35c36db664b2d310b6dbdf") { kaesu op_create_exclusive; }
+    moshi (name == "$mma::mio/os/runtime::replace_file::b4efd687ce8587123ae4290e2751643b9aaa50d06693503dea4210d97968dafc") { kaesu op_replace_file; }
     moshi (name == "$mma::mio/fs/runtime::mkdir::6f2c95561ed64afe3034886f256d86934e0ad43ef1d605224b7f6d40167a9946") { kaesu op_mkdir; }
     moshi (name == "$mma::mio/fs/runtime::open::1192df94a5bdf48f4df10a0aa4b61147cfc2e6f2c2f8ea1248826e517f716633") { kaesu op_open; }
     moshi (name == "$mma::mio/fs/runtime::open_dir::7128dadd824bee38c385b052b0d86ff37b801ae61b35c36db664b2d310b6dbdf") {
@@ -153,7 +157,7 @@ koukai waza parameter_count(op: int64) -> int64 {
     moshi (op == 18) { kaesu 2; }
     moshi (op == 19) { kaesu 1; }
 
-    moshi (op == op_dir_is_dir || op == op_dir_is_file || op == op_dir_name || op == op_dir_next || op == op_open_dir) { kaesu 1; }
+    moshi (op == op_dir_is_dir || op == op_dir_is_file || op == op_dir_name || op == op_dir_next || op == op_open_dir || op == op_create_exclusive) { kaesu 1; }
     moshi (op == op_read || op == op_write) { kaesu 5; }
     moshi (op != op_none) { kaesu 2; }
     kaesu -1;
@@ -178,7 +182,8 @@ koukai waza parameter_is_root(op: int64, index: int64) -> bool {
     moshi (op == 20 || op == 21 || op == 23 || op == 24) { kaesu hai; }
     moshi (op == 17) { kaesu index == 1; }
     moshi (op == 18) { kaesu index == 0; }
-    moshi (op == op_open || op == op_open_dir) { kaesu index == 0; }
+    moshi (op == op_replace_file) { kaesu index == 0 || index == 1; }
+    moshi (op == op_open || op == op_open_dir || op == op_create_exclusive) { kaesu index == 0; }
     moshi (op == op_stat || op == op_mkdir) { kaesu index == 0 || index == 1; }
     moshi (op == op_close || op == op_dir_close || op == op_file_status || op == op_dir_status) { kaesu index == 1; }
     moshi (op == op_read || op == op_write) { kaesu index == 1 || index == 4; }
@@ -246,6 +251,8 @@ koukai waza entry_label(op: int64) -> string {
     moshi (op == op_dir_status) { kaesu "nativefs_dir_status"; }
     moshi (op == op_file_status) { kaesu "nativefs_file_status"; }
     moshi (op == op_mkdir) { kaesu "nativefs_mkdir"; }
+    moshi (op == op_create_exclusive) { kaesu "nativefs_create_exclusive"; }
+    moshi (op == op_replace_file) { kaesu "nativeos_replace_file"; }
     moshi (op == op_open) { kaesu "nativefs_open"; }
     moshi (op == op_open_dir) { kaesu "nativefs_open_dir"; }
     moshi (op == op_read) { kaesu "nativefs_read"; }
@@ -516,6 +523,11 @@ waza emit_cpath(code: arm64.Assembler) -> unit {
 }
 
 waza emit_file_entries(code: arm64.Assembler, empty_tagged: int64) -> unit {
+    kaku exclusive = arm64.assembler_label_word(code, "needs_create_exclusive") >= 0;
+    moshi (exclusive) {
+        arm64.assembler_label(code, "nativefs_create_exclusive");
+        bits(code, 1, 3);
+    }
     arm64.assembler_label(code, "nativefs_open");
     enter(code);
     emit(code, arm64.sub_imm_x(31, 31, 64, iie));
@@ -532,6 +544,10 @@ waza emit_file_entries(code: arm64.Assembler, empty_tagged: int64) -> unit {
     arm64.assembler_b_cond(code, 0, "nativefs_open_write");
     emit(code, arm64.cmp_imm_x(9, 2, iie));
     arm64.assembler_b_cond(code, 0, "nativefs_open_append");
+    moshi (exclusive) {
+        emit(code, arm64.cmp_imm_x(9, 3, iie));
+        arm64.assembler_b_cond(code, 0, "nativefs_open_exclusive_flags");
+    }
     arm64.assembler_b(code, "nativefs_open_invalidmode");
     arm64.assembler_label(code, "nativefs_open_write");
     emit(code, arm64.movz_x(1, 1537, 0));
@@ -540,6 +556,13 @@ waza emit_file_entries(code: arm64.Assembler, empty_tagged: int64) -> unit {
     emit(code, arm64.movz_x(1, 521, 0));
     arm64.assembler_label(code, "nativefs_open_flags");
     emit(code, arm64.movz_x(2, 438, 0));
+    moshi (exclusive) {
+        arm64.assembler_b(code, "nativefs_open_syscall");
+        arm64.assembler_label(code, "nativefs_open_exclusive_flags");
+        bits(code, 1, 2561); // O_WRONLY | O_CREAT | O_EXCL
+        bits(code, 2, 384);
+        arm64.assembler_label(code, "nativefs_open_syscall");
+    }
     emit(code, arm64.movz_x(16, 5, 0));
     emit(code, arm64.svc(128));
     moshi (arm64.assembler_label_word(code, "linux_abi") < 0 && arm64.assembler_label_word(code, "windows_abi") < 0) {
@@ -1222,6 +1245,7 @@ koukai waza emit_runtime(code: arm64.Assembler, empty_tagged: int64, patches: []
     emit_status_helpers(code);
     emit_cpath(code);
     emit_file_entries(code, empty_tagged);
+    moshi (arm64.assembler_label_word(code, "needs_replace_file") >= 0) { emit_replace_file(code); }
     emit_path_entries(code, empty_tagged);
     emit_directory_entries(code, empty_tagged);
     emit_cleanup(code);
