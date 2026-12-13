@@ -283,6 +283,38 @@ waza test_duplicate_listener_registration_preserves_first_operation() -> unit {
     tcp_async.close_listener(listener);
 }
 
+waza test_operation_requires_its_original_socket() -> unit {
+    kaku reactor = opened();
+    testing.expect(reactor != mu, "open reactor");
+    moshi (reactor == mu) { kaesu; }
+    kaku first = tcp_async.listen(loopback(0), 8).listener;
+    kaku second = tcp_async.listen(loopback(0), 8).listener;
+    testing.expect(first != mu && second != mu, "open distinct listeners");
+    moshi (first != mu) {
+        moshi (second != mu) {
+            kaku first_op = submit(reactor, first.handle, readable).operation;
+            kaku second_op = submit(reactor, second.handle, readable).operation;
+            testing.expect(first_op != mu && second_op != mu, "register both listeners");
+            moshi (first_op != mu) {
+                moshi (second_op != mu) {
+                    testing.expect(error_code(update(reactor, first_op, second.handle, writable).error) == 1,
+                        "a mismatched update is rejected");
+                    testing.expect(error_code(cancel(reactor, first_op, second.handle).error) == 1,
+                        "a mismatched cancel is rejected");
+                    testing.expect(live(reactor, first_op) && live(reactor, second_op), "both operations remain live");
+                    testing.expect(update(reactor, second_op, second.handle, readable).error == mu,
+                        "the other registration is still present in the kernel");
+                    testing.expect(cancel(reactor, first_op, first.handle).error == mu,
+                        "the matching handle can still be cancelled");
+                }
+            }
+        }
+        tcp_async.close_listener(first);
+    }
+    moshi (second != mu) { tcp_async.close_listener(second); }
+    close(reactor);
+}
+
 waza test_generations_reject_stale_registrations_and_events() -> unit {
     kaku bound = bind_free(43200);
     kaku maybe_listener = bound.listener;

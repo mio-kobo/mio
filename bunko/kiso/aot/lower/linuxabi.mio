@@ -89,7 +89,7 @@ waza lx_store_text(c: arm64.Assembler, base: int64, offset: int64, text: string)
 }
 
 // readlinkat(AT_FDCWD, path at x1, buffer at x2, size x3) then NUL-terminate: result 0 or a negative errno in x0.
-waza lx_readlink_finish(c: arm64.Assembler, label: string) -> unit {
+waza lx_readlink_finish(c: arm64.Assembler) -> unit {
     lx_li(c, 0, -100);
     lx_li(c, 8, 78);
     lx(c, arm64.svc(0));
@@ -423,7 +423,8 @@ koukai waza emit_linux_abi_runtime(c: arm64.Assembler) -> unit {
     lx_li(c, 8, 24);
     lx_b(c, "lx_svc");
 
-    // ---- fcntl: F_GETPATH (50) reads /proc/self/fd/<fd>; F_DUPFD_CLOEXEC 67 -> 1030; the rest keep their values
+    // ---- fcntl: F_GETPATH (50) reads /proc/self/fd/<fd>, using x3 as the buffer size and returning the byte count.
+    // F_DUPFD_CLOEXEC 67 -> 1030; the rest keep their values.
     lx_label(c, "lx_fcntl");
     lx(c, arm64.cmp_imm_x(1, 50, iie));
     lx_bcc(c, 0, "lx_getpath");
@@ -462,8 +463,9 @@ koukai waza emit_linux_abi_runtime(c: arm64.Assembler) -> unit {
     lx_cbnz(c, 9, "lx_getpath_digit");
     lx(c, arm64.add_imm_x(1, 31, 144, iie));
     lx_mov(c, 2, 13);
-    lx_li(c, 3, 1023);
-    lx_readlink_finish(c, "lx_getpath");
+    lx_li(c, 0, -100);
+    lx_li(c, 8, 78);
+    lx_b(c, "lx_svc");
 
     // ---- proc_info(PIDINFO=2, pid, PIDPATHINFO=11, 0, buffer x4, size x5) -> readlink("/proc/self/exe")
     lx_label(c, "lx_procinfo");
@@ -477,7 +479,7 @@ koukai waza emit_linux_abi_runtime(c: arm64.Assembler) -> unit {
     lx(c, arm64.add_imm_x(1, 31, 144, iie));
     lx_mov(c, 2, 13);
     lx(c, arm64.sub_imm_x(3, 14, 1, iie));
-    lx_readlink_finish(c, "lx_procinfo");
+    lx_readlink_finish(c);
     lx_label(c, "lx_unsupported");
     lx_li(c, 0, -38);
     lx_b(c, "lx_norm");

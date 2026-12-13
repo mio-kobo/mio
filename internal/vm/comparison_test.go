@@ -7,7 +7,52 @@ import (
 	"Mio/internal/code"
 	"Mio/internal/compiler"
 	"Mio/internal/value"
+	"Mio/mma"
 )
+
+func TestVMResourceComparison(t *testing.T) {
+	makeResource := func(manager *mma.ResourceManager) mma.Resource {
+		t.Helper()
+		handle, err := manager.Create("test", 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return handle
+	}
+	manager := mma.NewResourceManager()
+	otherManager := mma.NewResourceManager()
+	first := makeResource(manager)
+	foreign := makeResource(otherManager)
+	if err := manager.Close(first, "test"); err != nil {
+		t.Fatal(err)
+	}
+	replacement := makeResource(manager)
+
+	tests := []struct {
+		name  string
+		right mma.Resource
+		op    code.Opcode
+		want  bool
+	}{
+		{"closed alias", first, code.OpEqual, true},
+		{"different manager", foreign, code.OpEqual, false},
+		{"reused slot", replacement, code.OpEqual, false},
+		{"not equal", replacement, code.OpNotEqual, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			machine := New(nil)
+			machine.stack = []value.Value{value.NewResource(first), value.NewResource(tt.right)}
+			if err := machine.executeComparison(tt.op, tt.name); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := machine.stack[0].Bool()
+			if !ok || got != tt.want {
+				t.Fatalf("got %v (bool=%v), want %v", got, ok, tt.want)
+			}
+		})
+	}
+}
 
 // 测试比较表达式的执行结果
 func TestVMComparisonExpressions(t *testing.T) {

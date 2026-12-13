@@ -5,6 +5,7 @@ import (
 
 	"Mio/internal/code"
 	"Mio/internal/value"
+	"Mio/mma"
 )
 
 // executeComparison 执行二元比较运算
@@ -71,6 +72,16 @@ func (v *VM) executeComparison(
 		case value.KindString:
 			a, _ := left.Text()
 			b, _ := right.Text()
+			result = a == b
+
+		case value.KindResource:
+			leftResource, _ := left.Resource()
+			rightResource, _ := right.Resource()
+			a, leftOK := leftResource.(mma.Resource)
+			b, rightOK := rightResource.(mma.Resource)
+			if !leftOK || !rightOK {
+				return fmt.Errorf("%s requires native resource operands", name)
+			}
 			result = a == b
 
 		default:

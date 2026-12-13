@@ -434,7 +434,8 @@ waza own_transfer(pass: OwnPass, function: OwnFunction, node_id: int64, state: O
     kaku reach = 0;
     aida (reach < len(state.group)) {
         moshi (reach == symbol || (state.group[symbol] >= 0 && state.group[reach] == state.group[symbol])) {
-            moshi (state.escaped[reach] == 1 || (reach != symbol && (own_symbol_kind(pass, reach) == 2 || own_symbol_kind(pass, reach) == 1 || pass.captured[reach] == 1))) {
+            kaku kind = own_symbol_kind(pass, reach);
+            moshi (state.escaped[reach] == 1 || (reach != symbol && kind >= 0 && (kind == 2 || (kind == 1 && pass.reassigned[reach] == 0) || pass.captured[reach] == 1))) {
                 own_report(pass, "E0701", node_id, "the graph may be held by a global or by code the analysis cannot see");
                 kaesu;
             }
@@ -831,16 +832,30 @@ waza own_function(pass: OwnPass, first: int64, parameter_count: int64, children:
     kaku count = len(pass.env.resolved.symbols) + 1;
     kaku function = OwnFunction {
         declared: array.make[int64](count, 0), params: array.make[int64](count, 0), breaks: array.with_capacity[[]OwnState](2), continues: array.with_capacity[[]OwnState](2), rec_on: [0], rec_params: array.with_capacity[int64](0), rec_result: array.with_capacity[int64](0), rec_pairs: array.with_capacity[int64](0) };
+    kaku state = own_new(count + parameter_count);
     kaku index = 0;
     aida (index < parameter_count) {
         kaku symbol = binding_of(pass.env, pass.file_id, children[first + index]);
-        moshi (symbol >= 0) { function.params[symbol] = 1; }
+        moshi (symbol >= 0) {
+            function.params[symbol] = 1;
+            own_incoming_parameter(pass, state, symbol, count - 1 + index);
+        }
         index = index + 1;
     }
-    own_block(pass, function, body_id, own_new(count));
+    own_block(pass, function, body_id, state);
 }
 
 // ---- effect summaries (see internal/typecheck/ownership_summary.go) ----
+
+// A writable parameter slot can detach from the value passed by the caller.
+// Synthetic alias-group members follow all real symbols and precede the outside owner.
+waza own_incoming_parameter(pass: OwnPass, state: OwnState, parameter: int64, incoming: int64) -> int64 {
+    moshi (pass.reassigned[parameter] == 0 || !own_ref_bearing(pass, -1, parameter)) { kaesu parameter; }
+    state.escaped[incoming] = 1;
+    state.group[parameter] = parameter;
+    state.group[incoming] = parameter;
+    kaesu incoming;
+}
 
 // The symbol a call names directly (`f(x)`, `f[T](x)`), -1 when unbound, -2 when the callee is not a plain identifier.
 waza own_callee_symbol(pass: OwnPass, node: parser.Node) -> int64 {
@@ -969,6 +984,7 @@ waza own_summarize(pass: OwnPass, symbol: int64) -> unit {
     kaku count = len(pass.env.resolved.symbols) + 1;
     kaku function = OwnFunction {
         declared: array.make[int64](count, 0), params: array.make[int64](count, 0), breaks: array.with_capacity[[]OwnState](2), continues: array.with_capacity[[]OwnState](2), rec_on: [1], rec_params: array.with_capacity[int64](4), rec_result: array.with_capacity[int64](4), rec_pairs: array.with_capacity[int64](4) };
+    kaku state = own_new(count + node.operator);
     kaku index = 0;
     aida (index < node.operator) {
         kaku parameter = binding_of(pass.env, pass.file_id, node.children[node.integer + index]);
@@ -977,12 +993,12 @@ waza own_summarize(pass: OwnPass, symbol: int64) -> unit {
             kaesu;
         }
         function.params[parameter] = 1;
-        array.push(function.rec_params, parameter);
+        array.push(function.rec_params, own_incoming_parameter(pass, state, parameter, count - 1 + index));
         array.push(function.rec_result, 0);
         index = index + 1;
     }
     pass.quiet[0] = pass.quiet[0] + 1;
-    kaku end = own_block(pass, function, body_id, own_new(count));
+    kaku end = own_block(pass, function, body_id, state);
     pass.quiet[0] = pass.quiet[0] - 1;
     kaku none: []int64 = [];
     moshi (end.dead[0] == 0) { own_observe(function, end, none); }

@@ -322,37 +322,32 @@ waza emit_os_real_path(code: x86_64.Assembler) -> unit {
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_l, "rt.os_real_path.done");
     x86_64.mov_store(code, x86_64.rbp, -16, x86_64.rax);
-    // "/proc/self/fd/" followed by the decimal descriptor, NUL-terminated, in a frame buffer
+    // Build the NUL-terminated path backward. The descriptor is an int
+    // with at most ten decimal digits, which fits in the 24 bytes before the NUL.
+    x86_64.lea(code, x86_64.rdi, x86_64.rbp, -40);
+    x86_64.mov_ri(code, x86_64.rdx, 0);
+    x86_64.mov_store8(code, x86_64.rdi, 0, x86_64.rdx);
+    x86_64.mov_load(code, x86_64.rax, x86_64.rbp, -16);
+    x86_64.mov_ri(code, x86_64.rcx, 10);
+    x86_64.label(code, "rt.os_real_path.digit");
+    x86_64.mov_ri(code, x86_64.rdx, 0);
+    x86_64.div_r(code, x86_64.rcx);
+    x86_64.add_ri(code, x86_64.rdx, 48);
+    x86_64.sub_ri(code, x86_64.rdi, 1);
+    x86_64.mov_store8(code, x86_64.rdi, 0, x86_64.rdx);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.os_real_path.digit");
     kaku text = string.to_bytes("/proc/self/fd/");
     kaku at = 0;
     aida (at < len(text)) {
         x86_64.mov_ri(code, x86_64.rdx, int64(text[at]));
-        x86_64.mov_store8(code, x86_64.rbp, -64 + at, x86_64.rdx);
+        x86_64.mov_store8(code, x86_64.rdi, at - len(text), x86_64.rdx);
         at = at + 1;
     }
-    x86_64.mov_load(code, x86_64.rax, x86_64.rbp, -16);
-    x86_64.mov_ri(code, x86_64.rcx, 10);
-    x86_64.mov_ri(code, x86_64.rdx, 0);
-    x86_64.div_r(code, x86_64.rcx);
-    x86_64.mov_rr(code, x86_64.r8, x86_64.rdx);
-    x86_64.add_ri(code, x86_64.r8, 48);
-    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
-    x86_64.jcc(code, x86_64.cc_e, "rt.os_real_path.one_digit");
-    x86_64.add_ri(code, x86_64.rax, 48);
-    x86_64.mov_store8(code, x86_64.rbp, -64 + at, x86_64.rax);
-    x86_64.mov_store8(code, x86_64.rbp, -64 + at + 1, x86_64.r8);
-    x86_64.mov_ri(code, x86_64.rdx, 0);
-    x86_64.mov_store8(code, x86_64.rbp, -64 + at + 2, x86_64.rdx);
-    x86_64.jmp(code, "rt.os_real_path.link");
-    x86_64.label(code, "rt.os_real_path.one_digit");
-    x86_64.mov_store8(code, x86_64.rbp, -64 + at, x86_64.r8);
-    x86_64.mov_ri(code, x86_64.rdx, 0);
-    x86_64.mov_store8(code, x86_64.rbp, -64 + at + 1, x86_64.rdx);
-    x86_64.label(code, "rt.os_real_path.link");
+    x86_64.sub_ri(code, x86_64.rdi, len(text));
     x86_64.mov_load(code, x86_64.rsi, x86_64.rbp, -8);
     x86_64.test_rr(code, x86_64.rsi, x86_64.rsi);
     x86_64.jcc(code, x86_64.cc_e, "rt.trap.nil");
-    x86_64.lea(code, x86_64.rdi, x86_64.rbp, -64);
     x86_64.mov_load(code, x86_64.rdx, x86_64.rsi, 16);
     x86_64.mov_load(code, x86_64.rsi, x86_64.rsi, 40);
     x86_64.mov_eax_imm(code, 89);

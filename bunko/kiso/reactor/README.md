@@ -17,6 +17,9 @@ Use the reactor to wait for a pending [nonblocking TCP](../net/tcp_async/README.
 | `wake(r)` | make a pending or future `poll` return with `woken`; wakes coalesce |
 | `close(r)` | release both kernel descriptors and invalidate every operation |
 
+`update` and `cancel` require the operation's original socket handle. A different handle returns
+`InvalidArgument` and preserves both registrations. The original handle remains valid for cancellation after its socket closes.
+
 `Operation{id, slot, generation}`: `id` is unique within a reactor and never reused; `slot` is recycled, `generation` is not. The kernel only holds the
 token `generation * 1048576 + slot + 1` (0 is the wake-up descriptor).
 

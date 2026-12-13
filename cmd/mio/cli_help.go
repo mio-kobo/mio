@@ -59,7 +59,7 @@ func helpOptions() []helpOption {
 		{name: "lang", syntax: "--lang <locale>", description: i18n.KeyOptLang},
 		{name: "color", syntax: "--color <when>", description: i18n.KeyOptColor},
 		{name: "theme", syntax: "--theme <name>", description: i18n.KeyOptTheme},
-		{name: "format", syntax: "--format <format>", description: i18n.KeyOptFormat},
+		{name: "format", syntax: "--format=<format>", description: i18n.KeyOptFormat},
 		{name: "verbose", syntax: "--verbose", description: i18n.KeyOptVerbose},
 		{name: "bunko", syntax: "--bunko-root <directory>", description: i18n.KeyOptBunko},
 		{name: "output", syntax: "-o <path>", description: i18n.KeyOptOutput},

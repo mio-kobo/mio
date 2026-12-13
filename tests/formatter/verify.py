@@ -16,7 +16,7 @@ CLI = ()
 
 def run(cli, workspace, *args, source=b""):
     return subprocess.run(
-        [cli, *args], cwd=workspace, env={**os.environ, "MIO_BUNKO": str(workspace / "bunko")},
+        [cli, *args], cwd=workspace, env={**os.environ, "MIO_BUNKO": str(workspace / "bunko"), "MIO_LANG": "en-US"},
         input=source, capture_output=True, timeout=30, check=False,
     )
 

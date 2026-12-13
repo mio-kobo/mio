@@ -286,6 +286,32 @@ waza main() -> int64 {
 	}
 }
 
+func TestSemanticSignatureHelpInsideGroupedArgument(t *testing.T) {
+	const prefix = `waza add(a: int64, b: int64) -> int64 { kaesu a + b; }
+waza main() -> int64 { kaesu add(1, ((2 + @@`
+	for _, test := range []struct {
+		name   string
+		suffix string
+	}{
+		{"complete", "3))); }"},
+		{"incomplete", ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			source, cursor := withCursor(t, prefix+test.suffix)
+			help := semanticAnalyze(t, source).signatureHelpAt(cursor)
+			if help == nil || len(help.Signatures) != 1 {
+				t.Fatalf("signature help = %#v, want one signature", help)
+			}
+			if got := help.Signatures[0].Label; got != "add(a: int64, b: int64) -> int64" {
+				t.Errorf("signature = %q", got)
+			}
+			if help.ActiveParameter != 1 {
+				t.Errorf("active parameter = %d, want 1", help.ActiveParameter)
+			}
+		})
+	}
+}
+
 func TestSemanticSignatureHelpIgnoresNonCalls(t *testing.T) {
 	source, cursor := withCursor(t, `waza main() -> int64 {
     moshi (@@1 > 0) {

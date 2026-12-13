@@ -1,0 +1,159 @@
+yobu "kiso/aot/x86_64";
+yobu "kiso/convert";
+yobu "kiso/string";
+
+// The low 48 bits stay in the resource token. In threaded images the same
+// word carries the lease count (bits 48..62) and the retired bit (bit 63).
+// A slot is reusable only after its final lease has closed the descriptor.
+teisu fd_generation_mask = 281474976710655;
+teisu fd_lease = 281474976710656;
+teisu fd_leases_mask = 9223090561878065152;
+teisu fd_already_closed = -4096;
+
+waza emit_descriptor_leases(code: x86_64.Assembler) -> unit {
+    // rt.fd_acquire: rdi = token -> rax = slot or 0. Check generation and
+    // retirement in the same CAS, even if the slot changed after lookup.
+    x86_64.label(code, "rt.fd_acquire");
+    x86_64.call(code, "rt.fs_lookup");
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_e, "rt.fd_acquire.closed");
+    x86_64.lea(code, x86_64.r10, x86_64.rax, 16);
+    x86_64.mov_rr(code, x86_64.r11, x86_64.rdi);
+    x86_64.shr_ri(code, x86_64.r11, 16);
+    x86_64.mov_ri(code, x86_64.r8, fd_generation_mask);
+    x86_64.mov_ri(code, x86_64.r9, fd_lease);
+    x86_64.label(code, "rt.fd_acquire.again");
+    x86_64.mov_load(code, x86_64.rax, x86_64.r10, 0);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_l, "rt.fd_acquire.closed");
+    x86_64.mov_rr(code, x86_64.rcx, x86_64.rax);
+    x86_64.and_rr(code, x86_64.rcx, x86_64.r8);
+    x86_64.cmp_rr(code, x86_64.rcx, x86_64.r11);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.fd_acquire.closed");
+    x86_64.mov_rr(code, x86_64.rcx, x86_64.rax);
+    x86_64.add_rr(code, x86_64.rcx, x86_64.r9);
+    x86_64.test_rr(code, x86_64.rcx, x86_64.rcx);
+    x86_64.jcc(code, x86_64.cc_l, "rt.fd_acquire.closed");
+    x86_64.lock_cmpxchg(code, x86_64.r10, x86_64.rcx);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.fd_acquire.again");
+    x86_64.lea(code, x86_64.rax, x86_64.r10, -16);
+    x86_64.ret(code);
+    x86_64.label(code, "rt.fd_acquire.closed");
+    x86_64.mov_ri(code, x86_64.rax, 0);
+    x86_64.ret(code);
+
+    // rt.fd_retire: rdi = token, rsi = status root -> errno, 0, or
+    // fd_already_closed. Its own lease keeps the generation stable.
+    x86_64.label(code, "rt.fd_retire");
+    x86_64.call(code, "rt.fd_acquire");
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_e, "rt.fd_retire.closed");
+    x86_64.mov_rr(code, x86_64.rdi, x86_64.rax);
+    x86_64.lea(code, x86_64.r10, x86_64.rax, 16);
+    x86_64.mov_ri(code, x86_64.r8, 1);
+    x86_64.shl_ri(code, x86_64.r8, 63);
+    x86_64.label(code, "rt.fd_retire.again");
+    x86_64.mov_load(code, x86_64.rax, x86_64.r10, 0);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_l, "rt.fd_retire.lost");
+    x86_64.mov_rr(code, x86_64.rcx, x86_64.rax);
+    x86_64.or_rr(code, x86_64.rcx, x86_64.r8);
+    x86_64.lock_cmpxchg(code, x86_64.r10, x86_64.rcx);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.fd_retire.again");
+    x86_64.jmp(code, "rt.fd_release");
+    x86_64.label(code, "rt.fd_retire.lost");
+    x86_64.call(code, "rt.fd_release");
+    x86_64.label(code, "rt.fd_retire.closed");
+    x86_64.mov_ri(code, x86_64.rax, fd_already_closed);
+    x86_64.ret(code);
+
+    // rt.fd_release: rdi = slot or 0, rsi = optional managed root. Only the
+    // final release of a retired slot closes the original descriptor.
+    x86_64.label(code, "rt.fd_release");
+    x86_64.test_rr(code, x86_64.rdi, x86_64.rdi);
+    x86_64.jcc(code, x86_64.cc_e, "rt.fd_release.done");
+    x86_64.lea(code, x86_64.r10, x86_64.rdi, 16);
+    x86_64.mov_ri(code, x86_64.r8, fd_lease);
+    x86_64.label(code, "rt.fd_release.again");
+    x86_64.mov_load(code, x86_64.rax, x86_64.r10, 0);
+    x86_64.mov_rr(code, x86_64.rcx, x86_64.rax);
+    x86_64.sub_rr(code, x86_64.rcx, x86_64.r8);
+    x86_64.lock_cmpxchg(code, x86_64.r10, x86_64.rcx);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.fd_release.again");
+    x86_64.test_rr(code, x86_64.rcx, x86_64.rcx);
+    x86_64.jcc(code, x86_64.cc_ge, "rt.fd_release.done");
+    x86_64.mov_ri(code, x86_64.r8, fd_leases_mask);
+    x86_64.and_rr(code, x86_64.rcx, x86_64.r8);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.fd_release.done");
+    x86_64.mov_load(code, x86_64.r8, x86_64.rdi, 0);
+    x86_64.mov_ri(code, x86_64.rax, 0);
+    x86_64.test_rr(code, x86_64.r8, x86_64.r8);
+    x86_64.jcc(code, x86_64.cc_l, "rt.fd_release.free");
+    x86_64.push_r(code, x86_64.rdi);
+    // rbp is the native wrapper's frame. Keep its optional status/result
+    // root live while closing a descriptor that may block in the kernel.
+    x86_64.mov_rr(code, x86_64.rdi, x86_64.rbp);
+    x86_64.mov_ri(code, x86_64.rdx, 0);
+    x86_64.call(code, "rt.blk_enter");
+    x86_64.mov_rr(code, x86_64.rdi, x86_64.r8);
+    x86_64.mov_eax_imm(code, 3);
+    x86_64.syscall(code);
+    blocking_leave(code);
+    x86_64.pop_r(code, x86_64.rdi);
+    // Linux releases the descriptor even when close returns EINTR.
+    x86_64.label(code, "rt.fd_release.free");
+    x86_64.mov_ri(code, x86_64.rdx, 0);
+    x86_64.mov_store(code, x86_64.rdi, 8, x86_64.rdx);
+    x86_64.ret(code);
+    x86_64.label(code, "rt.fd_release.done");
+    x86_64.mov_ri(code, x86_64.rax, 0);
+    x86_64.ret(code);
+}
+
+waza descriptor_arguments(routine: string) -> int64 {
+    moshi (routine == "rt.reactor_ctl") { kaesu 2; }
+    kaku calls = ["rt.fs_file_status", "rt.fs_read", "rt.fs_write", "rt.fs_dir_status", "rt.fs_dir_next",
+        "rt.fs_dir_name", "rt.fs_dir_is_dir", "rt.fs_dir_is_file", "rt.sock_status", "rt.sock_bind", "rt.sock_connect",
+        "rt.sock_listen", "rt.sock_nonblock", "rt.sock_finish", "rt.sock_accept", "rt.sock_read", "rt.sock_write",
+        "rt.reactor_signal", "rt.reactor_ack", "rt.reactor_wait"];
+    kaku at = 0;
+    aida (at < len(calls)) {
+        moshi (routine == calls[at]) { kaesu 1; }
+        at = at + 1;
+    }
+    kaesu 0;
+}
+
+// The first count arguments are opaque tokens. Replace a rejected token in
+// the wrapper's argument slot with zero to use the callee's existing error path.
+waza emit_descriptor_acquires(code: x86_64.Assembler, function_id: int64, parameters: int64, count: int64) -> unit {
+    x86_64.sub_ri(code, x86_64.rsp, 8 * (count + 1));
+    kaku at = 0;
+    aida (at < count) {
+        kaku borrowed = string.concat(function_label(function_id), string.concat(".fd.borrowed.", convert.format_int(at)));
+        kaku argument = local_disp(parameters, at);
+        x86_64.mov_load(code, x86_64.rdi, x86_64.rbp, argument);
+        x86_64.call(code, "rt.fd_acquire");
+        x86_64.mov_store(code, x86_64.rbp, -8 * (at + 1), x86_64.rax);
+        x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+        x86_64.jcc(code, x86_64.cc_ne, borrowed);
+        x86_64.mov_store(code, x86_64.rbp, argument, x86_64.rax);
+        x86_64.label(code, borrowed);
+        at = at + 1;
+    }
+}
+
+waza emit_descriptor_releases(code: x86_64.Assembler, routine: string, count: int64) -> unit {
+    kaku result = -8 * (count + 1);
+    x86_64.mov_store(code, x86_64.rbp, result, x86_64.rax);
+    kaku at = 0;
+    aida (at < count) {
+        x86_64.mov_load(code, x86_64.rdi, x86_64.rbp, -8 * (at + 1));
+        // Other borrowed operations return a scalar or a static message.
+        moshi (routine == "rt.fs_dir_name") { x86_64.mov_load(code, x86_64.rsi, x86_64.rbp, result); }
+        sore { x86_64.mov_ri(code, x86_64.rsi, 0); }
+        x86_64.call(code, "rt.fd_release");
+        at = at + 1;
+    }
+    x86_64.mov_load(code, x86_64.rax, x86_64.rbp, result);
+}

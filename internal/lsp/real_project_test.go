@@ -50,7 +50,11 @@ func TestSemanticRealBunkoSource(t *testing.T) {
 	if definition == nil {
 		t.Fatal("imported definition is nil")
 	}
-	expected := uriFromPath(canonicalPath(filepath.Join("..", "..", "bunko", "kiso", "array", "array.mio")))
+	expectedPath, err := filepath.EvalSymlinks(filepath.Join(filepath.Dir(absolute), "..", "array", "array.mio"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := uriFromPath(expectedPath)
 	if definition.FileKey != expected {
 		t.Fatalf("definition file = %q, want %q", definition.FileKey, expected)
 	}
