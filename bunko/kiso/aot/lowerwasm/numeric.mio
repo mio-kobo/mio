@@ -1,0 +1,323 @@
+yobu "kiso/aot/wasm";
+yobu "kiso/aot/lower/types";
+
+waza float_kind(kind: int64) -> bool {
+    kaesu kind == types.type_float32 || kind == types.type_float64;
+}
+
+waza emit_float_input(b: []uint8, kind: int64) -> unit {
+    moshi (kind == types.type_float32) {
+        wasm.op_i32_wrap_i64(b);
+        wasm.op_f32_reinterpret_i32(b);
+    } sore {
+        wasm.op_f64_reinterpret_i64(b);
+    }
+}
+
+waza emit_float_output(b: []uint8, kind: int64) -> unit {
+    moshi (kind == types.type_float32) {
+        wasm.op_i32_reinterpret_f32(b);
+        wasm.op_i64_extend_i32_u(b);
+    } sore {
+        wasm.op_i64_reinterpret_f64(b);
+    }
+}
+
+waza integer_width(descriptor: int64) -> int64 {
+    moshi (descriptor == 12 || descriptor == 15) { kaesu 8; }
+    moshi (descriptor == 13 || descriptor == 16) { kaesu 16; }
+    moshi (descriptor == 14 || descriptor == 17) { kaesu 32; }
+    kaesu 64;
+}
+
+waza emit_integer_normalize(b: []uint8, descriptor: int64) -> unit {
+    kaku shift = 64 - integer_width(descriptor);
+    moshi (shift == 0) { kaesu; }
+    wasm.op_i64_const(b, shift);
+    wasm.op_i64_shl(b);
+    wasm.op_i64_const(b, shift);
+    moshi (descriptor >= 15) { wasm.op_i64_shr_u(b); }
+    sore { wasm.op_i64_shr_s(b); }
+}
+
+waza emit_arithmetic(f: WasmFunction, op: int64, entries: []int64) -> unit {
+    kaku b = f.b;
+    kaku ctx = f.ctx;
+    kaku right = len(entries) - 1;
+    kaku kind = types.type_kind(f.analysis, entries[right]);
+    kaku descriptor = types.integer_descriptor(f.analysis, entries[right]);
+    moshi (op == 2 && kind == types.type_string_id) {
+        emit_stack(f, right - 1);
+        emit_stack(f, right);
+        wasm.op_call(b, ctx.fn_str_concat);
+        kaesu;
+    }
+    moshi (float_kind(kind)) {
+        kaku first = right - 1;
+        moshi (op == 7) { first = right; }
+        emit_stack_raw(f, entries, first);
+        emit_float_input(b, kind);
+        moshi (op != 7) {
+            emit_stack_raw(f, entries, right);
+            emit_float_input(b, kind);
+        }
+        moshi (kind == types.type_float32) {
+            moshi (op == 2) { wasm.op_f32_add(b); }
+            moshi (op == 4) { wasm.op_f32_sub(b); }
+            moshi (op == 5) { wasm.op_f32_mul(b); }
+            moshi (op == 6) { wasm.op_f32_div(b); }
+            moshi (op == 7) { wasm.op_f32_neg(b); }
+        } sore {
+            moshi (op == 2) { wasm.op_f64_add(b); }
+            moshi (op == 4) { wasm.op_f64_sub(b); }
+            moshi (op == 5) { wasm.op_f64_mul(b); }
+            moshi (op == 6) { wasm.op_f64_div(b); }
+            moshi (op == 7) { wasm.op_f64_neg(b); }
+        }
+        emit_float_output(b, kind);
+        kaesu;
+    }
+    moshi (op == 7) {
+        wasm.op_i64_const(b, 0);
+        emit_stack_raw(f, entries, right);
+        wasm.op_i64_sub(b);
+    } sore {
+        emit_stack_raw(f, entries, right - 1);
+        emit_stack_raw(f, entries, right);
+        moshi (op == 2) { wasm.op_i64_add(b); }
+        moshi (op == 4) { wasm.op_i64_sub(b); }
+        moshi (op == 5) { wasm.op_i64_mul(b); }
+        moshi (op == 6) {
+            wasm.op_local_tee(b, f.scratch);
+            wasm.op_i64_eqz(b);
+            emit_collection_guard(b, ctx, LIT_DIV0_OFF, 22);
+            wasm.op_local_get(b, f.scratch);
+            moshi (descriptor >= 15) { wasm.op_i64_div_u(b); }
+            sore { wasm.op_i64_div_s(b); }
+        }
+    }
+    emit_integer_normalize(b, descriptor);
+}
+
+waza may_be_nil(analysis: types.TypeAnalysis, node: int64) -> bool {
+    kaesu types.type_kind(analysis, node) == types.type_nil || types.type_nullable(analysis, node);
+}
+
+waza emit_compare(f: WasmFunction, op: int64, entries: []int64) -> unit {
+    kaku b = f.b;
+    kaku ctx = f.ctx;
+    kaku right = len(entries) - 1;
+    kaku left = right - 1;
+    kaku kind = types.type_kind(f.analysis, entries[right]);
+    kaku left_nil = may_be_nil(f.analysis, entries[left]);
+    kaku right_nil = may_be_nil(f.analysis, entries[right]);
+    kaku nil_test = op <= 12 && (left_nil || right_nil);
+    moshi (nil_test) {
+        moshi (left_nil) { emit_stack(f, left); wasm.op_i64_eqz(b); }
+        moshi (right_nil) { emit_stack(f, right); wasm.op_i64_eqz(b); }
+        moshi (left_nil && right_nil) { wasm.op_i32_or(b); }
+        wasm.op_if(b, wasm.VAL_I32);
+            moshi (left_nil && right_nil) {
+                emit_stack(f, left);
+                emit_stack(f, right);
+                wasm.op_i64_eq(b);
+            } sore { wasm.op_i32_const(b, 0); }
+        wasm.op_else(b);
+    }
+    emit_stack_raw(f, entries, left);
+    moshi (float_kind(kind)) { emit_float_input(b, kind); }
+    emit_stack_raw(f, entries, right);
+    moshi (float_kind(kind)) { emit_float_input(b, kind); }
+    moshi (kind == types.type_string_id && op <= 12) {
+        wasm.op_call(b, ctx.fn_str_eq);
+        wasm.op_i32_wrap_i64(b);
+    } sore { moshi (float_kind(kind)) {
+        moshi (kind == types.type_float32) {
+            moshi (op <= 12) { wasm.op_f32_eq(b); }
+            moshi (op == 13) { wasm.op_f32_lt(b); }
+            moshi (op == 14) { wasm.op_f32_le(b); }
+            moshi (op == 15) { wasm.op_f32_gt(b); }
+            moshi (op == 16) { wasm.op_f32_ge(b); }
+        } sore {
+            moshi (op <= 12) { wasm.op_f64_eq(b); }
+            moshi (op == 13) { wasm.op_f64_lt(b); }
+            moshi (op == 14) { wasm.op_f64_le(b); }
+            moshi (op == 15) { wasm.op_f64_gt(b); }
+            moshi (op == 16) { wasm.op_f64_ge(b); }
+        }
+    } sore {
+        kaku unsigned = types.integer_descriptor(f.analysis, entries[right]) >= 15;
+        moshi (op <= 12) { wasm.op_i64_eq(b); }
+        moshi (op == 13 && unsigned) { wasm.op_i64_lt_u(b); }
+        moshi (op == 14 && unsigned) { wasm.op_i64_le_u(b); }
+        moshi (op == 15 && unsigned) { wasm.op_i64_gt_u(b); }
+        moshi (op == 16 && unsigned) { wasm.op_i64_ge_u(b); }
+        moshi (op == 13 && !unsigned) { wasm.op_i64_lt_s(b); }
+        moshi (op == 14 && !unsigned) { wasm.op_i64_le_s(b); }
+        moshi (op == 15 && !unsigned) { wasm.op_i64_gt_s(b); }
+        moshi (op == 16 && !unsigned) { wasm.op_i64_ge_s(b); }
+    } }
+    // All equality paths produce equality, including the float path for !=.
+    moshi (nil_test) { wasm.op_end(b); }
+    moshi (op == 12) { wasm.op_i32_eqz(b); }
+    wasm.op_i64_extend_i32_u(b);
+}
+
+waza emit_float_conversion(f: WasmFunction, op: int64, entries: []int64) -> unit {
+    kaku b = f.b;
+    kaku top = len(entries) - 1;
+    emit_stack_raw(f, entries, top);
+    moshi (op == 28) { wasm.op_f64_convert_i64_s(b); emit_float_output(b, types.type_float64); }
+    moshi (op == 50) { wasm.op_f32_convert_i64_s(b); emit_float_output(b, types.type_float32); }
+    moshi (op == 29) { emit_float_input(b, types.type_float64); wasm.op_i64_trunc_f64_s(b); }
+    moshi (op == 51) { emit_float_input(b, types.type_float32); wasm.op_i64_trunc_f32_s(b); }
+    moshi (op == 52) {
+        emit_float_input(b, types.type_float32);
+        wasm.op_f64_promote_f32(b);
+        emit_float_output(b, types.type_float64);
+    }
+    moshi (op == 53) {
+        emit_float_input(b, types.type_float64);
+        wasm.op_f32_demote_f64(b);
+        emit_float_output(b, types.type_float32);
+    }
+}
+
+waza emit_integer_conversion(f: WasmFunction, descriptor: int64, entries: []int64) -> unit {
+    kaku b = f.b;
+    kaku ctx = f.ctx;
+    emit_stack_raw(f, entries, len(entries) - 1);
+    moshi (descriptor == 4) { kaesu; }
+    kaku min = [ -128, -32768, -2147483648, 0, 0, 0, 0 ];
+    kaku max = [ 127, 32767, 2147483647, 0, 255, 65535, 4294967295 ];
+    kaku lower = min[descriptor - 1];
+    kaku upper = max[descriptor - 1];
+    wasm.op_local_tee(b, f.scratch);
+    wasm.op_i64_const(b, lower);
+    wasm.op_i64_lt_s(b);
+    wasm.op_local_get(b, f.scratch);
+    wasm.op_i64_const(b, upper);
+    wasm.op_i64_gt_s(b);
+    wasm.op_i32_or(b);
+    emit_collection_guard(b, ctx, LIT_TRAP_OFF, 19);
+    wasm.op_local_get(b, f.scratch);
+}
+
+waza emit_float_predicate(f: WasmFunction, primitive: int64, kind: int64) -> unit {
+    kaku b = f.b;
+    // NaN is unequal to itself. Infinity has an exact magnitude bit pattern.
+    moshi (primitive == 6) {
+        wasm.op_local_get(b, f.scratch);
+        emit_float_input(b, kind);
+        wasm.op_local_get(b, f.scratch);
+        emit_float_input(b, kind);
+        moshi (kind == types.type_float32) { wasm.op_f32_ne(b); }
+        sore { wasm.op_f64_ne(b); }
+    } sore {
+        wasm.op_local_get(b, f.scratch);
+        moshi (kind == types.type_float32) {
+            wasm.op_i64_const(b, 2147483647);
+            wasm.op_i64_and(b);
+            wasm.op_i64_const(b, 2139095040);
+        } sore {
+            wasm.op_i64_const_bits(b, uint32(2147483647), uint32(4294967295));
+            wasm.op_i64_and(b);
+            wasm.op_i64_const_bits(b, uint32(2146435072), uint32(0));
+        }
+        moshi (primitive == 7) { wasm.op_i64_eq(b); }
+        sore { wasm.op_i64_lt_u(b); }
+    }
+    wasm.op_i64_extend_i32_u(b);
+}
+
+waza emit_math(f: WasmFunction, primitive: int64, entries: []int64) -> unit {
+    kaku b = f.b;
+    kaku ctx = f.ctx;
+    kaku top = len(entries) - 1;
+    kaku node = entries[top];
+    kaku kind = types.type_kind(f.analysis, node);
+    moshi (primitive == 13) {
+        wasm.op_i32_const(b, 2);
+        emit_stack(f, top);
+        wasm.op_call(b, ctx.fn_str_ptr);
+        emit_stack(f, top);
+        wasm.op_call(b, ctx.fn_str_len);
+        wasm.op_call(b, ctx.fn_write_fd);
+        wasm.op_i32_const(b, 2);
+        wasm.op_i32_const(b, LIT_NL_OFF);
+        wasm.op_i32_const(b, 1);
+        wasm.op_call(b, ctx.fn_write_fd);
+        wasm.op_i32_const(b, 1);
+        wasm.op_call(b, ctx.fn_proc_exit);
+        wasm.op_unreachable(b);
+        kaesu;
+    }
+    moshi (primitive == 10) {
+        // Signed overflow is indicated by the sign of (a ^ sum) & (b ^ sum).
+        emit_stack_raw(f, entries, top - 1);
+        emit_stack_raw(f, entries, top);
+        wasm.op_i64_add(b);
+        wasm.op_local_set(b, f.scratch);
+        emit_stack_raw(f, entries, top - 1);
+        wasm.op_local_get(b, f.scratch);
+        wasm.op_i64_xor(b);
+        emit_stack_raw(f, entries, top);
+        wasm.op_local_get(b, f.scratch);
+        wasm.op_i64_xor(b);
+        wasm.op_i64_and(b);
+        wasm.op_i64_const(b, 63);
+        wasm.op_i64_shr_u(b);
+        kaesu;
+    }
+    emit_stack_raw(f, entries, top);
+    moshi (primitive >= 6 && primitive <= 8) {
+        wasm.op_local_set(b, f.scratch);
+        emit_float_predicate(f, primitive, kind);
+        kaesu;
+    }
+    moshi (primitive == 9) {
+        moshi (kind == types.type_float32) { wasm.op_i64_const(b, 2147483648); }
+        sore { wasm.op_i64_const_bits(b, uint32(2147483648), uint32(0)); }
+        wasm.op_i64_eq(b);
+        wasm.op_i64_extend_i32_u(b);
+        kaesu;
+    }
+    moshi (primitive == 11) {
+        kaku sign = 63;
+        moshi (kind == types.type_float32) { sign = 31; }
+        wasm.op_i64_const(b, sign);
+        wasm.op_i64_shr_u(b);
+        kaesu;
+    }
+    moshi (primitive == 12) {
+        kaku descriptor = types.integer_descriptor(f.analysis, node);
+        kaku width = integer_width(descriptor);
+        moshi (kind != types.type_integer || descriptor >= 15) {
+            wasm.op_drop(b);
+            wasm.op_i64_const(b, 0);
+        } sore {
+            moshi (width == 64) { wasm.op_i64_const_bits(b, uint32(2147483648), uint32(0)); }
+            moshi (width == 8) { wasm.op_i64_const(b, -128); }
+            moshi (width == 16) { wasm.op_i64_const(b, -32768); }
+            moshi (width == 32) { wasm.op_i64_const(b, -2147483648); }
+            wasm.op_i64_eq(b);
+            wasm.op_i64_extend_i32_u(b);
+        }
+        kaesu;
+    }
+    emit_float_input(b, kind);
+    moshi (kind == types.type_float32) {
+        moshi (primitive == 1) { wasm.op_f32_sqrt(b); }
+        moshi (primitive == 2) { wasm.op_f32_floor(b); }
+        moshi (primitive == 3) { wasm.op_f32_ceil(b); }
+        moshi (primitive == 4) { wasm.op_f32_nearest(b); }
+        moshi (primitive == 5) { wasm.op_f32_trunc(b); }
+    } sore {
+        moshi (primitive == 1) { wasm.op_f64_sqrt(b); }
+        moshi (primitive == 2) { wasm.op_f64_floor(b); }
+        moshi (primitive == 3) { wasm.op_f64_ceil(b); }
+        moshi (primitive == 4) { wasm.op_f64_nearest(b); }
+        moshi (primitive == 5) { wasm.op_f64_trunc(b); }
+    }
+    emit_float_output(b, kind);
+}

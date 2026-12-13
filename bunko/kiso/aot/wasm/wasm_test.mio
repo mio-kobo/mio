@@ -1,0 +1,50 @@
+yobu "kiso/aot/wasm";
+yobu "kiso/testing";
+
+koukai waza test_leb128_encoding() -> unit {
+    kaku u: []uint8 = [];
+    wasm.emit_u32_leb(u, 0);
+    wasm.emit_u32_leb(u, 624485);
+    testing.expect(len(u) == 4, "u32 leb length");
+    testing.expect(int64(u[0]) == 0, "u32 leb 0");
+    testing.expect(int64(u[1]) == 229, "u32 leb byte 1");
+    testing.expect(int64(u[2]) == 142, "u32 leb byte 2");
+    testing.expect(int64(u[3]) == 38, "u32 leb byte 3");
+
+    kaku s: []uint8 = [];
+    wasm.emit_s64_leb(s, -123456);
+    testing.expect(len(s) == 3, "s64 leb length");
+    testing.expect(int64(s[0]) == 192, "s64 leb byte 0");
+    testing.expect(int64(s[1]) == 187, "s64 leb byte 1");
+    testing.expect(int64(s[2]) == 120, "s64 leb byte 2");
+
+    // INT64_MIN (0x80000000_00000000) -> 9 bytes of 0x80 followed by 0x7F
+    kaku min64: []uint8 = [];
+    wasm.emit_s64_leb_bits(min64, uint32(2147483648), uint32(0));
+    testing.expect(len(min64) == 10, "int64 min leb length");
+    testing.expect(int64(min64[0]) == 128, "int64 min byte 0");
+    testing.expect(int64(min64[8]) == 128, "int64 min byte 8");
+    testing.expect(int64(min64[9]) == 127, "int64 min byte 9");
+}
+
+koukai waza test_minimal_module_header_and_sections() -> unit {
+    kaku mod = wasm.new_module();
+    wasm.set_memory(mod, 1, -1);
+    kaku t_void = wasm.add_type(mod, [], []);
+    kaku t_void_dup = wasm.add_type(mod, [], []);
+    testing.expect(t_void == t_void_dup, "type deduplication");
+
+    kaku body: []uint8 = [];
+    wasm.op_nop(body);
+    kaku fn_idx = wasm.add_func(mod, t_void, 0, 0, 0, body);
+    wasm.add_export(mod, "memory", wasm.KIND_MEMORY, 0);
+    wasm.add_export(mod, "_start", wasm.KIND_FUNC, fn_idx);
+
+    kaku bytes = wasm.encode(mod);
+    testing.expect(len(bytes) > 8, "module byte length");
+    testing.expect(int64(bytes[0]) == 0, "wasm magic 0");
+    testing.expect(int64(bytes[1]) == 97, "wasm magic 'a'");
+    testing.expect(int64(bytes[2]) == 115, "wasm magic 's'");
+    testing.expect(int64(bytes[3]) == 109, "wasm magic 'm'");
+    testing.expect(int64(bytes[4]) == 1, "wasm version 1");
+}

@@ -1,0 +1,65 @@
+name: Native AOT / wasm32-wasi
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/native-wasi.yml'
+      - 'bootstrap/seeds/native-v21/**'
+      - 'bunko/kiso/aot/lower/types/**'
+      - 'bunko/kiso/aot/lowerwasm/**'
+      - 'bunko/kiso/aot/wasm/**'
+      - 'bunko/kiso/array/**'
+      - 'bunko/kiso/bytes/**'
+      - 'bunko/kiso/convert/**'
+      - 'bunko/kiso/encoding/mochi/**'
+      - 'bunko/kiso/math/**'
+      - 'bunko/kiso/string/**'
+      - 'bunko/kiso/utf8/**'
+      - 'scripts/ci/seed_source.py'
+      - 'scripts/distribution/seed_evidence.py'
+      - 'selfhost/cli/**'
+      - 'selfhost/codegen/**'
+      - 'selfhost/frontend/**'
+      - 'selfhost/imports/**'
+      - 'selfhost/lexer/**'
+      - 'selfhost/parser/**'
+      - 'selfhost/pipeline/wasm.mio'
+      - 'selfhost/resolver/**'
+      - 'selfhost/typecheck/**'
+      - 'tests/native-differential/cases/**'
+      - 'tests/native-differential/run-wasi.mjs'
+      - 'tests/native-differential/wasi-cases/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: wasm32-wasi-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+jobs:
+  differential:
+    name: Node WASI differential
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      TMPDIR: /tmp
+      MIO_SEED: bootstrap/seeds/native-v21/mio-v2.1.0-darwin-arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.14.0'
+      - name: Verify the native seed and run the WASM unit tests
+        run: |
+          python3 scripts/ci/seed_source.py --check --path "$MIO_SEED"
+          "$MIO_SEED" test bunko/kiso/aot/wasm --bunko-root bunko
+          "$MIO_SEED" test bunko/kiso/aot/lowerwasm --bunko-root bunko
+      - name: Build the self-hosted CLI
+        run: |
+          mkdir -p build/wasi
+          "$MIO_SEED" build selfhost/cli --bunko-root bunko -o build/wasi/mio
+      - name: Run ordinary and per-allocation GC differential cases
+        run: node --no-warnings tests/native-differential/run-wasi.mjs build/wasi/mio --include-slow-stress
