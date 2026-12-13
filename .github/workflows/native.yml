@@ -1,5 +1,5 @@
 name: Mio Native / 6 platforms
-# Native verification of the pure-Mio compiler, CLI and runtime on the three release targets.
+# Comprehensive primary verification and native secondary smoke on PRs; all six full chains on qualification runs.
 # Version archive branches (Mio-2.1.1, Mio-2.2.0, Mio-3.0.0, ...) are validated by the same workflow.
 # (scripts/ci/native_platforms.py). Engines are reported separately: Stage A of the Linux compiler is produced by the
 # pure-Mio backend running in the Go reference VM ("go-hosted", never called a seed); every later stage and every test
@@ -16,6 +16,10 @@ on:
         default: false
   workflow_call:
     inputs:
+      comprehensive:
+        description: Run the complete secondary platform matrix
+        type: boolean
+        default: false
       run_examples:
         description: Verify examples with the native CLI after the fixed point
         type: boolean
@@ -38,11 +42,12 @@ concurrency:
     format('native-{0}-{1}-{2}', github.event_name, github.ref, github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  linux:
-    name: Native / linux-amd64
+  bootstrap:
+    name: Native / shared bootstrap
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     outputs:
+      checkpoint_artifact: ${{ format('native-primary-bootstrap-{0}-{1}', github.run_id, github.run_attempt) }}
       stage_a_ready: ${{ steps.native.outputs.stage_a_ready }}
       stage_a_artifact: ${{ format('native-stage-a-{0}-{1}', github.run_id, github.run_attempt) }}
       darwin_arm64: ${{ steps.native.outputs.darwin_arm64 }}
@@ -68,19 +73,13 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      # Development packages for tests/ffi/linux-amd64-dynamic: the zlib, SQLite3 and OpenSSL shared-library modules.
-      # strace traces process execution for the `--linker native` check of tests/shared/linux-amd64.
-      - name: Install the native module build dependencies
-        run: |
-          python3 scripts/ci/apt_retry.py -- sudo apt-get -o APT::Update::Error-Mode=any update
-          python3 scripts/ci/apt_retry.py -- sudo apt-get install -y build-essential zlib1g-dev libsqlite3-dev libssl-dev strace
       - name: Build the reference VM host (go-hosted Stage A and VM oracle only)
         run: go build -o build/native/refvm ./tests/windows-amd64/refvm
       - id: native
-        name: Stage A, native compiler and CLI fixed points, mio test, Runtime ABI contract, cross Stage A
+        name: Linux compiler and CLI fixed points and deterministic cross-built Stage A
         run: >-
           python scripts/ci/native_platforms.py linux --refvm build/native/refvm --output build/native/linux-amd64
-          ${{ inputs.run_examples && '--run-examples' || '' }}
+          --prepare-primary
       - name: Attest the cross-built Stage A images
         if: ${{ !cancelled() && steps.native.outputs.stage_a_ready == 'true' && github.event_name != 'pull_request' }}
         uses: actions/attest-build-provenance@v2
@@ -93,6 +92,56 @@ jobs:
           path: build/native/linux-amd64/stage-a/
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-primary-bootstrap-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/native/linux-amd64/bootstrap-report.json
+            build/native/linux-amd64/report.json
+            build/native/linux-amd64/logs/
+            build/native/linux-amd64/work/compiler-*
+            build/native/linux-amd64/work/mio-*
+          if-no-files-found: error
+          retention-days: 7
+  linux:
+    name: Native / linux-amd64
+    needs: bootstrap
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.source_sha || '' }}
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.12'
+      - name: Verify source provenance
+        env:
+          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: python scripts/ci/verify_source_provenance.py
+      # The reference VM supplies the independent differential oracle.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      # Development packages for tests/ffi/linux-amd64-dynamic: the zlib, SQLite3 and OpenSSL shared-library modules.
+      # strace traces process execution for the `--linker native` check of tests/shared/linux-amd64.
+      - name: Install the native module build dependencies
+        run: |
+          python3 scripts/ci/apt_retry.py -- sudo apt-get -o APT::Update::Error-Mode=any update
+          python3 scripts/ci/apt_retry.py -- sudo apt-get install -y build-essential zlib1g-dev libsqlite3-dev libssl-dev strace
+      - name: Build the reference VM oracle
+        run: go build -o build/native/refvm ./tests/windows-amd64/refvm
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.bootstrap.outputs.checkpoint_artifact }}
+          path: build/native/linux-amd64
+      - name: Native Core, runtime, differential and package tests from the verified bootstrap
+        run: >-
+          python scripts/ci/native_platforms.py linux --refvm build/native/refvm --output build/native/linux-amd64
+          --resume-primary ${{ (inputs.run_examples || github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--run-examples' || '' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -118,9 +167,8 @@ jobs:
           retention-days: 7
   follower:
     name: Native / ${{ matrix.target }}
-    needs: linux
-    # Both followers can still verify examples when only the Linux examples failed.
-    if: ${{ !cancelled() && needs.linux.outputs.stage_a_ready == 'true' }}
+    needs: bootstrap
+    if: ${{ !cancelled() && needs.bootstrap.outputs.stage_a_ready == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -151,16 +199,17 @@ jobs:
         run: python scripts/ci/verify_source_provenance.py
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ needs.linux.outputs.stage_a_artifact }}
+          name: ${{ needs.bootstrap.outputs.stage_a_artifact }}
           path: build/stage-a
-      - name: Native B -> C -> D, mio test, Runtime ABI contract (no Go on this path)
+      - name: Verify cross-built Stage A and run the requested native profile
         shell: bash
         env:
-          EXPECTED_SHA256: ${{ needs.linux.outputs[matrix.sha_output] }}
+          EXPECTED_SHA256: ${{ needs.bootstrap.outputs[matrix.sha_output] }}
         run: >-
           python scripts/ci/native_platforms.py ${{ matrix.command }} --stage-a "build/stage-a/${{ matrix.image }}"
           --expect-sha256 "$EXPECTED_SHA256" --output "build/native/${{ matrix.target }}"
-          ${{ inputs.run_examples && '--run-examples' || '' }}
+          ${{ (matrix.target == 'darwin-arm64' || inputs.comprehensive || (github.event_name != 'pull_request' && github.event_name != 'merge_group')) && (inputs.run_examples || github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--run-examples' || '' }}
+          ${{ (matrix.target == 'darwin-arm64' || inputs.comprehensive || (github.event_name != 'pull_request' && github.event_name != 'merge_group')) && '--profile full' || '--profile smoke' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -180,25 +229,26 @@ jobs:
           retention-days: 7
   windows-dll:
     name: Native / Windows AMD64 DLL exports
-    needs: linux
-    if: ${{ !cancelled() && needs.linux.outputs.stage_a_ready == 'true' }}
+    needs: bootstrap
+    if: ${{ !cancelled() && needs.bootstrap.outputs.stage_a_ready == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ inputs.source_sha || '' }}
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ needs.linux.outputs.stage_a_artifact }}
+          name: ${{ needs.bootstrap.outputs.stage_a_artifact }}
           path: build/stage-a
       - name: Verify Stage A and compile the native CLI from this checkout
         shell: pwsh
         env:
-          EXPECTED_SHA256: ${{ needs.linux.outputs.windows_amd64 }}
+          EXPECTED_SHA256: ${{ needs.bootstrap.outputs.windows_amd64 }}
         run: |
           $actual = (Get-FileHash build/stage-a/mio-windows-amd64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($actual -ne $env:EXPECTED_SHA256.ToLowerInvariant()) { throw 'Stage A hash mismatch' }
@@ -217,23 +267,26 @@ jobs:
             build/windows-dll/results/report.json
             build/windows-dll/results/*.log
           if-no-files-found: error
-  # The three additional targets live in their own reusable workflows (one native runner each) and are required here.
+  # Each secondary workflow keeps its image witness and uses its chain job for smoke or comprehensive testing.
   linux-arm64:
     name: linux-arm64
     uses: ./.github/workflows/native-arm64.yml
     with:
+      smoke: ${{ !(inputs.comprehensive || (github.event_name != 'pull_request' && github.event_name != 'merge_group')) }}
       run_examples: ${{ inputs.run_examples || false }}
       source_sha: ${{ inputs.source_sha || '' }}
   darwin-amd64:
     name: darwin-amd64
     uses: ./.github/workflows/native-darwin-amd64.yml
     with:
+      smoke: ${{ !(inputs.comprehensive || (github.event_name != 'pull_request' && github.event_name != 'merge_group')) }}
       run_examples: ${{ inputs.run_examples || false }}
       source_sha: ${{ inputs.source_sha || '' }}
   windows-arm64:
     name: windows-arm64
     uses: ./.github/workflows/native-windows-arm64.yml
     with:
+      smoke: ${{ !(inputs.comprehensive || (github.event_name != 'pull_request' && github.event_name != 'merge_group')) }}
       run_examples: ${{ inputs.run_examples || false }}
       source_sha: ${{ inputs.source_sha || '' }}
 
@@ -288,7 +341,7 @@ jobs:
   summary:
     name: Native / required
     if: always()
-    needs: [linux, follower, windows-dll, linux-arm64, darwin-amd64, windows-arm64]
+    needs: [bootstrap, linux, follower, windows-dll, linux-arm64, darwin-amd64, windows-arm64, linux-compat]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -316,7 +369,9 @@ jobs:
           --output build/native-reports --run-id "${{ github.run_id }}"
       - name: Combine the platform reports (fails unless every required check is PASS)
         env:
+          NATIVE_BOOTSTRAP_JOB_RESULT: ${{ needs.bootstrap.result }}
           NATIVE_LINUX_JOB_RESULT: ${{ needs.linux.result }}
+          NATIVE_LINUX_COMPAT_JOB_RESULT: ${{ needs.linux-compat.result }}
           NATIVE_FOLLOWER_JOB_RESULT: ${{ needs.follower.result }}
           NATIVE_LINUX_ARM64_JOB_RESULT: ${{ needs.linux-arm64.result }}
           NATIVE_DARWIN_AMD64_JOB_RESULT: ${{ needs.darwin-amd64.result }}
@@ -324,12 +379,19 @@ jobs:
         run: >-
           python scripts/ci/native_platforms.py summary --reports build/native-reports --output build/native-summary
           --targets linux-amd64,darwin-arm64,windows-amd64,linux-arm64,darwin-amd64,windows-arm64
-          ${{ inputs.run_examples && '--run-examples' || '' }}
-      # Per-function Bunko matrix from the same native reports: every covered library function must be PASS (or have a
-      # recorded UNSUPPORTED reason) on every platform; UNVERIFIED, SKIP and NOT_RUN fail.
+          --expect-profile linux-amd64=full --expect-profile darwin-arm64=full
+          ${{ (inputs.comprehensive || (github.event_name != 'pull_request' && github.event_name != 'merge_group')) &&
+          '--expect-profile windows-amd64=full --expect-profile linux-arm64=full --expect-profile darwin-amd64=full --expect-profile windows-arm64=full' ||
+          '--expect-profile windows-amd64=smoke --expect-profile linux-arm64=smoke --expect-profile darwin-amd64=smoke --expect-profile windows-arm64=smoke' }}
+          ${{ (inputs.run_examples || github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--run-examples' || '' }}
+      # Smoke reports are insufficient evidence for exhaustive per-function coverage.
       - name: Bunko public-function test matrix
         if: always()
-        run: python scripts/ci/bunko_matrix.py --check --reports build/native-reports --output build/native-summary --require-pass --platforms darwin-arm64,linux-amd64,windows-amd64,linux-arm64,darwin-amd64,windows-arm64
+        run: >-
+          python scripts/ci/bunko_matrix.py --check --reports build/native-reports --output build/native-summary --require-pass
+          --platforms darwin-arm64,linux-amd64,windows-amd64,linux-arm64,darwin-amd64,windows-arm64
+          ${{ (!inputs.comprehensive && (github.event_name == 'pull_request' || github.event_name == 'merge_group')) &&
+          '--require-platforms darwin-arm64,linux-amd64' || '' }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
