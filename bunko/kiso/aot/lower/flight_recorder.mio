@@ -10,6 +10,28 @@ teisu trace_ring_cycle = 8;
 teisu trace_closing = 1;
 teisu trace_writer_failed = 2;
 
+kata Recording { path: string; runtime: string; init_message: string; }
+
+// The image linker appends one pthread import for a persisted image, followed
+// by the recorder's private words. Source globals retain their original indices.
+waza emit_recording_image_data(code: arm64.Assembler, patches: []macho.AddressPatch, constants: []uint8,
+    data_words: int64, gc_stress: bool, observation: bool, recording: Recording) -> unit {
+    aida (len(constants) != (len(constants) / 16) * 16) { array.push(constants, uint8(0)); }
+    kaku header_offset = len(constants);
+    array.append_all(constants, mttd.header(1, recording.runtime, gc_stress, observation));
+    kaku path_offset = len(constants);
+    array.append_all(constants, string.to_bytes(recording.path));
+    array.push(constants, uint8(0));
+    kaku error_offset = len(constants);
+    kaku message = string.to_bytes(recording.init_message);
+    array.append_all(constants, message);
+    kaku persisted = recording.path != "";
+    kaku trace_word = data_words;
+    moshi (persisted) { trace_word = trace_word + 1; }
+    emit_trace_runtime(code, patches, trace_word, header_offset, path_offset, error_offset,
+        len(message), persisted, data_words);
+}
+
 waza trace_enabled(code: arm64.Assembler) -> bool {
     kaesu arm64.assembler_label_word(code, "trace_enabled") >= 0;
 }

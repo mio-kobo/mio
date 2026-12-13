@@ -3,52 +3,28 @@
 import argparse
 import platform
 import resource
-import shutil
 import stat
 import struct
-import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE.parent))
+from harness import ROOT, build_private_driver, run, single_ring
+
 ERROR = b"canary I/O error\n"
 
 
-def run(args, cwd, *, status=0, error=b"", preexec_fn=None):
-    result = subprocess.run(args, cwd=cwd, capture_output=True, timeout=180, preexec_fn=preexec_fn)
-    if (result.returncode, result.stderr) != (status, error):
-        raise RuntimeError(f"{args}: exit {result.returncode}, stderr {result.stderr!r}")
-    return result.stdout
-
-
 def compare_trace(data):
-    if len(data) != 32960:
-        raise ValueError("incorrect file geometry")
-
-    def checksum(part):
-        state = 2166136261
-        for word, in struct.iter_unpack("<I", part):
-            state = (65599 * state + word) & 0xffffffff
-        return state
-
-    magic, version, size, rings, cap, flags, hz = struct.unpack_from("<8s6Q", data)
-    if (magic, version, size, rings, cap, flags) != (b"MIOTTD01", 1, len(data), 1, 512, 0) or hz <= 0:
-        raise ValueError("unexpected file header")
-    digest, seal, head = struct.unpack_from("<QQQ", data, 112)
-    if (digest, seal, head) != (checksum(data[:112]), int.from_bytes(b"DONE", "little"), 522):
-        raise ValueError("unexpected checksum, seal or committed sequence")
-    previous_tick = 0
-    for seq in range(head - cap + 1, head + 1):
-        offset = 192 + ((seq - 1) % cap) * 64
-        actual, tick, actor, kind, value, context, detail, crc = struct.unpack_from("<8Q", data, offset)
-        expected = (2, 0, 0, 0) if seq == head else (12, 522 - seq, 110, 117)
-        if (actual, actor, kind, value, context, detail) != (seq, 0, *expected):
+    rows = single_ring(data)
+    if len(rows) != 512 or rows[-1][0] != 522:
+        raise ValueError("unexpected committed sequence")
+    for seq, kind, value, context, detail in rows:
+        expected = (2, 0, 0, 0) if seq == 522 else (12, 522 - seq, 110, 117)
+        if (kind, value, context, detail) != expected:
             raise ValueError(f"incorrect committed record {seq}")
-        if crc != checksum(data[offset:offset + 56]) or tick <= 0 or tick < previous_tick:
-            raise ValueError(f"invalid timestamp or checksum for record {seq}")
-        previous_tick = tick
 
 
 def ordinary_build(work, mio, baseline):
@@ -75,14 +51,7 @@ def main():
         mio = args.mio.resolve()
         if args.baseline:
             ordinary_build(work, mio, args.baseline.resolve())
-        package = work / "emitter"
-        package.mkdir()
-        for source in (ROOT / "bunko/kiso/aot/lower").glob("*.mio"):
-            if not source.name.endswith("_test.mio"):
-                shutil.copyfile(source, package / source.name)
-        shutil.copyfile(HERE / "driver.mio", package / "main.mio")
-        builder = work / "builder"
-        run([mio, "build", package, "--bunko-root", ROOT / "bunko", "-o", builder], work)
+        builder = build_private_driver(mio, HERE / "driver.mio", work)
         trace = work / "canary.mttd"
         image = work / "canary"
         run([builder, image, "capture"], work)
