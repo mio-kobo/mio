@@ -72,6 +72,23 @@ waza test_write_all_and_read_all_are_byte_exact() -> unit {
     testing.expect(os.remove(path) == 0 && os.remove_dir(directory) == 0, "cleanup");
 }
 
+waza test_write_and_close_preserves_bytes_and_releases_the_handle() -> unit {
+    kaku directory = scratch("write-and-close");
+    kaku path = file_in(directory, "data.bin");
+    kaku opened = open_write(path);
+    kaku file = opened.file;
+    testing.expect(opened.error == mu && file != mu, "open_write should create the file");
+    moshi (file == mu) { os.remove_dir(directory); kaesu; }
+    kaku data: []uint8 = [0, 13, 10, 255];
+    testing.expect(write_and_close(opened, data).error == mu, "write_and_close should succeed");
+    testing.expect(is_closed(close(file).error), "write_and_close should release the handle");
+    kaku back = read_all(path);
+    testing.expect(back.error == mu && bytes.equal(back.data, data), "written bytes should round-trip");
+    kaku missing = open_read(file_in(directory, "missing"));
+    testing.expect(is_not_found(write_and_close(missing, data).error), "write_and_close should preserve the open error");
+    testing.expect(os.remove(path) == 0 && os.remove_dir(directory) == 0, "cleanup");
+}
+
 waza test_streams_append_and_close() -> unit {
     kaku directory = scratch("streams");
     kaku path = file_in(directory, "log.txt");
