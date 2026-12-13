@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Negative contract tests; no Go or target-native runtime required."""
+import argparse
 import importlib.util
 import json
 import os
@@ -846,6 +847,42 @@ exit "$result"
                 if target != "windows-arm64":
                     self.assertEqual(native.summary(args), 1)  # still missing one
             self.assertEqual(native.summary(args), 0)
+
+    def test_release_summary_rejects_a_passing_smoke_report(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(native, "source_revision", return_value="a" * 40):
+            root = Path(directory)
+            reports = root / "reports"
+            report = native.Report("windows-arm64", reports / "windows")
+            report.data["profile"] = "smoke"
+            report.check("cli-hello", "PASS", "native")
+            report.check("comprehensive-native-suite", "NOT_RUN", "native", required=False)
+            args = argparse.Namespace(reports=reports, output=root / "out", run_examples=False,
+                                      targets="windows-arm64", expect_profile=["windows-arm64=smoke"])
+            self.assertEqual(native.summary(args), 0)
+            args.expect_profile = ["windows-arm64=full"]
+            self.assertEqual(native.summary(args), 1)
+            evidence = json.loads((args.output / "native-summary.json").read_text())
+            self.assertIn("report-evidence", evidence["targets"]["windows-arm64"]["failed_required"])
+
+    def test_primary_bootstrap_checkpoint_rejects_a_changed_compiler(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(native, "source_revision", return_value="a" * 40):
+            report = native.Report("linux-amd64", directory)
+            report.data["profile"] = "bootstrap"
+            work = Path(directory) / "work"
+            work.mkdir()
+            for name in "ABCD":
+                for path, key in ((work / ("mio-" + name), "cli-" + name),
+                                  (work / ("compiler-" + name), "compiler-" + name)):
+                    path.write_bytes(b"fixture")
+                    report.hashes[key] = native.sha256(path)
+            report.check("cli-fixed-point", "PASS", "native")
+            shutil.copyfile(report.output / "report.json", report.output / "bootstrap-report.json")
+            resumed = native.Report("linux-amd64", directory)
+            self.assertEqual(native.resume_primary(resumed, work), work / "mio-B")
+            self.assertEqual(resumed.checks[-1]["status"], "PASS")
+            (work / "mio-B").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                native.resume_primary(native.Report("linux-amd64", directory), work)
 
     def test_native_summary_rejects_stale_or_empty_platform_evidence(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, GITHUB_RUN_ID="123"), \
