@@ -229,10 +229,15 @@ def main():
     parser.add_argument("--require-pass", action="store_true",
                         help="with --reports: fail unless every covered library function is PASS or UNSUPPORTED on every platform")
     parser.add_argument("--platforms", default="", help="comma-separated platform list overriding the default three (the six-target Native workflow passes all six)")
+    parser.add_argument("--require-platforms", default="",
+                        help="with --require-pass: limit gating to these reported platforms")
     args = parser.parse_args()
     if args.platforms:
         global PLATFORMS
         PLATFORMS = tuple(item for item in args.platforms.split(",") if item)
+    required = args.require_platforms.split(",") if args.require_platforms else PLATFORMS
+    if set(required) - set(PLATFORMS) or (args.require_platforms and not args.require_pass):
+        parser.error("--require-platforms needs --require-pass and must name reported platforms")
     rows = build_inventory()
     problems = []
     if args.check:
@@ -245,7 +250,7 @@ def main():
             for entry in data["functions"]:
                 if not entry["library"] or not entry["tests"]:
                     continue
-                for p in PLATFORMS:
+                for p in required:
                     if entry["results"][p]["status"] not in ("PASS", "UNSUPPORTED"):
                         problems.append("%s.%s on %s: %s %s" % (entry["module"], entry["function"], p,
                                                                 entry["results"][p]["status"], entry["results"][p]["note"]))
