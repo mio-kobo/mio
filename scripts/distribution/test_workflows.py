@@ -43,7 +43,31 @@ class WorkflowYamlTests(unittest.TestCase):
             'NATIVE_LINUX_JOB_RESULT': '${{ needs.linux.result }}',
             'NATIVE_DARWIN_ARM64_JOB_RESULT': '${{ needs.follower-darwin-arm64.result }}',
             'NATIVE_WINDOWS_AMD64_JOB_RESULT': '${{ needs.follower-windows-amd64.result }}',
+            'DISTRIBUTION_KIND': '${{ needs.scope.outputs.kind }}',
+            'QUALIFY_LINUX_ARM64': '${{ needs.qualify-linux-arm64.result }}',
+            'QUALIFY_DARWIN_AMD64': '${{ needs.qualify-darwin-amd64.result }}',
+            'QUALIFY_WINDOWS_ARM64': '${{ needs.qualify-windows-arm64.result }}',
         })
+
+    def test_secondary_chains_have_explicit_smoke_and_release_routes(self):
+        native = load('native.yml')['jobs']
+        full = load('ci-full.yml')
+        release = load('distribution-pr.yml')['jobs']
+        self.assertIn('schedule', triggers(full))
+        self.assertIn("'pull_request' && github.event_name != 'merge_group'", full['jobs']['native']['if'])
+        self.assertTrue(full['jobs']['native']['with']['comprehensive'])
+        self.assertEqual(native['linux']['needs'], 'bootstrap')
+        self.assertEqual(native['follower']['needs'], 'bootstrap')
+        for target in ('linux-arm64', 'darwin-amd64', 'windows-arm64'):
+            with self.subTest(target=target):
+                secondary = native[target]
+                qualifier = release['qualify-' + target]
+                self.assertEqual(secondary['uses'], qualifier['uses'])
+                self.assertIn('smoke', secondary['with'])
+                self.assertNotIn('smoke', qualifier['with'])
+                self.assertTrue(qualifier['with']['run_examples'])
+                self.assertIn('qualify-' + target, release['summary']['needs'])
+        self.assertIn('summary', release['required']['needs'])
 
     def test_every_workflow_is_valid_yaml_with_triggers_and_jobs(self):
         paths = sorted(WORKFLOWS.glob('*.yml'))
