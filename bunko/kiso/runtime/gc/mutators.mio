@@ -1,3 +1,4 @@
+yobu "kiso/encoding/mttd";
 // 面向编译器的托管 Mutator 协议（完全以中立 Runtime IR 表达）。
 // 堆操作在初始化/发布期间持有其 stopped epoch，直到下一个已求解的字节码边界才释放，避免普通执行过早轮询。
 
@@ -42,7 +43,7 @@ waza gc_mutator_poll_program() -> ir.Function {
 
 // 进入原生阻塞区（如 ulock_wait、I/O 系统调用）：先发布 Shadow Frame 并响应可能已发起的 STW，
 // 再在上下文互斥锁下将状态发布为 thread_parked，使 GC 协调器无需等待该线程即可开始扫描。
-waza gc_block_enter_program() -> ir.Function {
+waza gc_block_enter_program(record: bool) -> ir.Function {
     kaku f = ir.function("gc_block_enter");
     tprepare(f);
     ir.invoke_function(f, "gc_mutator_poll", 2, [0, 1]);
@@ -54,6 +55,7 @@ waza gc_block_enter_program() -> ir.Function {
 
     ir.invoke_function(f, "gc_park_locked", 2, [0]);
     tpublish(f, thread_progress, thread_parked);
+    moshi (record) { tconstant(f, 30, 0); flight_event(f, mttd.thread_park, 30); }
     ir.call(f, ir.mutex_unlock, 2, [3]);
     ir.branch(f, ir.nonzero, 2, "fatal");
     treturn(f, 0);
@@ -66,7 +68,7 @@ waza gc_block_enter_program() -> ir.Function {
 }
 
 // 离开原生阻塞区：持锁检查是否有 GC 正在进行（若有则先在 gc_park_locked 内等待其结束），再恢复为 thread_at_work。
-waza gc_block_leave_program() -> ir.Function {
+waza gc_block_leave_program(record: bool) -> ir.Function {
     kaku f = ir.function("gc_block_leave");
     tprepare(f);
     tload(f, 3, thread_mutex);
@@ -75,6 +77,7 @@ waza gc_block_leave_program() -> ir.Function {
 
     ir.invoke_function(f, "gc_park_locked", 2, [0]);
     tpublish(f, thread_progress, thread_at_work);
+    moshi (record) { tconstant(f, 30, 0); flight_event(f, mttd.thread_unpark, 30); }
     ir.call(f, ir.mutex_unlock, 2, [3]);
     ir.branch(f, ir.nonzero, 2, "fatal");
     treturn(f, 0);
@@ -170,11 +173,15 @@ waza thread_wait_completion_program() -> ir.Function {
 }
 
 koukai waza mutator_program() -> []ir.Function {
+    kaesu mutator_program_recorded(iie);
+}
+
+koukai waza mutator_program_recorded(record: bool) -> []ir.Function {
     kaesu [
         gc_heap_enter_program(),
         gc_mutator_poll_program(),
-        gc_block_enter_program(),
-        gc_block_leave_program(),
+        gc_block_enter_program(record),
+        gc_block_leave_program(record),
         thread_wait_started_program(),
         thread_wait_completion_program(),
         memory_snapshot_program()
