@@ -1,0 +1,121 @@
+yobu "kiso/aot/arm64";
+yobu "kiso/aot/macho";
+yobu "kiso/aot/sign";
+yobu "kiso/runtime/os/darwin";
+yobu "kiso/encoding/mttd";
+yobu "kiso/array";
+yobu "kiso/fs";
+yobu "kiso/math";
+yobu "kiso/os";
+yobu "kiso/string";
+
+// This test program is compiled in a temporary copy of the lower package.
+// The production binary has no interface to the canary or its fault cases.
+waza canary_expect(code: arm64.Assembler, reg: int64, value: int64) -> unit {
+    emit(code, arm64.cmp_imm_x(reg, value, iie));
+    arm64.assembler_b_cond(code, 1, "canary_failed");
+}
+
+waza canary_loop(code: arm64.Assembler) -> unit {
+    kaku reg = 9;
+    aida (reg <= 17) {
+        wr_num(code, reg, 100 + reg);
+        reg = reg + 1;
+    }
+    wr_num(code, 26, 126);
+    wr_num(code, 30, 130);
+    emit(code, arm64.stp_pre_x(26, 30, 31, -16));
+    emit(code, arm64.add_imm_x(21, 31, 0, iie)); // expected SP
+    wr_num(code, 19, 520);
+    arm64.assembler_label(code, "canary_loop");
+    emit(code, arm64.cmp_imm_x(19, 300, iie));
+    observation_word(code, 3577430535); // mrs x7, nzcv
+    trace_event(code, mttd.alloc, 19, 10, 17);
+    observation_word(code, 3577430536); // mrs x8, nzcv
+    emit(code, arm64.cmp_x(7, 8));
+    arm64.assembler_b_cond(code, 1, "canary_failed");
+    reg = 9;
+    aida (reg <= 17) {
+        canary_expect(code, reg, 100 + reg);
+        reg = reg + 1;
+    }
+    canary_expect(code, 26, 126);
+    canary_expect(code, 30, 130);
+    emit(code, arm64.add_imm_x(8, 31, 0, iie));
+    emit(code, arm64.cmp_x(8, 21));
+    arm64.assembler_b_cond(code, 1, "canary_failed");
+    emit(code, arm64.ldp_x(7, 8, 31, 0));
+    canary_expect(code, 7, 126);
+    canary_expect(code, 8, 130);
+    emit(code, arm64.sub_imm_x(19, 19, 1, iie));
+    arm64.assembler_cbnz_x(code, 19, "canary_loop");
+    emit(code, arm64.add_imm_x(31, 31, 16, iie));
+}
+
+waza build_canary() -> unit {
+    kaku args = os.arguments();
+    moshi (len(args) != 3) { math.fail("expected output and mode"); }
+    kaku persisted = args[2] != "anonymous";
+    kaku data_word = 0;
+    moshi (persisted) { data_word = 1; }
+    kaku code = arm64.assembler();
+    kaku patches: []macho.AddressPatch = [];
+    trace_event(code, mttd.process_start, 31, 31, 31);
+    moshi (len(code.words) != 0) { math.fail("disabled hook emitted instructions"); }
+    arm64.assembler_label(code, "trace_enabled");
+    arm64.assembler_bl(code, "trace_init");
+    trace_event(code, mttd.process_start, 31, 31, 31);
+    canary_loop(code);
+    moshi (args[2] == "writer-error") {
+        // Call the writer with an unaligned msync address. The real kernel
+        // failure must reach finish before it publishes the completion seal.
+        wr_num(code, 0, 1);
+        arm64.assembler_bl(code, "trace_writer");
+    }
+    arm64.assembler_bl(code, "trace_finish");
+    moshi (!persisted) {
+        // Deliver the completed anonymous mapping to the external byte oracle.
+        attached_data_address(code, patches, data_word, 9);
+        emit(code, arm64.ldr_x(1, 9, 0));
+        wr_num(code, 0, 1);
+        wr_num(code, 2, mttd.file_bytes(1));
+        trace_syscall(code, 4);
+    }
+    wr_num(code, 0, 0);
+    trace_syscall(code, 1);
+    arm64.assembler_label(code, "canary_failed");
+    wr_num(code, 0, 91);
+    trace_syscall(code, 1);
+
+    kaku constants = mttd.header(1, "canary", iie, iie);
+    kaku path_offset = len(constants);
+    array.append_all(constants, string.to_bytes("canary.mttd"));
+    array.push(constants, uint8(0));
+    kaku error_offset = len(constants);
+    kaku message = string.to_bytes("canary I/O error\n");
+    array.append_all(constants, message);
+    emit_trace_runtime(code, patches, data_word, 0, path_offset, error_offset, len(message), persisted, 0);
+    kaku words = arm64.assembler_assemble(code);
+    moshi (words.error != mu) { math.fail("canary assembly failed"); }
+    kaku spec = macho.ImageSpec {
+        words: words.words, constants: constants, globals: 0, patches: patches };
+    kaku bytes: []uint8 = [];
+    moshi (persisted) {
+        kaku linked = darwin.executable_appended(spec, ["_pthread_create"], trace_runtime_words);
+        moshi (linked.error != "") { math.fail(linked.error); }
+        kaku signed = sign.adhoc_linked(linked.bytes);
+        moshi (signed.error != "") { math.fail(signed.error); }
+        bytes = signed.bytes;
+    } sore {
+        kaku static_image = macho.executable_with_runtime_data(spec, trace_runtime_words);
+        moshi (static_image.error != mu) { math.fail("static canary link failed"); }
+        kaku signed = sign.adhoc(static_image.bytes);
+        moshi (signed.error != "") { math.fail(signed.error); }
+        bytes = signed.bytes;
+    }
+    moshi (fs.write_all(args[1], bytes).error != mu || os.chmod(args[1], 448) != 0) {
+        math.fail("cannot write canary");
+    }
+}
+
+build_canary();
