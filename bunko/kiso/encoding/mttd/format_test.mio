@@ -1,0 +1,50 @@
+yobu "kiso/array";
+yobu "kiso/testing";
+
+waza test_little_endian_words_and_checksum() -> unit {
+    kaku data = array.make[uint8](8, uint8(0));
+    put_word(data, 0, 4294967298);
+    testing.expect(data[0] == uint8(2) && data[4] == uint8(1), "two little-endian words");
+    testing.expect(word(data, 0) == 4294967298, "decode the whole word");
+    testing.expect(checksum(data, 0, 8) == 1671564228, "independent checksum vector");
+    data[7] = uint8(128);
+    testing.expect(word(data, 0) == -1, "reject out-of-domain words");
+}
+
+waza test_header_carries_bounded_geometry() -> unit {
+    kaku data = header(max_rings, "2.2.0-dev", hai, iie);
+    testing.expect(len(data) == header_bytes && word(data, 8) == version, "versioned header");
+    testing.expect(word(data, 16) == 4235456 && word(data, 24) == 129, "fixed-size threaded image");
+    testing.expect(word(data, 32) == 512 && word(data, 40) == 1, "ring capacity and GC stress configuration");
+    testing.expect(word(data, 120) == 0, "initial header is incomplete");
+}
+
+waza test_names_match_v1_event_ids() -> unit {
+    kaku actual = names();
+    kaku expected = ["", "PROCESS_START", "PROCESS_END", "GC_START", "GC_END",
+        "GC_MARK_START", "GC_MARK_END", "GC_SWEEP_START", "GC_SWEEP_END",
+        "SAFEPOINT_REQUEST", "SAFEPOINT_ENTER", "SAFEPOINT_EXIT", "ALLOC", "ALLOC_FAILURE",
+        "ALLOCATOR_RECLAIM", "EPOCH_ENTER", "EPOCH_EXIT", "THREAD_CREATE", "THREAD_EXIT",
+        "THREAD_PARK", "THREAD_UNPARK", "WAIT", "WAKE", "ALLOCATOR_EXPAND", "LOCK_ACQUIRE",
+        "LOCK_RELEASE", "OUT_OF_MEMORY"];
+    kaku ids = [0, process_start, process_end, gc_start, gc_end,
+        gc_mark_start, gc_mark_end, gc_sweep_start, gc_sweep_end,
+        safepoint_request, safepoint_enter, safepoint_exit, alloc, alloc_failure,
+        allocator_reclaim, epoch_enter, epoch_exit, thread_create, thread_exit,
+        thread_park, thread_unpark, wait_event, wake_event, allocator_expand, lock_acquire,
+        lock_release, out_of_memory];
+    testing.expect(len(actual) == 27, "V1 has 26 events and a reserved zero ID");
+    moshi (len(actual) != len(expected)) { kaesu; }
+    kaku id = 0;
+    aida (id < len(expected)) {
+        testing.expect(ids[id] == id && actual[id] == expected[id], expected[id]);
+        id = id + 1;
+    }
+}
+
+waza test_file_bytes_for_ring_counts() -> unit {
+    testing.expect(file_bytes(1) == 32960, "one ring");
+    testing.expect(file_bytes(2) == 65792, "two rings");
+    testing.expect(file_bytes(128) == 4202624, "128 rings");
+    testing.expect(file_bytes(129) == 4235456, "129 rings");
+}

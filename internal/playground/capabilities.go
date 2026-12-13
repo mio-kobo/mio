@@ -28,7 +28,8 @@ var (
 	// HostModules lists every native MMA function of the reference CLI.
 	hostModules = map[string][]hostFunction{
 		"mio/fs/runtime": {
-			{"open", []mma.Type{s, i}, r}, {"file_status", []mma.Type{r, b}, s},
+			{"open", []mma.Type{s, i}, r}, {"create_exclusive", []mma.Type{s}, r},
+			{"file_status", []mma.Type{r, b}, s},
 			{"read", []mma.Type{r, b, i, i, b}, s}, {"write", []mma.Type{r, b, i, i, b}, s},
 			{"close", []mma.Type{r, b}, s}, {"stat", []mma.Type{s, b}, s}, {"mkdir", []mma.Type{s, b}, s},
 			{"open_dir", []mma.Type{s}, r}, {"dir_status", []mma.Type{r, b}, s},
