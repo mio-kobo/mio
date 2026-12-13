@@ -292,9 +292,28 @@ waza emit_print_string(code: x86_64.Assembler) -> unit {
     x86_64.ret(code);
 }
 
+// Mark incoming branches before eliding a fallthrough instruction.
+// A jump to the end label does not enter any instruction.
+waza incoming_branches(data: []uint8) -> []uint8 {
+    kaku targets = array.make[uint8](len(data), uint8(0));
+    kaku offset = 0;
+    aida (offset < len(data)) {
+        kaku opcode = int64(data[offset]);
+        kaku width = types.type_instruction_width(opcode);
+        moshi (width == 0 || width > len(data) - offset) { kaesu []; }
+        moshi (opcode == 17 || opcode == 18) {
+            kaku destination = operand_u16(data, offset);
+            moshi (destination < len(data)) { targets[destination] = uint8(1); }
+        }
+        offset = offset + width;
+    }
+    kaesu targets;
+}
+
 // Emits the instructions of the main program (function_id < 0) or of one function.
 waza emit_block(code: x86_64.Assembler, file: mochi.File, analysis: types.TypeAnalysis, data: []uint8,
     prefix: string, function_id: int64, parameters: int64) -> string {
+    kaku targets: []uint8 = [];
     kaku offset = 0;
     aida (offset < len(data)) {
         x86_64.label(code, block_label(prefix, offset));
@@ -313,7 +332,35 @@ waza emit_block(code: x86_64.Assembler, file: mochi.File, analysis: types.TypeAn
                 push(code, x86_64.rax);
             }
             moshi (int64(constant.tag) == 1 || (int64(constant.tag) >= 3 && int64(constant.tag) <= 10)) {
-                x86_64.mov_ri(code, x86_64.rax, constant_value(constant));
+                kaku value = constant_value(constant);
+                kaku next = offset + step;
+                moshi ((constant.tag == uint8(1) || constant.tag >= uint8(5)) &&
+                    value >= -2147483648 && value <= 2147483647 && next < len(data)) {
+                    kaku operation = int64(data[next]);
+                    moshi (operation == 2 || operation == 4 || operation == 5) {
+                        kaku literal = stack_node(analysis, function_id, next, 0);
+                        kaku result = stack_node(analysis, function_id, next + 1, 0);
+                        moshi (literal >= 0 && result >= 0 && float_kind(analysis, literal) == 0 &&
+                            !nullable_scalar(analysis, literal) && !nullable_scalar(analysis, result)) {
+                            moshi (len(targets) == 0) { targets = incoming_branches(data); }
+                            moshi (len(targets) != 0 && targets[next] == uint8(0)) {
+                                // The literal is the unboxed right operand, with no other predecessor
+                                // entering the arithmetic instruction. Keep the original left unbox
+                                // and the result's fixed-width normalization.
+                                pop(code, x86_64.rax);
+                                unbox_node(code, analysis, stack_node(analysis, function_id, next, 1), x86_64.rax);
+                                moshi (operation == 2) { x86_64.add_ri(code, x86_64.rax, value); }
+                                moshi (operation == 4) { x86_64.sub_ri(code, x86_64.rax, value); }
+                                moshi (operation == 5) { x86_64.imul_ri(code, x86_64.rax, value); }
+                                emit_normalize(code, types.integer_descriptor(analysis, literal));
+                                push(code, x86_64.rax);
+                                offset = next + 1;
+                                tsuzuku;
+                            }
+                        }
+                    }
+                }
+                x86_64.mov_ri(code, x86_64.rax, value);
                 push(code, x86_64.rax);
             }
             moshi (int64(constant.tag) != 1 && int64(constant.tag) != 2 && !(int64(constant.tag) >= 3 && int64(constant.tag) <= 10)) {
