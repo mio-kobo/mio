@@ -38,11 +38,16 @@ def measure(argv, log, timeout):
 
     stdout = log.with_suffix(".stdout")
     stderr = log.with_suffix(".stderr")
+    rss_report = log.with_suffix(".rss")
+    # Linux can carry the Python parent's high-water RSS through fork/exec.
+    # GNU time forks from a small process and reports the executed image.
+    linux = platform.system() == "Linux"
+    launcher = ["/usr/bin/time", "-q", "-f", "%M", "-o", rss_report, *argv] if linux else argv
     with stdout.open("xb") as out, stderr.open("xb") as err:
         handler = signal.signal(signal.SIGALRM, kill_on_timeout)
         start = time.monotonic_ns()
         try:
-            with subprocess.Popen(argv, cwd=ROOT, stdout=out, stderr=err, start_new_session=True) as child:
+            with subprocess.Popen(launcher, cwd=ROOT, stdout=out, stderr=err, start_new_session=True) as child:
                 signal.setitimer(signal.ITIMER_REAL, timeout)
                 try:
                     _, status, usage = os.wait4(child.pid, 0)
@@ -52,8 +57,11 @@ def measure(argv, log, timeout):
                 wall = time.monotonic_ns() - start
         finally:
             signal.signal(signal.SIGALRM, handler)
-    rss_bytes = usage.ru_maxrss * (1 if platform.system() == "Darwin" else 1024)
-    return dict(argv=list(map(str, argv)), wall_ns=wall, user_seconds=usage.ru_utime,
+    rss_bytes = usage.ru_maxrss
+    if linux:
+        rss_bytes = None if timed_out else int(rss_report.read_text().strip()) * 1024
+    return dict(argv=list(map(str, argv)), launcher=list(map(str, launcher)),
+                wall_ns=wall, user_seconds=usage.ru_utime,
                 system_seconds=usage.ru_stime, peak_rss_bytes=rss_bytes, exit=child.returncode,
                 timed_out=timed_out, stdout=stdout.name, stderr=stderr.name)
 
@@ -72,9 +80,11 @@ def summarize(rows):
 
 def benchmark(args, target, report):
     compilers = {"baseline": args.mio.resolve(strict=True)}
+    compiler_revisions = {"baseline": args.mio_revision}
     if args.candidate_mio:
         compilers["candidate"] = args.candidate_mio.resolve(strict=True)
-    report["compilers"] = {label: dict(path=str(path), sha256=sha256(path))
+        compiler_revisions["candidate"] = args.candidate_revision
+    report["compilers"] = {label: dict(path=str(path), sha256=sha256(path), source_commit=compiler_revisions[label])
                            for label, path in compilers.items()}
     source = args.source.resolve(strict=True)
     expected = source.with_suffix(".expected").read_bytes()
@@ -119,7 +129,9 @@ def benchmark(args, target, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mio", type=Path, required=True)
+    parser.add_argument("--mio-revision", help="source commit of the baseline compiler")
     parser.add_argument("--candidate-mio", type=Path)
+    parser.add_argument("--candidate-revision", help="source commit of the candidate compiler")
     parser.add_argument("--source", type=Path, required=True, help="Mio fixture with a sibling .expected stdout file")
     parser.add_argument("--output", type=Path, required=True, help="new evidence directory")
     parser.add_argument("--warmups", type=int, default=2)
@@ -141,7 +153,7 @@ def main():
     try:
         benchmark(args, target, report)
         report["status"] = "PASS"
-    except (OSError, RuntimeError) as error:
+    except (OSError, ValueError, RuntimeError) as error:
         report["error"] = str(error)
         print(error, flush=True)
     finally:
