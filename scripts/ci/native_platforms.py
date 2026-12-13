@@ -1845,7 +1845,7 @@ def follower(args, target):
             return finish(report)
         smoke(report, cli, target, work)
         if target == "darwin-arm64":
-            for suite in ("core", "gc"):
+            for suite in ("core", "gc", "threads"):
                 name = "flight-recorder-" + suite
                 script = ROOT / "tests/runtime-flight-recorder" / suite / "verify.py"
                 code, out, err, seconds = run(report, name, [sys.executable, script, "--mio", cli], timeout=180)
