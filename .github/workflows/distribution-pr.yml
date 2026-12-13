@@ -421,8 +421,8 @@ jobs:
     - name: Prepare source-free candidate build inputs
       run: python scripts/distribution/prepare.py --disposable-checkout build/distribution-source
     - id: native
-      name: Stage A, native compiler and CLI fixed points, mio test, Runtime ABI contract, cross Stage A
-      run: python build/distribution-source/scripts/ci/native_platforms.py linux --refvm build/native/refvm --output build/native/linux-amd64 ${{ needs.scope.outputs.kind == 'stable' && '--run-examples' || '' }}
+      name: Build fixed-point compilers and verify the distribution profile
+      run: python build/distribution-source/scripts/ci/native_platforms.py linux --refvm build/native/refvm --output build/native/linux-amd64 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile package' || '' }} ${{ needs.scope.outputs.kind != 'candidate' && '--run-examples' || '' }}
     - uses: actions/upload-artifact@v4
       if: success()
       with:
@@ -495,7 +495,7 @@ jobs:
       shell: bash
       env:
         EXPECTED_SHA256: ${{ needs.linux.outputs.darwin_arm64 }}
-      run: python build/distribution-source/scripts/ci/native_platforms.py darwin --stage-a "build/stage-a/mio-darwin-arm64" --expect-sha256 "$EXPECTED_SHA256" --output "build/native/darwin-arm64" ${{ needs.scope.outputs.kind == 'stable' && '--run-examples' || '' }}
+      run: python build/distribution-source/scripts/ci/native_platforms.py darwin --stage-a "build/stage-a/mio-darwin-arm64" --expect-sha256 "$EXPECTED_SHA256" --output "build/native/darwin-arm64" ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile package' || '' }} ${{ needs.scope.outputs.kind != 'candidate' && '--run-examples' || '' }}
     - uses: actions/upload-artifact@v4
       if: always()
       with:
@@ -550,7 +550,7 @@ jobs:
       shell: bash
       env:
         EXPECTED_SHA256: ${{ needs.linux.outputs.windows_amd64 }}
-      run: python build/distribution-source/scripts/ci/native_platforms.py windows --stage-a "build/stage-a/mio-windows-amd64.exe" --expect-sha256 "$EXPECTED_SHA256" --output "build/native/windows-amd64" ${{ needs.scope.outputs.kind == 'stable' && '--run-examples' || '' }}
+      run: python build/distribution-source/scripts/ci/native_platforms.py windows --stage-a "build/stage-a/mio-windows-amd64.exe" --expect-sha256 "$EXPECTED_SHA256" --output "build/native/windows-amd64" ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile package' || '' }} ${{ needs.scope.outputs.kind != 'candidate' && '--run-examples' || '' }}
     - uses: actions/upload-artifact@v4
       if: always()
       with:
@@ -581,6 +581,27 @@ jobs:
           build/native/windows-amd64/work/mio-core-B*
         if-no-files-found: error
         retention-days: 7
+  qualify-linux-arm64:
+    needs: scope
+    if: needs.scope.outputs.kind == 'stable' || needs.scope.outputs.kind == 'rc'
+    uses: ./.github/workflows/native-arm64.yml
+    with:
+      run_examples: true
+      source_sha: ${{ github.sha }}
+  qualify-darwin-amd64:
+    needs: scope
+    if: needs.scope.outputs.kind == 'stable' || needs.scope.outputs.kind == 'rc'
+    uses: ./.github/workflows/native-darwin-amd64.yml
+    with:
+      run_examples: true
+      source_sha: ${{ github.sha }}
+  qualify-windows-arm64:
+    needs: scope
+    if: needs.scope.outputs.kind == 'stable' || needs.scope.outputs.kind == 'rc'
+    uses: ./.github/workflows/native-windows-arm64.yml
+    with:
+      run_examples: true
+      source_sha: ${{ github.sha }}
   summary:
     name: Distribution native / required
     if: always() && needs.scope.outputs.wrapper_only != 'true'
@@ -589,6 +610,9 @@ jobs:
     - linux
     - follower-darwin-arm64
     - follower-windows-amd64
+    - qualify-linux-arm64
+    - qualify-darwin-amd64
+    - qualify-windows-arm64
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -609,10 +633,34 @@ jobs:
         NATIVE_LINUX_JOB_RESULT: ${{ needs.linux.result }}
         NATIVE_DARWIN_ARM64_JOB_RESULT: ${{ needs.follower-darwin-arm64.result }}
         NATIVE_WINDOWS_AMD64_JOB_RESULT: ${{ needs.follower-windows-amd64.result }}
-      run: python scripts/ci/native_platforms.py summary --reports build/native-reports --output build/native-summary ${{ needs.scope.outputs.kind == 'stable' && '--run-examples' || '' }}
-    - name: Verify Bunko public-function coverage on all three release targets
-      if: needs.scope.outputs.kind == 'stable'
-      run: python scripts/ci/bunko_matrix.py --check --reports build/native-reports --output build/native-summary --require-pass
+        DISTRIBUTION_KIND: ${{ needs.scope.outputs.kind }}
+        QUALIFY_LINUX_ARM64: ${{ needs.qualify-linux-arm64.result }}
+        QUALIFY_DARWIN_AMD64: ${{ needs.qualify-darwin-amd64.result }}
+        QUALIFY_WINDOWS_ARM64: ${{ needs.qualify-windows-arm64.result }}
+      run: |
+        set -euo pipefail
+        targets=linux-amd64,darwin-arm64,windows-amd64
+        profile=full
+        examples=()
+        qualification=()
+        if [[ "$DISTRIBUTION_KIND" == stable || "$DISTRIBUTION_KIND" == rc ]]; then
+          targets+=,linux-arm64,darwin-amd64,windows-arm64
+          examples=(--run-examples)
+          qualification=(--expect-profile linux-arm64=full --expect-profile darwin-amd64=full --expect-profile windows-arm64=full)
+          export NATIVE_LINUX_ARM64_JOB_RESULT="$QUALIFY_LINUX_ARM64"
+          export NATIVE_DARWIN_AMD64_JOB_RESULT="$QUALIFY_DARWIN_AMD64"
+          export NATIVE_WINDOWS_ARM64_JOB_RESULT="$QUALIFY_WINDOWS_ARM64"
+        elif [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_EVENT_NAME" == merge_group ]]; then
+          profile=package
+        fi
+        python scripts/ci/native_platforms.py summary --reports build/native-reports --output build/native-summary \
+          --targets "$targets" --expect-profile "linux-amd64=$profile" --expect-profile "darwin-arm64=$profile" \
+          --expect-profile "windows-amd64=$profile" "${qualification[@]}" "${examples[@]}"
+    - name: Verify Bunko public-function coverage on all six qualification targets
+      if: needs.scope.outputs.kind == 'stable' || needs.scope.outputs.kind == 'rc'
+      run: >-
+        python scripts/ci/bunko_matrix.py --check --reports build/native-reports --output build/native-summary --require-pass
+        --platforms darwin-arm64,linux-amd64,windows-amd64,linux-arm64,darwin-amd64,windows-arm64
     - uses: actions/upload-artifact@v4
       if: always()
       with:
