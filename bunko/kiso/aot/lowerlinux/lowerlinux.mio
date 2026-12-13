@@ -335,28 +335,22 @@ waza emit_block(code: x86_64.Assembler, file: mochi.File, analysis: types.TypeAn
                 kaku value = constant_value(constant);
                 kaku next = offset + step;
                 moshi ((constant.tag == uint8(1) || constant.tag >= uint8(5)) &&
-                    value >= -2147483648 && value <= 2147483647 && next < len(data)) {
-                    kaku operation = int64(data[next]);
-                    moshi (operation == 2 || operation == 4 || operation == 5) {
-                        kaku literal = stack_node(analysis, function_id, next, 0);
-                        kaku result = stack_node(analysis, function_id, next + 1, 0);
-                        moshi (literal >= 0 && result >= 0 && float_kind(analysis, literal) == 0 &&
-                            !nullable_scalar(analysis, literal) && !nullable_scalar(analysis, result)) {
-                            moshi (len(targets) == 0) { targets = incoming_branches(data); }
-                            moshi (len(targets) != 0 && targets[next] == uint8(0)) {
-                                // The literal is the unboxed right operand, with no other predecessor
-                                // entering the arithmetic instruction. Keep the original left unbox
-                                // and the result's fixed-width normalization.
-                                pop(code, x86_64.rax);
-                                unbox_node(code, analysis, stack_node(analysis, function_id, next, 1), x86_64.rax);
-                                moshi (operation == 2) { x86_64.add_ri(code, x86_64.rax, value); }
-                                moshi (operation == 4) { x86_64.sub_ri(code, x86_64.rax, value); }
-                                moshi (operation == 5) { x86_64.imul_ri(code, x86_64.rax, value); }
-                                emit_normalize(code, types.integer_descriptor(analysis, literal));
-                                push(code, x86_64.rax);
-                                offset = next + 1;
-                                tsuzuku;
-                            }
+                    value >= -2147483648 && value <= 2147483647 && next < len(data) && data[next] == uint8(5)) {
+                    kaku literal = stack_node(analysis, function_id, next, 0);
+                    kaku result = stack_node(analysis, function_id, next + 1, 0);
+                    moshi (literal >= 0 && result >= 0 && float_kind(analysis, literal) == 0 &&
+                        !nullable_scalar(analysis, literal) && !nullable_scalar(analysis, result)) {
+                        moshi (len(targets) == 0) { targets = incoming_branches(data); }
+                        moshi (len(targets) != 0 && targets[next] == uint8(0)) {
+                            // The unboxed right operand can come only from this literal.
+                            // Keep the original left unbox and fixed-width normalization.
+                            pop(code, x86_64.rax);
+                            unbox_node(code, analysis, stack_node(analysis, function_id, next, 1), x86_64.rax);
+                            x86_64.imul_ri(code, x86_64.rax, value);
+                            emit_normalize(code, types.integer_descriptor(analysis, literal));
+                            push(code, x86_64.rax);
+                            offset = next + 1;
+                            tsuzuku;
                         }
                     }
                 }
