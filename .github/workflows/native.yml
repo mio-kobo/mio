@@ -1,10 +1,4 @@
 name: Mio Native / 6 platforms
-# Full native profiles for the platforms selected by the CI plan.
-# Version archive branches (Mio-2.1.1, Mio-2.2.0, Mio-3.0.0, ...) are validated by the same workflow.
-# (scripts/ci/native_platforms.py). Engines are reported separately: Stage A of the Linux compiler is produced by the
-# pure-Mio backend running in the Go reference VM ("go-hosted", never called a seed); every later stage and every test
-# runs as a native image on the named runner. The trusted Native Seed (bootstrap-v2.1.0-seed.1) is not available to hosted runners and is
-# always recorded NOT_RUN. A required check that is not PASS fails the run; nothing here ignores a failure.
 on:
   merge_group:
     types: [checks_requested]
@@ -32,438 +26,71 @@ on:
         description: Optional immutable commit SHA to check out and verify
         type: string
         default: ''
-  pull_request:
-    branches: ['Mio-[0-9]*', 'EXP/windows-amd64-c-ffi', 'feat/v2.2-darwin-arm64-*']
   push:
     branches: ['runtime-abi/**']
 permissions:
   contents: read
 concurrency:
-  # A reusable call sees the calling workflow, so Full and the standalone gate each cancel only their own superseded runs.
-  group: >-
-    ${{ github.event_name == 'pull_request' &&
-    format('native-pr-{0}-{1}', github.workflow, github.event.pull_request.number) ||
-    format('native-{0}-{1}-{2}', github.event_name, github.ref, github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: native-qualification-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
 jobs:
-  scope:
+  platforms:
+    uses: ./.github/workflows/native-platforms.yml
+    with:
+      comprehensive: ${{ inputs.comprehensive || false }}
+      run_examples: ${{ inputs.run_examples || false }}
+      source_sha: ${{ inputs.source_sha || '' }}
+  attest:
+    name: Attest verified Stage A images
+    needs: platforms
+    if: needs.platforms.outputs.stage_a_ready == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      docs_only: ${{ steps.scope.outputs.docs_only }}
-      targets: ${{ steps.scope.outputs.targets }}
-      followers: ${{ steps.scope.outputs.followers }}
-      cross_targets: ${{ steps.scope.outputs.cross_targets }}
-      targets_csv: ${{ steps.scope.outputs.targets_csv }}
-      bootstrap: ${{ steps.scope.outputs.bootstrap }}
-      windows_packaging: ${{ steps.scope.outputs.windows_packaging }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          fetch-depth: 2
-          ref: ${{ inputs.source_sha || '' }}
-      - id: scope
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python3 scripts/ci/path_scope.py ${{ inputs.comprehensive && '--comprehensive' || '' }}
-  bootstrap:
-    name: Native / shared bootstrap
-    needs: scope
-    if: needs.scope.outputs.bootstrap == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    outputs:
-      checkpoint_artifact: ${{ format('native-primary-bootstrap-{0}-{1}', github.run_id, github.run_attempt) }}
-      stage_a_ready: ${{ steps.native.outputs.stage_a_ready }}
-      stage_a_artifact: ${{ format('native-stage-a-{0}-{1}', github.run_id, github.run_attempt) }}
-      darwin_arm64: ${{ steps.native.outputs.darwin_arm64 }}
-      windows_amd64: ${{ steps.native.outputs.windows_amd64 }}
     permissions:
       contents: read
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ inputs.source_sha || '' }}
-          persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-        with:
-          python-version: '3.12'
-      - name: Verify source provenance
-        env:
-          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
-        run: python scripts/ci/verify_source_provenance.py
-      # Go is used only for the reference VM host that runs the Stage A lowering and the VM differential.
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-          cache-dependency-path: go.mod
-      - name: Build the reference VM host (go-hosted Stage A and VM oracle only)
-        run: go build -o build/native/refvm ./tests/windows-amd64/refvm
-      - id: native
-        name: Linux compiler and CLI fixed points and deterministic cross-built Stage A
-        run: >-
-          python scripts/ci/native_platforms.py linux --refvm build/native/refvm --output build/native/linux-amd64
-          --prepare-primary --cross-targets "${{ needs.scope.outputs.cross_targets }}"
-      - name: Attest the cross-built Stage A images
-        if: ${{ !cancelled() && steps.native.outputs.stage_a_ready == 'true' && github.event_name != 'pull_request' }}
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: build/native/linux-amd64/stage-a/mio-*
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && steps.native.outputs.stage_a_ready == 'true' }}
-        with:
-          name: native-stage-a-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build/native/linux-amd64/stage-a/
-          if-no-files-found: error
-          retention-days: 7
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: native-primary-bootstrap-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            build/native/linux-amd64/bootstrap-report.json
-            build/native/linux-amd64/report.json
-            build/native/linux-amd64/logs/
-            build/native/linux-amd64/work/compiler-*
-            build/native/linux-amd64/work/mio-*
-          if-no-files-found: error
-          retention-days: 7
-  linux:
-    name: Native / linux-amd64
-    needs: [scope, bootstrap]
-    if: contains(fromJSON(needs.scope.outputs.targets || '[]'), 'linux-amd64')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ inputs.source_sha || '' }}
-          persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-        with:
-          python-version: '3.12'
-      - name: Verify source provenance
-        env:
-          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
-        run: python scripts/ci/verify_source_provenance.py
-      # The reference VM supplies the independent differential oracle.
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-          cache-dependency-path: go.mod
-      # Development packages for tests/ffi/linux-amd64-dynamic: the zlib, SQLite3 and OpenSSL shared-library modules.
-      # strace traces process execution for the `--linker native` check of tests/shared/linux-amd64.
-      - name: Install the native module build dependencies
-        run: |
-          python3 scripts/ci/apt_retry.py -- sudo apt-get -o APT::Update::Error-Mode=any update
-          python3 scripts/ci/apt_retry.py -- sudo apt-get install -y build-essential zlib1g-dev libsqlite3-dev libssl-dev strace
-      - name: Build the reference VM oracle
-        run: go build -o build/native/refvm ./tests/windows-amd64/refvm
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ needs.bootstrap.outputs.checkpoint_artifact }}
-          path: build/native/linux-amd64
-      - name: Native Core, runtime, differential and package tests from the verified bootstrap
-        run: >-
-          python scripts/ci/native_platforms.py linux --refvm build/native/refvm --output build/native/linux-amd64
-          --resume-primary ${{ (inputs.run_examples || github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--run-examples' || '' }}
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: native-report-linux-amd64-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            build/native/linux-amd64/report.json
-            build/native/linux-amd64/logs/
-            build/native/linux-amd64/runtime-abi/results.json
-            build/native/linux-amd64/runtime-abi/*.std*
-            build/native/linux-amd64/native-differential/results.json
-            build/native/linux-amd64/native-differential/*.std*
-            build/native/linux-amd64/examples/
-          if-no-files-found: error
-          retention-days: 7
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: native-compilers-linux-amd64-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            build/native/linux-amd64/work/compiler-*
-            build/native/linux-amd64/work/mio-*
-          if-no-files-found: warn
-          retention-days: 7
-  follower:
-    name: Native / ${{ matrix.target }}
-    needs: [scope, bootstrap]
-    if: >-
-      needs.scope.result == 'success' && needs.bootstrap.result == 'success' &&
-      needs.bootstrap.outputs.stage_a_ready == 'true'
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.scope.outputs.followers) }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ inputs.source_sha || '' }}
-          persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-        with:
-          python-version: '3.12'
-      - name: Verify source provenance
+          name: ${{ needs.platforms.outputs.stage_a_artifact }}
+          path: stage-a
+      - name: Check the producer's hashes before attesting
         env:
-          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
-        run: python scripts/ci/verify_source_provenance.py
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ needs.bootstrap.outputs.stage_a_artifact }}
-          path: build/stage-a
-      - name: Verify cross-built Stage A and run the requested native profile
-        shell: bash
-        env:
-          EXPECTED_SHA256: ${{ needs.bootstrap.outputs[matrix.sha_output] }}
-        run: >-
-          python scripts/ci/native_platforms.py ${{ matrix.command }} --stage-a "build/stage-a/${{ matrix.image }}"
-          --expect-sha256 "$EXPECTED_SHA256" --output "build/native/${{ matrix.target }}"
-          ${{ (inputs.run_examples || github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--run-examples' || '' }}
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: native-report-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            build/native/${{ matrix.target }}/report.json
-            build/native/${{ matrix.target }}/logs/
-            build/native/${{ matrix.target }}/runtime-abi/results.json
-            build/native/${{ matrix.target }}/runtime-abi/*.std*
-            build/native/${{ matrix.target }}/native-differential/results.json
-            build/native/${{ matrix.target }}/native-differential/*.std*
-            build/native/${{ matrix.target }}/examples/
-            build/native/${{ matrix.target }}/windows-dynamic-ffi/*.json
-            build/native/${{ matrix.target }}/windows-dynamic-ffi/*.log
-            build/native/${{ matrix.target }}/windows-dynamic-ffi/*.mio
-          if-no-files-found: error
-          retention-days: 7
-  windows-dll:
-    name: Native / Windows AMD64 DLL exports
-    needs: [scope, bootstrap]
-    if: >-
-      contains(fromJSON(needs.scope.outputs.targets || '[]'), 'windows-amd64') &&
-      needs.bootstrap.outputs.stage_a_ready == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ inputs.source_sha || '' }}
-          persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-        with:
-          python-version: '3.12'
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ needs.bootstrap.outputs.stage_a_artifact }}
-          path: build/stage-a
-      - name: Verify Stage A and compile the native CLI from this checkout
-        shell: pwsh
-        env:
-          EXPECTED_SHA256: ${{ needs.bootstrap.outputs.windows_amd64 }}
+          DARWIN_SHA: ${{ needs.platforms.outputs.darwin_sha }}
+          WINDOWS_SHA: ${{ needs.platforms.outputs.windows_sha }}
         run: |
-          $actual = (Get-FileHash build/stage-a/mio-windows-amd64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $env:EXPECTED_SHA256.ToLowerInvariant()) { throw 'Stage A hash mismatch' }
-          New-Item -ItemType Directory -Force build/windows-dll | Out-Null
-          & build/stage-a/mio-windows-amd64.exe build selfhost/cli --target windows-amd64 --bunko-root bunko -o build/windows-dll/mio.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify Windows installer generation
-        if: needs.scope.outputs.windows_packaging == 'true'
-        run: |
-          python -m pip install PyYAML==6.0.3
-          python -m unittest discover -s scripts/package_managers -p test_release.py
-      - name: Native PE writer unit tests
-        run: build/windows-dll/mio.exe test bunko/kiso/aot/pe --bunko-root bunko
-      - name: Generate five DLLs, inspect PE, compile C host and execute Windows loader tests
-        run: python tests/windows-dll/run.py --mio build/windows-dll/mio.exe --output build/windows-dll/results
-      - uses: actions/upload-artifact@v4
-        if: always()
+          set -eu
+          entries=0
+          if [[ -n "$DARWIN_SHA" ]]; then
+            echo "$DARWIN_SHA  stage-a/mio-darwin-arm64" | sha256sum --check --strict
+            entries=$((entries + 1))
+          fi
+          if [[ -n "$WINDOWS_SHA" ]]; then
+            echo "$WINDOWS_SHA  stage-a/mio-windows-amd64.exe" | sha256sum --check --strict
+            entries=$((entries + 1))
+          fi
+          test "$entries" -gt 0
+          test "$(find stage-a -maxdepth 1 -type f -name 'mio-*' | wc -l)" -eq "$entries"
+      - uses: actions/attest-build-provenance@v2
         with:
-          name: windows-amd64-dll-results-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            build/windows-dll/results/report.json
-            build/windows-dll/results/*.log
-          if-no-files-found: error
-  linux-arm64:
-    name: linux-arm64
-    needs: scope
-    if: contains(fromJSON(needs.scope.outputs.targets || '[]'), 'linux-arm64')
-    uses: ./.github/workflows/native-arm64.yml
-    with:
-      run_examples: ${{ inputs.run_examples || github.event_name == 'merge_group' }}
-      source_sha: ${{ inputs.source_sha || '' }}
-  darwin-amd64:
-    name: darwin-amd64
-    needs: scope
-    if: contains(fromJSON(needs.scope.outputs.targets || '[]'), 'darwin-amd64')
-    uses: ./.github/workflows/native-darwin-amd64.yml
-    with:
-      run_examples: ${{ inputs.run_examples || github.event_name == 'merge_group' }}
-      source_sha: ${{ inputs.source_sha || '' }}
-  windows-arm64:
-    name: windows-arm64
-    needs: scope
-    if: contains(fromJSON(needs.scope.outputs.targets || '[]'), 'windows-arm64')
-    uses: ./.github/workflows/native-windows-arm64.yml
-    with:
-      run_examples: ${{ inputs.run_examples || github.event_name == 'merge_group' }}
-      source_sha: ${{ inputs.source_sha || '' }}
-
-  # Linux distribution and libc compatibility (tests/linux-compat): the CLI built by the linux-amd64 job runs inside
-  # each distribution container on the x86-64 host (native execution, no emulation). Static and dynamic executables,
-  # kiso/ffi/linux loading and native memory against the container's own libc, shared libraries loaded by a C host
-  # built there, and binaries built on the host run in the container.
-  linux-compat:
-    name: Linux compatibility / ${{ matrix.image }}
-    needs: linux
-    if: ${{ !cancelled() && needs.linux.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        image: ['debian:12', 'debian:13', 'ubuntu:22.04', 'ubuntu:24.04', 'alpine:3.20']
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ inputs.source_sha || '' }}
-          persist-credentials: false
-      - name: Verify source provenance
-        env:
-          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
-        run: python3 scripts/ci/verify_source_provenance.py
-      - uses: actions/download-artifact@v4
-        with:
-          name: native-compilers-linux-amd64-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build/compat-compilers
-      - name: Build the cross-distribution binaries on the host (ubuntu-24.04)
-        run: |
-          set -o pipefail
-          chmod +x build/compat-compilers/mio-B
-          python3 tests/linux-compat/run.py --prebuild-only --mio build/compat-compilers/mio-B --output build/compat-prebuilt
-      - name: Run the compatibility checks in ${{ matrix.image }}
-        env:
-          IMAGE: ${{ matrix.image }}
-        run: |
-          set -o pipefail
-          label=$(echo "$IMAGE" | tr ':/' '--')
-          docker run --rm --platform linux/amd64 -v "$PWD:/w" -w /w "$IMAGE" sh -c \
-            "sh tests/linux-compat/setup.sh && python3 tests/linux-compat/run.py --mio build/compat-compilers/mio-B --prebuilt build/compat-prebuilt --output build/compat/$label"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: linux-compat-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build/compat/
-          if-no-files-found: warn
-          retention-days: 7
-
+          subject-path: stage-a/mio-*
   summary:
     name: Native / required
     if: always()
-    needs: [scope, bootstrap, linux, follower, windows-dll, linux-arm64, darwin-amd64, windows-arm64, linux-compat]
+    needs: [platforms, attest]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      TARGETS: ${{ needs.scope.outputs.targets_csv }}
-      DOCS_ONLY: ${{ needs.scope.outputs.docs_only }}
+    timeout-minutes: 5
     steps:
-      - name: Require exactly the native jobs selected by scope
+      - name: Require platform verification and any Stage A attestation
         env:
-          RESULTS: ${{ toJSON(needs) }}
+          PLATFORM_RESULT: ${{ needs.platforms.result }}
+          STAGE_A_READY: ${{ needs.platforms.outputs.stage_a_ready }}
+          ATTESTATION_RESULT: ${{ needs.attest.result }}
         run: |
-          python3 - <<'PYCODE'
-          import json, os
-          from pathlib import Path
-
-          results = json.loads(os.environ["RESULTS"])
-          scope = results.pop("scope")
-          assert scope["result"] == "success", scope
-          assert os.environ["DOCS_ONLY"] in ("true", "false"), scope
-          planned = json.loads(scope["outputs"]["targets"])
-          assert isinstance(planned, list), scope
-          assert ",".join(planned) == os.environ["TARGETS"], scope
-          targets = set(planned)
-          assert targets <= {"linux-amd64", "darwin-arm64", "windows-amd64",
-                             "linux-arm64", "darwin-amd64", "windows-arm64"}, scope
-          assert not targets or os.environ["DOCS_ONLY"] == "false", scope
-          primary = "linux-amd64" in targets
-          windows = "windows-amd64" in targets
-          followers = windows or "darwin-arm64" in targets
-          expected = {
-              "bootstrap": primary or followers, "linux": primary, "linux-compat": primary,
-              "follower": followers, "windows-dll": windows,
-              **{target: target in targets for target in ("linux-arm64", "darwin-amd64", "windows-arm64")},
-          }
-          for name, required in expected.items():
-              assert results[name]["result"] == ("success" if required else "skipped"), results
-          if not targets:
-              message = "SKIPPED (docs-only)" if os.environ["DOCS_ONLY"] == "true" else "SKIPPED (out of scope)"
-              print(message)
-              Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(message + "\n")
-          PYCODE
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        if: env.TARGETS != ''
-        with:
-          ref: ${{ inputs.source_sha || '' }}
-          persist-credentials: false
-      - name: Verify source provenance
-        if: env.TARGETS != ''
-        env:
-          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
-        run: python3 scripts/ci/verify_source_provenance.py
-      - uses: actions/download-artifact@v4
-        if: env.TARGETS != ''
-        with:
-          pattern: native-report-*-${{ github.run_id }}-*
-          path: build/native-report-artifacts
-      - name: Select the newest report for each platform across attempts
-        if: env.TARGETS != ''
-        run: >-
-          python3 scripts/ci/native_platforms.py select-reports --reports build/native-report-artifacts
-          --output build/native-reports --run-id "$GITHUB_RUN_ID"
-      - name: Combine the required platform reports
-        if: env.TARGETS != ''
-        env:
-          PRIMARY_EXAMPLES: ${{ inputs.run_examples || github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
-          SECONDARY_EXAMPLES: ${{ inputs.run_examples || github.event_name == 'merge_group' }}
-        run: |
-          set -euo pipefail
-          IFS=, read -ra platforms <<< "$TARGETS"
-          profiles=()
-          for target in "${platforms[@]}"; do
-            profiles+=(--expect-profile "$target=full")
-          done
-          examples=()
-          if [[ "$SECONDARY_EXAMPLES" == true ]]; then
-            examples=(--run-examples)
-          elif [[ "$PRIMARY_EXAMPLES" == true ]]; then
-            for target in "${platforms[@]}"; do
-              case "$target" in
-                darwin-arm64|linux-amd64|windows-amd64) examples+=(--expect-examples "$target") ;;
-              esac
-            done
+          set -eu
+          test "$PLATFORM_RESULT" = success
+          if [[ "$STAGE_A_READY" == true ]]; then
+            test "$ATTESTATION_RESULT" = success
+          else
+            test "$ATTESTATION_RESULT" = skipped
           fi
-          python3 scripts/ci/native_platforms.py summary --reports build/native-reports --output build/native-summary \
-            --targets "$TARGETS" "${profiles[@]}" "${examples[@]}"
-      - name: Bunko public-function test matrix
-        if: env.TARGETS != ''
-        run: >-
-          python3 scripts/ci/bunko_matrix.py --check --reports build/native-reports --output build/native-summary
-          --require-pass --platforms "$TARGETS"
-      - uses: actions/upload-artifact@v4
-        if: always() && env.TARGETS != ''
-        with:
-          name: native-summary-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build/native-summary/
-          if-no-files-found: error
-          retention-days: 7

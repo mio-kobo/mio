@@ -185,11 +185,15 @@ PR 的 `Mio CI / required` 汇总规划、quality、Linux/Apple Silicon 补充�
 
 ### PR 片区与周检
 
-`scripts/ci/path_scope.py` 统一按 PR 测试用合并提交的 diff 路由。纯文档只运行规划和汇总门禁，门禁记录 `SKIPPED (docs-only)`。单平台改动只验证对应目标，多平台改动取并集。ARM64 公共后端默认走 `darwin-arm64`，跨平台公共核心走 `darwin-arm64` 和 `linux-amd64`。Darwin ARM64 和 Windows AMD64 的原生 job 从 Linux runner 获取经过 SHA-256 校验的 Stage A，这个步骤独立于 Linux 完整测试。分发候选包只因相关改动或手动触发构建，稳定版和 RC 仍走原有发布校验。
+`scripts/ci/path_scope.py` 按 PR 测试用合并提交的 diff 路由。纯文档只运行规划和汇总门禁，记录 `SKIPPED (docs-only)`。单平台改动验证对应目标，多平台取并集。ARM64 公共后端默认走 `darwin-arm64`，跨平台公共核心走 `darwin-arm64` 和 `linux-amd64`。分发相关 PR 仍验证适用的候选包。
 
-Full 保留手动、可复用调用、合并队列和 `Mio-2.1` 归档 push。每周计划是周日 19:19 UTC，东京时间周一 04:19。计划检查 `Mio-2.2.0` 的同一个源码 SHA，包含两个主力平台的 Full 模块与 Go 参考自举，以及六个平台的原生完整自举、平台测试和示例。GitHub 只在默认分支启动定时任务，默认分支上的调度入口须调用此版本的 Full workflow。合并队列由独立 Native 工作流跑六个平台，Full 工作流负责两套 Full 模块和 Go 参考自举。
+PR 的 Apple Silicon 检查集中在 `ci-pr.yml` 的 `apple` job。Linux 参考模块成功或按计划跳过后，以及所需阶段产物准备好后，才分配 `macos-15`。Quick 补充模块、启用时的 Seed 驱动模块、Mach-O fixtures、原生固定点和平台套件，以及命中时的分发和 Setup Mio 测试，共用一个 checkout。Quick 报告和两种 Stage A 的校验各自独立。Darwin 的 Stage A 仍由 Linux runner 交叉构建并执行原有 SHA-256 检查，该步骤与 Linux 原生测试套件独立。Intel 专属验证同样复用一个 `macos-15-intel` 作业；同时涉及两种架构时，Intel 作业先释放槽位。
 
-本地可以运行 `python3 scripts/ci/path_scope.py --paths selfhost/trace/check.mio selfhost/pipeline/dylib.mio` 查看路由，或运行 `bash scripts/ci/selftest.sh` 验证典型片区和门禁。
+`scripts/ci/run.sh --jobs 3 macos-arm64 <modules> quick` 或 `MIO_CI_JOBS=3` 会并行运行标记为 `"serial": false` 的模块。未标记的模块保持串行。固定端口测试、会改写 checkout 的 Go bootstrap 测试及带串行声明的模块会在池清空后单独运行。并行模块使用各自的结果和临时目录，报告按原计划顺序汇总。Seed 缓存使用 runner 临时目录镜像，恢复后仍需验证固定 SHA-256、架构和签名，runner 执行前会再次验证。
+
+Full 保留手动、可复用调用、合并队列和 `Mio-2.1` 归档 push。每周计划是周日 19:19 UTC，东京时间周一 04:19。计划检查 `Mio-2.2.0` 的同一个源码 SHA，包含两个主力平台的 Full 模块与 Go 参考自举，以及六个平台的原生完整自举、平台测试和示例。GitHub 只从默认分支发起周检，需要默认分支上的调度入口调用这个版本的 Full。仓库的合并队列要求 Quick、Native、分发、Mach-O fixtures 和 Web 的五个汇总检查。Full 作业也在 `merge_group` 运行，由独立 Native 工作流负责该事件的六平台原生验证。
+
+本地可用 `python3 scripts/ci/path_scope.py --paths selfhost/trace/check.mio selfhost/pipeline/dylib.mio` 查看路由，用 `bash scripts/ci/selftest.sh` 验证门禁与并行报告。
 
 本次问题分类、实际命令与 NOT_RUN 边界见 [可靠性审计](ci-reliability-audit.md)；未合并模块的 test.sh/ci-module.json 方案见 [PR 接入方案](ci-pr-integration.md)。历史 testing-audit.md 保留为上次工作的记录，不能替代本次运行证据。
 

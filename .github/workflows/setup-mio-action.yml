@@ -3,10 +3,14 @@ on:
   pull_request:
     paths:
       - '.github/actions/setup-mio/**'
+      - '.github/actions/test-setup-mio/**'
       - '.github/workflows/setup-mio-action.yml'
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('setup-mio-pr-{0}', github.event.pull_request.number) || format('setup-mio-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   scope:
     runs-on: ubuntu-24.04
@@ -32,40 +36,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
+        # Apple Silicon validation for PRs runs inside the consolidated Quick job.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04","windows-2025"]' || '["ubuntu-24.04","macos-15","windows-2025"]') }}
         distribution: [core, full]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - id: setup
-        uses: ./.github/actions/setup-mio
+      - uses: ./.github/actions/test-setup-mio
         with:
-          version: 2.1.2
           distribution: ${{ matrix.distribution }}
-      - name: Installed binary is the requested version
-        shell: bash
-        run: |
-          mio version | tee version.txt
-          grep -q '2.1.2' version.txt
-          test "${{ steps.setup.outputs.version }}" = 2.1.2
-      - name: Second install hits the tool cache
-        id: again
-        uses: ./.github/actions/setup-mio
-        with:
-          version: 2.1.2
-          distribution: ${{ matrix.distribution }}
-      - shell: bash
-        run: test "${{ steps.again.outputs.cache-hit }}" = true
-      - name: Non-exact versions are rejected
-        id: bad
-        continue-on-error: true
-        uses: ./.github/actions/setup-mio
-        with:
-          version: latest
-      - name: Rejection was a failure
-        shell: bash
-        run: test "${{ steps.bad.outcome }}" = failure
   gate:
     name: Setup Mio / required
     if: always()

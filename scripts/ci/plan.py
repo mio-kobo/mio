@@ -94,6 +94,7 @@ def select(paths, modules, fallback="", native_verification="enabled", event="pu
     return dict(schema_version=1, suite="quick", mode=mode, reason=reason, changed_files=paths,
                 native_verification=native_verification, docs_only=scope["docs_only"],
                 targets=scope["targets"], quality_target=quality_target,
+                distribution=scope["distribution"], setup=scope["setup"],
                 native_needs_go=any(quick[name].get("engine", "native") == "reference" or
                                     "go" in quick[name].get("requires", []) for name in native),
                 native_modules=native, deferred_native_modules=deferred, macos_modules=macos,
@@ -262,7 +263,8 @@ def main():
                 with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
                     for field in ("native_modules", "reference_modules"):
                         stream.write(field + "=" + ",".join(result[field]) + "\n")
-                    stream.write("docs_only=" + json.dumps(result["docs_only"]) + "\n")
+                    for field in ("docs_only", "targets", "distribution", "setup"):
+                        stream.write(field + "=" + json.dumps(result[field]) + "\n")
                     stream.write("quality_target=" + result["quality_target"] + "\n")
                     stream.write("macos_modules=" + ",".join(result["macos_modules"]) + "\n")
                     stream.write("native_verification=" + result["native_verification"] + "\n")

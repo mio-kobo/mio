@@ -393,7 +393,7 @@ class ChocolateyTests(unittest.TestCase):
 
     def test_actual_yaml_gate_compiles_and_requires_executed_checks(self):
         import yaml
-        workflow = Path(__file__).resolve().parents[2] / '.github/workflows/distribution-pr.yml'
+        workflow = Path(__file__).resolve().parents[2] / '.github/workflows/distribution-candidates.yml'
         step = yaml.safe_load(workflow.read_text())['jobs']['required']['steps'][0]['run']
         script = step.split("python3 - <<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
         code = compile(script, 'distribution-required', 'exec')

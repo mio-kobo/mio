@@ -113,6 +113,55 @@ class ContractTests(unittest.TestCase):
             report = json.loads(next(Path(directory).glob("*/report.json")).read_text())
             return code, report
 
+    def test_parallel_dispatch_matches_serial_report_and_drains_before_serial_module(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task = root / "task.py"
+            task.write_text(
+                "import os, pathlib, sys, tempfile, time\n"
+                "pathlib.Path(tempfile.gettempdir(), 'fixed-output').open('x').close()\n"
+                "with open(os.environ['EVENTS'], 'a') as stream: print('start', sys.argv[1], file=stream)\n"
+                "time.sleep(0.4)\n"
+                "pathlib.Path(tempfile.gettempdir(), 'fixed-output').unlink()\n"
+                "with open(os.environ['EVENTS'], 'a') as stream: print('end', sys.argv[1], file=stream)\n",
+                encoding="utf-8",
+            )
+            modules = {}
+            for name in ("one", "two", "three", "exclusive", "after"):
+                script = root / f"{name}.sh"
+                script.write_text(
+                    f'exec "$PYTHON" "{HERE / "runner.py"}" check command witness "$PYTHON" "{task}" {name}\n',
+                    encoding="utf-8",
+                )
+                modules[name] = dict(module=name, script=str(script), engine="infrastructure",
+                                     targets=["linux-amd64"], suites=["quick"], required_checks=["witness"],
+                                     serial=name == "exclusive")
+            reports = []
+            for jobs in (1, 3):
+                events = root / f"events-{jobs}"
+                code, report = self.dispatch(modules, MIO_CI_JOBS=str(jobs), TMPDIR=str(root), EVENTS=str(events))
+                self.assertEqual(code, 0, report)
+                reports.append((report["status"], report["selected_modules"], report["summary"], [
+                    (row["module"], row["status"], [(check["name"], check["status"]) for check in row["checks"]])
+                    for row in report["checks"]
+                ]))
+                active = set()
+                peak = 0
+                for event in events.read_text().splitlines():
+                    operation, name = event.split()
+                    if operation == "start":
+                        if name == "exclusive":
+                            self.assertFalse(active)
+                        self.assertNotIn("exclusive", active)
+                        active.add(name)
+                        peak = max(peak, len(active))
+                    else:
+                        active.remove(name)
+                self.assertFalse(active)
+                self.assertLessEqual(peak, jobs)
+                self.assertGreaterEqual(peak, 1 if jobs == 1 else 2)
+            self.assertEqual(*reports)
+
     def test_all_skipped_is_not_success(self):
         modules = {"fake": dict(module="fake", engine="infrastructure", targets=["macos-arm64"], suites=["quick"])}
         code, report = self.dispatch(modules)
@@ -811,12 +860,13 @@ exit "$result"
     def test_native_workflow_never_hides_failures_and_names_the_hosted_runners(self):
         import re
         root = HERE.parents[1] / ".github" / "workflows"
-        text = (root / "native.yml").read_text(encoding="utf-8")
+        text = (root / "native-platforms.yml").read_text(encoding="utf-8")
         for forbidden in ("continue-on-error", "|| true", "self-hosted", "MIO_NATIVE_SEED"):
             self.assertNotIn(forbidden, text)
         self.assertIn("ubuntu-24.04", text)
         self.assertEqual({job["runner"] for job in plan.path_scope.FOLLOWERS.values()}, {"macos-15", "windows-2025"})
-        self.assertIn("fromJSON(needs.scope.outputs.followers)", text)
+        self.assertIn("needs.scope.outputs.followers", text)
+        self.assertIn("needs.scope.outputs.windows_followers", text)
         names = re.findall(r"upload-artifact@v4\n(?:\s+if: .*\n)?\s+with:\n\s+name: (.*)\n", text)
         self.assertGreaterEqual(len(names), 4)
         self.assertEqual(len(names), len(set(names)))

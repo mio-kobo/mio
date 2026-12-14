@@ -64,10 +64,11 @@ ARM64 = (
 DISTRIBUTION = (
     "scripts/distribution/*", "scripts/package_managers/*", "packaging/*", "docker/*",
     ".github/actions/download-run-artifact/*", ".github/workflows/distribution-pr.yml",
+    ".github/workflows/distribution-candidates.yml",
     ".github/workflows/package-manager-tests.yml", ".github/workflows/package-managers.yml",
     ".github/workflows/release.yml", ".github/workflows/release-candidate.yml", "VERSION",
 )
-SETUP = (".github/actions/setup-mio/*", ".github/workflows/setup-mio-action.yml")
+SETUP = (".github/actions/setup-mio/*", ".github/actions/test-setup-mio/*", ".github/workflows/setup-mio-action.yml")
 WEB = (".github/workflows/web.yml", "scripts/web/*", "web/*", "cmd/mio-wasm/*")
 
 
@@ -157,6 +158,8 @@ def main():
                 print(f"{field}={json.dumps(result[field])}", file=stream)
             print("targets=" + json.dumps(result["targets"]), file=stream)
             print("followers=" + json.dumps({"include": result["followers"]}), file=stream)
+            windows = [job for job in result["followers"] if job["target"] == "windows-amd64"]
+            print("windows_followers=" + json.dumps({"include": windows}), file=stream)
             print("cross_targets=" + ",".join(entry["target"] for entry in result["followers"]), file=stream)
             print("targets_csv=" + ",".join(result["targets"]), file=stream)
 
