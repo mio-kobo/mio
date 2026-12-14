@@ -137,6 +137,10 @@ const KeyTestSkip Key = "test.skip"
 const KeyTestSkipped Key = "test.skipped"
 const KeyTestStarting Key = "test.starting"
 const KeyTestSummary Key = "test.summary"
+const KeyTraceInvalidHeader Key = "trace.invalid_header"
+const KeyTraceInvalidMagic Key = "trace.invalid_magic"
+const KeyTraceTruncatedHeader Key = "trace.truncated_header"
+const KeyTraceUnknownVersion Key = "trace.unknown_version"
 
 var messages = map[Language]map[Key]string{
 	Language("ar-SA"): {
@@ -274,6 +278,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "الاختبارات المتجاوزة: {0}",
 		KeyTestStarting:           "بدء الاختبارات {0}",
 		KeyTestSummary:            "اكتملت الاختبارات: {0} ناجح، {1} فاشل",
+		KeyTraceInvalidHeader:     "ترويسة ملف التتبّع غير صالحة",
+		KeyTraceInvalidMagic:      "بصمة ملف التتبّع غير صالحة",
+		KeyTraceTruncatedHeader:   "ترويسة ملف التتبّع مبتورة",
+		KeyTraceUnknownVersion:    "إصدار تنسيق التتبّع غير مدعوم",
 	},
 	Language("bn-BD"): {
 		KeyBunkoDependency:        "নির্ভরতা লোড করা যায়নি: {0}",
@@ -410,6 +418,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "বাদ দেওয়া পরীক্ষা: {0}",
 		KeyTestStarting:           "পরীক্ষা শুরু {0}",
 		KeyTestSummary:            "পরীক্ষা সম্পন্ন: {0} উত্তীর্ণ, {1} ব্যর্থ",
+		KeyTraceInvalidHeader:     "ট্রেসের হেডার বৈধ নয়",
+		KeyTraceInvalidMagic:      "ট্রেসের স্বাক্ষর বৈধ নয়",
+		KeyTraceTruncatedHeader:   "ট্রেসের হেডার অসম্পূর্ণ",
+		KeyTraceUnknownVersion:    "ট্রেস ফরম্যাটের এই সংস্করণ সমর্থিত নয়",
 	},
 	Language("cs-CZ"): {
 		KeyBunkoDependency:        "nelze načíst závislost: {0}",
@@ -546,6 +558,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Přeskočené testy: {0}",
 		KeyTestStarting:           "Spouštění testů {0}",
 		KeyTestSummary:            "Testy dokončeny: {0} úspěšných, {1} selhaných",
+		KeyTraceInvalidHeader:     "Neplatná hlavička trasování",
+		KeyTraceInvalidMagic:      "Neplatná signatura trasování",
+		KeyTraceTruncatedHeader:   "Neúplná hlavička trasování",
+		KeyTraceUnknownVersion:    "Nepodporovaná verze formátu trasování",
 	},
 	Language("da-DK"): {
 		KeyBunkoDependency:        "kan ikke indlæse afhængighed: {0}",
@@ -682,6 +698,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Overprungne tests: {0}",
 		KeyTestStarting:           "Starter tests {0}",
 		KeyTestSummary:            "Tests færdige: {0} bestået, {1} mislykket",
+		KeyTraceInvalidHeader:     "Ugyldig header i sporingsfilen",
+		KeyTraceInvalidMagic:      "Sporingsfilens signatur er ugyldig",
+		KeyTraceTruncatedHeader:   "Afkortet header i sporingsfilen",
+		KeyTraceUnknownVersion:    "Sporingsformatets version understøttes ikke",
 	},
 	Language("de-DE"): {
 		KeyBunkoDependency:        "Abhängigkeit konnte nicht geladen werden: {0}",
@@ -818,6 +838,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Übersprungene Tests: {0}",
 		KeyTestStarting:           "Tests werden gestartet {0}",
 		KeyTestSummary:            "Tests abgeschlossen: {0} bestanden, {1} fehlgeschlagen",
+		KeyTraceInvalidHeader:     "Ungültiger Trace-Dateikopf",
+		KeyTraceInvalidMagic:      "Ungültige Trace-Dateikennung",
+		KeyTraceTruncatedHeader:   "Trace-Dateikopf ist abgeschnitten",
+		KeyTraceUnknownVersion:    "Nicht unterstützte Trace-Formatversion",
 	},
 	Language("el-GR"): {
 		KeyBunkoDependency:        "αδυναμία φόρτωσης εξάρτησης: {0}",
@@ -954,6 +978,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Παραλειπόμενες δοκιμές: {0}",
 		KeyTestStarting:           "Έναρξη δοκιμών {0}",
 		KeyTestSummary:            "Οι δοκιμές ολοκληρώθηκαν: {0} επιτυχίες, {1} αποτυχίες",
+		KeyTraceInvalidHeader:     "Μη έγκυρη κεφαλίδα ίχνους",
+		KeyTraceInvalidMagic:      "Μη έγκυρη υπογραφή ίχνους",
+		KeyTraceTruncatedHeader:   "Περικομμένη κεφαλίδα ίχνους",
+		KeyTraceUnknownVersion:    "Μη υποστηριζόμενη έκδοση της μορφής ίχνους",
 	},
 	Language("en-GB"): {
 		KeyBunkoDependency:        "could not load dependency: {0}",
@@ -1090,6 +1118,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Tests skipped: {0}",
 		KeyTestStarting:           "Starting tests {0}",
 		KeyTestSummary:            "Tests complete: {0} passed, {1} failed",
+		KeyTraceInvalidHeader:     "invalid trace header",
+		KeyTraceInvalidMagic:      "invalid trace magic",
+		KeyTraceTruncatedHeader:   "truncated trace header",
+		KeyTraceUnknownVersion:    "unsupported trace version",
 	},
 	Language("en-US"): {
 		KeyBunkoDependency:        "could not load dependency: {0}",
@@ -1226,6 +1258,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Tests skipped: {0}",
 		KeyTestStarting:           "Starting tests {0}",
 		KeyTestSummary:            "Tests complete: {0} passed, {1} failed",
+		KeyTraceInvalidHeader:     "invalid trace header",
+		KeyTraceInvalidMagic:      "invalid trace magic",
+		KeyTraceTruncatedHeader:   "truncated trace header",
+		KeyTraceUnknownVersion:    "unsupported trace version",
 	},
 	Language("es-ES"): {
 		KeyBunkoDependency:        "no se pudo cargar la dependencia: {0}",
@@ -1362,6 +1398,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Pruebas omitidas: {0}",
 		KeyTestStarting:           "Iniciando pruebas {0}",
 		KeyTestSummary:            "Pruebas completadas: {0} correctas, {1} fallidas",
+		KeyTraceInvalidHeader:     "cabecera de traza no válida",
+		KeyTraceInvalidMagic:      "firma de traza no válida",
+		KeyTraceTruncatedHeader:   "cabecera de traza truncada",
+		KeyTraceUnknownVersion:    "versión del formato de traza no compatible",
 	},
 	Language("es-MX"): {
 		KeyBunkoDependency:        "no se pudo cargar la dependencia: {0}",
@@ -1498,6 +1538,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Pruebas omitidas: {0}",
 		KeyTestStarting:           "Iniciando pruebas {0}",
 		KeyTestSummary:            "Pruebas completadas: {0} correctas, {1} fallidas",
+		KeyTraceInvalidHeader:     "encabezado de traza inválido",
+		KeyTraceInvalidMagic:      "firma de traza inválida",
+		KeyTraceTruncatedHeader:   "encabezado de traza truncado",
+		KeyTraceUnknownVersion:    "versión del formato de traza no compatible",
 	},
 	Language("fa-IR"): {
 		KeyBunkoDependency:        "بارگیری وابستگی ممکن نبود: {0}",
@@ -1634,6 +1678,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "آزمون‌های ردشده: {0}",
 		KeyTestStarting:           "آغاز آزمون‌ها {0}",
 		KeyTestSummary:            "آزمون‌ها تمام شد: {0} موفق، {1} ناموفق",
+		KeyTraceInvalidHeader:     "سرآیند فایل ردگیری نامعتبر است",
+		KeyTraceInvalidMagic:      "امضای فایل ردگیری نامعتبر است",
+		KeyTraceTruncatedHeader:   "سرآیند فایل ردگیری ناقص است",
+		KeyTraceUnknownVersion:    "نسخهٔ قالب ردگیری پشتیبانی نمی‌شود",
 	},
 	Language("fi-FI"): {
 		KeyBunkoDependency:        "riippuvuutta ei voitu ladata: {0}",
@@ -1770,6 +1818,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Ohitetut testit: {0}",
 		KeyTestStarting:           "Aloitetaan testit {0}",
 		KeyTestSummary:            "Testit valmiit: {0} hyväksytty, {1} epäonnistui",
+		KeyTraceInvalidHeader:     "Virheellinen jäljitystiedoston otsake",
+		KeyTraceInvalidMagic:      "Virheellinen jäljitystiedoston tunniste",
+		KeyTraceTruncatedHeader:   "Jäljitystiedoston otsake on katkennut",
+		KeyTraceUnknownVersion:    "Jäljitysmuodon versiota ei tueta",
 	},
 	Language("fil-PH"): {
 		KeyBunkoDependency:        "hindi ma-load ang dependency: {0}",
@@ -1906,6 +1958,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Mga test na lumipas: {0}",
 		KeyTestStarting:           "Sinisimulan ang mga test {0}",
 		KeyTestSummary:            "Tapos na ang mga test: {0} pasado, {1} bigo",
+		KeyTraceInvalidHeader:     "hindi wasto ang header ng trace file",
+		KeyTraceInvalidMagic:      "hindi wasto ang lagda ng trace file",
+		KeyTraceTruncatedHeader:   "putol ang header ng trace file",
+		KeyTraceUnknownVersion:    "hindi suportado ang bersyon ng format ng trace",
 	},
 	Language("fr-FR"): {
 		KeyBunkoDependency:        "impossible de charger la dépendance : {0}",
@@ -2042,6 +2098,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Tests ignorés : {0}",
 		KeyTestStarting:           "Début des tests {0}",
 		KeyTestSummary:            "Tests terminés : {0} réussis, {1} échoués",
+		KeyTraceInvalidHeader:     "en-tête de trace non valide",
+		KeyTraceInvalidMagic:      "signature de trace non valide",
+		KeyTraceTruncatedHeader:   "en-tête de trace tronqué",
+		KeyTraceUnknownVersion:    "version du format de trace non prise en charge",
 	},
 	Language("he-IL"): {
 		KeyBunkoDependency:        "לא ניתן לטעון את התלות: {0}",
@@ -2178,6 +2238,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "בדיקות שדולגו: {0}",
 		KeyTestStarting:           "מתחיל בדיקות {0}",
 		KeyTestSummary:            "הבדיקות הושלמו: {0} עברו, {1} נכשלו",
+		KeyTraceInvalidHeader:     "כותרת קובץ המעקב אינה תקינה",
+		KeyTraceInvalidMagic:      "חתימת קובץ המעקב אינה תקינה",
+		KeyTraceTruncatedHeader:   "כותרת קובץ המעקב קטועה",
+		KeyTraceUnknownVersion:    "גרסת פורמט המעקב אינה נתמכת",
 	},
 	Language("hi-IN"): {
 		KeyBunkoDependency:        "निर्भरता लोड नहीं हो सकी: {0}",
@@ -2314,6 +2378,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "छोड़े गए परीक्षण: {0}",
 		KeyTestStarting:           "परीक्षण प्रारंभ {0}",
 		KeyTestSummary:            "परीक्षण पूर्ण: {0} उत्तीर्ण, {1} विफल",
+		KeyTraceInvalidHeader:     "ट्रेस का हेडर अमान्य है",
+		KeyTraceInvalidMagic:      "ट्रेस फ़ाइल की पहचान अमान्य है",
+		KeyTraceTruncatedHeader:   "ट्रेस का हेडर अधूरा है",
+		KeyTraceUnknownVersion:    "ट्रेस प्रारूप का यह संस्करण समर्थित नहीं है",
 	},
 	Language("hu-HU"): {
 		KeyBunkoDependency:        "nem tölthető be a függőség: {0}",
@@ -2450,6 +2518,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Kihagyott tesztek: {0}",
 		KeyTestStarting:           "Tesztek indítása {0}",
 		KeyTestSummary:            "Tesztek kész: {0} sikeres, {1} sikertelen",
+		KeyTraceInvalidHeader:     "Érvénytelen nyomkövetési fejléc",
+		KeyTraceInvalidMagic:      "Érvénytelen nyomkövetési aláírás",
+		KeyTraceTruncatedHeader:   "Csonka nyomkövetési fejléc",
+		KeyTraceUnknownVersion:    "A nyomkövetési formátum verziója nem támogatott",
 	},
 	Language("id-ID"): {
 		KeyBunkoDependency:        "dependensi tidak dapat dimuat: {0}",
@@ -2586,6 +2658,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Pengujian dilewati: {0}",
 		KeyTestStarting:           "Memulai pengujian {0}",
 		KeyTestSummary:            "Pengujian selesai: {0} lulus, {1} gagal",
+		KeyTraceInvalidHeader:     "tajuk berkas jejak tidak valid",
+		KeyTraceInvalidMagic:      "tanda pengenal jejak tidak valid",
+		KeyTraceTruncatedHeader:   "tajuk berkas jejak terpotong",
+		KeyTraceUnknownVersion:    "versi format jejak tidak didukung",
 	},
 	Language("it-IT"): {
 		KeyBunkoDependency:        "impossibile caricare la dipendenza: {0}",
@@ -2722,6 +2798,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Test saltati: {0}",
 		KeyTestStarting:           "Avvio dei test {0}",
 		KeyTestSummary:            "Test completati: {0} superati, {1} falliti",
+		KeyTraceInvalidHeader:     "intestazione della traccia non valida",
+		KeyTraceInvalidMagic:      "firma della traccia non valida",
+		KeyTraceTruncatedHeader:   "intestazione della traccia troncata",
+		KeyTraceUnknownVersion:    "versione del formato della traccia non supportata",
 	},
 	Language("ja-JP"): {
 		KeyBunkoDependency:        "依存関係を読み込めません: {0}",
@@ -2858,6 +2938,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "スキップしたテスト: {0}",
 		KeyTestStarting:           "テストを開始します {0}",
 		KeyTestSummary:            "テスト完了：{0} 件成功、{1} 件失敗",
+		KeyTraceInvalidHeader:     "トレースのヘッダーが正しくありません",
+		KeyTraceInvalidMagic:      "トレースのマジック番号が正しくありません",
+		KeyTraceTruncatedHeader:   "トレースのヘッダーが途中で切れています",
+		KeyTraceUnknownVersion:    "未対応のトレース形式のバージョンです",
 	},
 	Language("ko-KR"): {
 		KeyBunkoDependency:        "의존성을 불러올 수 없습니다: {0}",
@@ -2994,6 +3078,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "건너뛴 테스트: {0}",
 		KeyTestStarting:           "테스트 시작 {0}",
 		KeyTestSummary:            "테스트 완료: {0}개 통과, {1}개 실패",
+		KeyTraceInvalidHeader:     "추적 헤더가 잘못되었습니다",
+		KeyTraceInvalidMagic:      "추적 파일의 매직 값이 잘못되었습니다",
+		KeyTraceTruncatedHeader:   "추적 헤더가 잘렸습니다",
+		KeyTraceUnknownVersion:    "지원하지 않는 추적 형식 버전입니다",
 	},
 	Language("ms-MY"): {
 		KeyBunkoDependency:        "kebergantungan tidak dapat dimuatkan: {0}",
@@ -3130,6 +3218,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Ujian dilangkau: {0}",
 		KeyTestStarting:           "Memulakan ujian {0}",
 		KeyTestSummary:            "Ujian selesai: {0} lulus, {1} gagal",
+		KeyTraceInvalidHeader:     "pengepala fail surih tidak sah",
+		KeyTraceInvalidMagic:      "tandatangan surih tidak sah",
+		KeyTraceTruncatedHeader:   "pengepala fail surih terpotong",
+		KeyTraceUnknownVersion:    "versi format surih tidak disokong",
 	},
 	Language("nb-NO"): {
 		KeyBunkoDependency:        "kan ikke laste avhengigheten: {0}",
@@ -3266,6 +3358,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Overhoppede tester: {0}",
 		KeyTestStarting:           "Starter tester {0}",
 		KeyTestSummary:            "Tester fullført: {0} bestått, {1} mislyktes",
+		KeyTraceInvalidHeader:     "Ugyldig filhode i sporingsfilen",
+		KeyTraceInvalidMagic:      "Ugyldig signatur i sporingsfilen",
+		KeyTraceTruncatedHeader:   "Avkortet filhode i sporingsfilen",
+		KeyTraceUnknownVersion:    "Versjonen av sporingsformatet støttes ikke",
 	},
 	Language("nl-NL"): {
 		KeyBunkoDependency:        "kan de afhankelijkheid niet laden: {0}",
@@ -3402,6 +3498,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Overgeslagen tests: {0}",
 		KeyTestStarting:           "Tests starten {0}",
 		KeyTestSummary:            "Tests voltooid: {0} geslaagd, {1} mislukt",
+		KeyTraceInvalidHeader:     "Ongeldige tracekop",
+		KeyTraceInvalidMagic:      "Ongeldige tracehandtekening",
+		KeyTraceTruncatedHeader:   "Afgeknotte tracekop",
+		KeyTraceUnknownVersion:    "De versie van de trace-indeling wordt niet ondersteund",
 	},
 	Language("pl-PL"): {
 		KeyBunkoDependency:        "nie można wczytać zależności: {0}",
@@ -3538,6 +3638,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Pominięte testy: {0}",
 		KeyTestStarting:           "Rozpoczynanie testów {0}",
 		KeyTestSummary:            "Testy zakończone: {0} zaliczonych, {1} niezaliczonych",
+		KeyTraceInvalidHeader:     "Nieprawidłowy nagłówek śladu",
+		KeyTraceInvalidMagic:      "Nieprawidłowa sygnatura śladu",
+		KeyTraceTruncatedHeader:   "Nagłówek śladu jest ucięty",
+		KeyTraceUnknownVersion:    "Nieobsługiwana wersja formatu śladu",
 	},
 	Language("pt-BR"): {
 		KeyBunkoDependency:        "não foi possível carregar a dependência: {0}",
@@ -3674,6 +3778,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Testes ignorados: {0}",
 		KeyTestStarting:           "Iniciando testes {0}",
 		KeyTestSummary:            "Testes concluídos: {0} aprovados, {1} falharam",
+		KeyTraceInvalidHeader:     "cabeçalho do rastreamento inválido",
+		KeyTraceInvalidMagic:      "assinatura do rastreamento inválida",
+		KeyTraceTruncatedHeader:   "cabeçalho do rastreamento truncado",
+		KeyTraceUnknownVersion:    "versão do formato de rastreamento incompatível",
 	},
 	Language("pt-PT"): {
 		KeyBunkoDependency:        "não foi possível carregar a dependência: {0}",
@@ -3810,6 +3918,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Testes ignorados: {0}",
 		KeyTestStarting:           "A iniciar testes {0}",
 		KeyTestSummary:            "Testes concluídos: {0} aprovados, {1} falhados",
+		KeyTraceInvalidHeader:     "cabeçalho do rastreio inválido",
+		KeyTraceInvalidMagic:      "assinatura do rastreio inválida",
+		KeyTraceTruncatedHeader:   "cabeçalho do rastreio truncado",
+		KeyTraceUnknownVersion:    "versão do formato de rastreio incompatível",
 	},
 	Language("ro-RO"): {
 		KeyBunkoDependency:        "dependența nu poate fi încărcată: {0}",
@@ -3946,6 +4058,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Teste omise: {0}",
 		KeyTestStarting:           "Se încep testele {0}",
 		KeyTestSummary:            "Teste finalizate: {0} reușite, {1} eșuate",
+		KeyTraceInvalidHeader:     "Antet de trasare nevalid",
+		KeyTraceInvalidMagic:      "Semnătură de trasare nevalidă",
+		KeyTraceTruncatedHeader:   "Antetul trasării este trunchiat",
+		KeyTraceUnknownVersion:    "Versiune de format de trasare neacceptată",
 	},
 	Language("ru-RU"): {
 		KeyBunkoDependency:        "не удалось загрузить зависимость: {0}",
@@ -4082,6 +4198,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Пропущено тестов: {0}",
 		KeyTestStarting:           "Начало тестов {0}",
 		KeyTestSummary:            "Тесты завершены: успешно {0}, с ошибками {1}",
+		KeyTraceInvalidHeader:     "неверный заголовок трассировки",
+		KeyTraceInvalidMagic:      "неверная сигнатура трассировки",
+		KeyTraceTruncatedHeader:   "заголовок трассировки усечён",
+		KeyTraceUnknownVersion:    "версия формата трассировки не поддерживается",
 	},
 	Language("sv-SE"): {
 		KeyBunkoDependency:        "kunde inte läsa in beroendet: {0}",
@@ -4218,6 +4338,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Överhoppade tester: {0}",
 		KeyTestStarting:           "Startar tester {0}",
 		KeyTestSummary:            "Tester klara: {0} godkända, {1} misslyckade",
+		KeyTraceInvalidHeader:     "Ogiltigt spårfilshuvud",
+		KeyTraceInvalidMagic:      "Ogiltig signatur i spårfilen",
+		KeyTraceTruncatedHeader:   "Avkortat spårfilshuvud",
+		KeyTraceUnknownVersion:    "Spårformatets version stöds inte",
 	},
 	Language("ta-IN"): {
 		KeyBunkoDependency:        "சார்பை ஏற்ற முடியவில்லை: {0}",
@@ -4354,6 +4478,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "தவிர்க்கப்பட்ட சோதனைகள்: {0}",
 		KeyTestStarting:           "சோதனைகள் தொடங்குகின்றன {0}",
 		KeyTestSummary:            "சோதனைகள் முடிந்தன: {0} தேர்ச்சி, {1} தோல்வி",
+		KeyTraceInvalidHeader:     "தடக் கோப்பின் தலைப்பு செல்லாது",
+		KeyTraceInvalidMagic:      "தடக் கோப்பின் அடையாளம் செல்லாது",
+		KeyTraceTruncatedHeader:   "தடக் கோப்பின் தலைப்பு துண்டிக்கப்பட்டுள்ளது",
+		KeyTraceUnknownVersion:    "தட வடிவத்தின் இந்தப் பதிப்புக்கு ஆதரவு இல்லை",
 	},
 	Language("te-IN"): {
 		KeyBunkoDependency:        "డిపెండెన్సీని లోడ్ చేయలేకపోయాం: {0}",
@@ -4490,6 +4618,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "దాటవేసిన పరీక్షలు: {0}",
 		KeyTestStarting:           "పరీక్షలు ప్రారంభం {0}",
 		KeyTestSummary:            "పరీక్షలు పూర్తయ్యాయి: {0} ఉత్తీర్ణం, {1} విఫలం",
+		KeyTraceInvalidHeader:     "ట్రేస్ హెడర్ చెల్లదు",
+		KeyTraceInvalidMagic:      "ట్రేస్ ఫైల్ సంతకం చెల్లదు",
+		KeyTraceTruncatedHeader:   "ట్రేస్ హెడర్ అసంపూర్ణంగా ఉంది",
+		KeyTraceUnknownVersion:    "ట్రేస్ ఫార్మాట్ వెర్షన్‌కు మద్దతు లేదు",
 	},
 	Language("th-TH"): {
 		KeyBunkoDependency:        "ไม่สามารถโหลดส่วนที่ต้องใช้: {0}",
@@ -4626,6 +4758,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "การทดสอบที่ข้าม: {0}",
 		KeyTestStarting:           "เริ่มการทดสอบ {0}",
 		KeyTestSummary:            "การทดสอบเสร็จสิ้น: ผ่าน {0} รายการ ไม่ผ่าน {1} รายการ",
+		KeyTraceInvalidHeader:     "ส่วนหัวไฟล์ติดตามไม่ถูกต้อง",
+		KeyTraceInvalidMagic:      "ลายเซ็นไฟล์ติดตามไม่ถูกต้อง",
+		KeyTraceTruncatedHeader:   "ส่วนหัวไฟล์ติดตามถูกตัดให้สั้นลง",
+		KeyTraceUnknownVersion:    "ไม่รองรับเวอร์ชันรูปแบบไฟล์ติดตามนี้",
 	},
 	Language("tr-TR"): {
 		KeyBunkoDependency:        "bağımlılık yüklenemedi: {0}",
@@ -4762,6 +4898,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Atlanan testler: {0}",
 		KeyTestStarting:           "Testler başlıyor {0}",
 		KeyTestSummary:            "Testler tamamlandı: {0} başarılı, {1} başarısız",
+		KeyTraceInvalidHeader:     "İz başlığı geçersiz",
+		KeyTraceInvalidMagic:      "İz dosyası imzası geçersiz",
+		KeyTraceTruncatedHeader:   "İz başlığı kesilmiş",
+		KeyTraceUnknownVersion:    "İz biçiminin bu sürümü desteklenmiyor",
 	},
 	Language("uk-UA"): {
 		KeyBunkoDependency:        "не вдалося завантажити залежність: {0}",
@@ -4898,6 +5038,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Пропущено тестів: {0}",
 		KeyTestStarting:           "Початок тестів {0}",
 		KeyTestSummary:            "Тести завершено: успішно {0}, з помилками {1}",
+		KeyTraceInvalidHeader:     "неправильний заголовок трасування",
+		KeyTraceInvalidMagic:      "неправильна сигнатура трасування",
+		KeyTraceTruncatedHeader:   "заголовок трасування обрізано",
+		KeyTraceUnknownVersion:    "версія формату трасування не підтримується",
 	},
 	Language("vi-VN"): {
 		KeyBunkoDependency:        "không tải được phần phụ thuộc: {0}",
@@ -5034,6 +5178,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "Kiểm thử bỏ qua: {0}",
 		KeyTestStarting:           "Bắt đầu kiểm thử {0}",
 		KeyTestSummary:            "Kiểm thử hoàn tất: {0} đạt, {1} không đạt",
+		KeyTraceInvalidHeader:     "phần đầu tệp vết không hợp lệ",
+		KeyTraceInvalidMagic:      "chữ ký tệp vết không hợp lệ",
+		KeyTraceTruncatedHeader:   "phần đầu tệp vết bị cắt cụt",
+		KeyTraceUnknownVersion:    "không hỗ trợ phiên bản định dạng tệp vết",
 	},
 	Language("zh-CN"): {
 		KeyBunkoDependency:        "无法加载依赖：{0}",
@@ -5170,6 +5318,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "跳过的测试：{0}",
 		KeyTestStarting:           "开始测试 {0}",
 		KeyTestSummary:            "测试完成：{0} 个通过，{1} 个失败",
+		KeyTraceInvalidHeader:     "记录文件头无效",
+		KeyTraceInvalidMagic:      "记录文件魔数无效",
+		KeyTraceTruncatedHeader:   "记录文件头被截断",
+		KeyTraceUnknownVersion:    "不支持的记录格式版本",
 	},
 	Language("zh-HK"): {
 		KeyBunkoDependency:        "無法載入相依項目：{0}",
@@ -5306,6 +5458,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "略過的測試：{0}",
 		KeyTestStarting:           "開始測試 {0}",
 		KeyTestSummary:            "測試完成：{0} 個通過，{1} 個失敗",
+		KeyTraceInvalidHeader:     "記錄檔標頭無效",
+		KeyTraceInvalidMagic:      "記錄檔魔術數字無效",
+		KeyTraceTruncatedHeader:   "記錄檔標頭遭截斷",
+		KeyTraceUnknownVersion:    "不支援的記錄格式版本",
 	},
 	Language("zh-TW"): {
 		KeyBunkoDependency:        "無法載入相依項目：{0}",
@@ -5442,6 +5598,10 @@ var messages = map[Language]map[Key]string{
 		KeyTestSkipped:            "略過的測試：{0}",
 		KeyTestStarting:           "開始測試 {0}",
 		KeyTestSummary:            "測試完成：{0} 個通過，{1} 個失敗",
+		KeyTraceInvalidHeader:     "記錄檔標頭無效",
+		KeyTraceInvalidMagic:      "記錄檔魔術數字無效",
+		KeyTraceTruncatedHeader:   "記錄檔標頭已截斷",
+		KeyTraceUnknownVersion:    "不支援的記錄格式版本",
 	},
 }
 

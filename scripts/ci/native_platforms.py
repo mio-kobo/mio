@@ -243,7 +243,7 @@ def cli_build(report, label, cli, entry, target, output, extra=(), cwd=ROOT, env
     return ok, reason, seconds
 
 
-def cli_chain(report, first, target, work, engine="native", checks=False):
+def cli_chain(report, first, target, work, engine="native", checks=False, validate_image=None):
     """first builds selfhost/cli -> B, B -> C, C -> D for `target`; requires B == C == D. Returns the path of B."""
     suffix = EXE.get(target, "")
     paths = {"A": Path(first)}
@@ -253,6 +253,8 @@ def cli_chain(report, first, target, work, engine="native", checks=False):
         if not report.check("cli-stage-" + name, "PASS" if ok else "FAIL", engine,
                             "" if ok else "%s could not build stage %s: %s" % (previous, name, reason),
                             seconds=round(seconds, 1), built_by=previous, detail=reason if ok else ""):
+            return None
+        if validate_image is not None and not validate_image(report, name, output):
             return None
         paths[name] = output
         report.hashes["cli-" + name] = sha256(output)
@@ -1589,6 +1591,13 @@ def formatter_checks(report, cli, work):
                  required=False, seconds=round(seconds, 1))
 
 
+def flight_recorder_check(report, cli, suite):
+    name = "flight-recorder-" + suite
+    script = ROOT / "tests/runtime-flight-recorder" / suite / "verify.py"
+    code, out, err, seconds = run(report, name, [sys.executable, script, "--mio", cli], timeout=180)
+    report.check(name, "PASS" if code == 0 else "FAIL", "native", brief(err or out), seconds=round(seconds, 1))
+
+
 def build_linux_cli(report, refvm, work, target, smoke_only):
     profile = LINUX_PROFILES[target]
     # Stage A: Go reference frontend -> Mochi; pure-Mio lowerlinux running in the Go VM -> ELF. Explicitly go-hosted.
@@ -1723,6 +1732,7 @@ def linux(args, target="linux-amd64"):
         return finish(report)
     if target == "linux-amd64":
         linux_ffi_embedded(report, cli, core, work)
+        flight_recorder_check(report, cli, "header")
     smoke(report, cli, target, work)
     mio_run_protocol(report, cli, work)
     os_process_protocol(report, cli, work)
@@ -1843,6 +1853,8 @@ def follower(args, target):
             return finish(report)
         smoke(report, cli, target, work)
         if target == "darwin-arm64":
+            for suite in ("core", "gc", "threads", "header"):
+                flight_recorder_check(report, cli, suite)
             darwin_profile(report, cli, work)
             darwin_worker_baseline(report, cli, work / "worker-baseline")
             darwin_thread_core(report, cli, work / "thread-core")

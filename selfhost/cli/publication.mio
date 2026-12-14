@@ -1,0 +1,47 @@
+yobu "kiso/array";
+yobu "kiso/convert";
+yobu "kiso/fs";
+yobu "kiso/os";
+yobu "kiso/string";
+yobu "mio/os/runtime";
+yobu "selfhost/i18n";
+yobu "selfhost/publication";
+
+waza publish_executable(output: string, image: []uint8) -> string {
+    // Preserve symlink and '..' components in the directory passed to the OS.
+    kaku bytes = string.to_bytes(output);
+    kaku end = len(bytes) - 1;
+    aida (end >= 0 && bytes[end] != uint8(47)) { end = end - 1; }
+    kaku directory: []uint8 = [];
+    kaku at = 0;
+    aida (at <= end) { array.push(directory, bytes[at]); at = at + 1; }
+    kaku parent = string.from_utf8(directory);
+    moshi (parent == mu) { kaesu i18n.key_err_write_native; }
+    moshi (output == "" || end == len(bytes) - 1) { kaesu i18n.key_err_write_native; }
+    kaku prefix = string.concat(parent, string.concat(".mio-publish-", convert.format_int(os.pid())));
+    kaku attempt = 0;
+    aida (attempt < 16) {
+        kaku stage = string.concat(prefix, string.concat("-", convert.format_int(attempt)));
+        moshi (stage != output) {
+            kaku opened = publication.open_exclusive(stage);
+            moshi (opened.error == mu) {
+                moshi (fs.write_and_close(opened, image).error != mu) {
+                    os.remove(stage);
+                    kaesu i18n.key_err_write_native;
+                }
+                moshi (os.chmod(stage, 493) != 0) {
+                    os.remove(stage);
+                    kaesu i18n.key_err_chmod_native;
+                }
+                moshi (runtime.replace_file(stage, output) != 0) {
+                    os.remove(stage);
+                    kaesu i18n.key_err_write_native;
+                }
+                kaesu "";
+            }
+            moshi (!fs.exists(stage)) { kaesu i18n.key_err_write_native; }
+        }
+        attempt = attempt + 1;
+    }
+    kaesu i18n.key_err_write_native;
+}
