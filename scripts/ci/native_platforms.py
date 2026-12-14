@@ -1728,7 +1728,9 @@ def linux(args, target="linux-amd64"):
         return secondary_smoke(report, cli, target, work)
     if args.prepare_primary:
         report.data["profile"] = "bootstrap"
-        cross_stage_a(report, cli, work)
+        if args.cross_targets:
+            cross_stage_a(report, cli, work, args.cross_targets)
+        report.save()
         shutil.copyfile(report.output / "report.json", report.output / "bootstrap-report.json")
         return 0 if report.data["status"] == "PASS" else 1
     core = core_chain(report, cli, target, work, checks=True)
@@ -1786,12 +1788,15 @@ def linux(args, target="linux-amd64"):
     return finish(report, cli)
 
 
-def cross_stage_a(report, cli, work):
+CROSS_TARGETS = ("darwin-arm64", "windows-amd64")
+
+
+def cross_stage_a(report, cli, work, targets=CROSS_TARGETS):
     # Stage A of the other targets, cross-built by two native generations that must agree
     seeds = report.output / "stage-a"
     seeds.mkdir(exist_ok=True)
     manifest = {}
-    for target in ("darwin-arm64", "windows-amd64"):
+    for target in targets:
         name = "mio-%s%s" % (target, EXE.get(target, ""))
         first, second = seeds / name, work / ("again-" + name)
         ok1, reason1, _ = cli_build(report, "cross-" + target, cli, "selfhost/cli", target, first)
@@ -1802,17 +1807,18 @@ def cross_stage_a(report, cli, work):
             manifest[target] = dict(file=name, sha256=sha256(first), built_by="linux-amd64 cli-B", source_sha=report.data["source_sha"])
             report.hashes["stage-a-" + target] = manifest[target]["sha256"]
     (seeds / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    windows_echo = work / "cross-tcp-echo-server.exe"
-    ok, reason, seconds = cli_build(report, "windows-tcp-cross-build", cli, ECHO_SERVER, "windows-amd64", windows_echo)
-    report.check("windows-tcp-cross-build", "PASS" if ok else "FAIL", "cross-build", "" if ok else reason,
-                 seconds=round(seconds, 1))
-    if ok:
-        windows_tcp_pe(report, windows_echo, "windows-tcp-cross-pe")
-    else:
-        report.check("windows-tcp-cross-pe", "NOT_RUN", "pe-static", "cross build failed")
+    if "windows-amd64" in targets:
+        windows_echo = work / "cross-tcp-echo-server.exe"
+        ok, reason, seconds = cli_build(report, "windows-tcp-cross-build", cli, ECHO_SERVER, "windows-amd64", windows_echo)
+        report.check("windows-tcp-cross-build", "PASS" if ok else "FAIL", "cross-build", "" if ok else reason,
+                     seconds=round(seconds, 1))
+        if ok:
+            windows_tcp_pe(report, windows_echo, "windows-tcp-cross-pe")
+        else:
+            report.check("windows-tcp-cross-pe", "NOT_RUN", "pe-static", "cross build failed")
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
-            if not report.data["failed_required"] and len(manifest) == 2:
+            if not report.data["failed_required"] and set(manifest) == set(targets):
                 stream.write("stage_a_ready=true\n")
             for target, item in manifest.items():
                 stream.write("%s=%s\n" % (target.replace("-", "_"), item["sha256"]))
@@ -2075,7 +2081,7 @@ def summary(args):
         if evidence_errors:
             data["checks"].append(dict(name="report-evidence", status="FAIL", engine="host",
                                        required=True, reason=". ".join(evidence_errors)))
-        if args.run_examples and expected_profile not in ("smoke", "package"):
+        if (args.run_examples or target in getattr(args, "expect_examples", ())) and expected_profile not in ("smoke", "package"):
             checks = {item["name"]: item for item in data["checks"]}
             excluded = examples_native.exclusions(target)
             names = {"inventory", examples_native.PE_EXECUTION} | examples_native.PROGRAMS.keys() | examples_native.TESTS.keys()
@@ -2153,6 +2159,8 @@ def main():
             phase = p.add_mutually_exclusive_group()
             phase.add_argument("--prepare-primary", action="store_true")
             phase.add_argument("--resume-primary", action="store_true")
+            p.add_argument("--cross-targets", default=",".join(CROSS_TARGETS),
+                           help="comma-separated Stage A follower targets for --prepare-primary; empty disables cross builds")
         else:
             p.set_defaults(prepare_primary=False, resume_primary=False)
     for name in ("darwin", "windows"):
@@ -2166,6 +2174,7 @@ def main():
     p.add_argument("--reports", required=True)
     p.add_argument("--output", required=True)
     p.add_argument("--targets", default="", help="comma-separated targets that must all have a report (default: the three release targets)")
+    p.add_argument("--expect-examples", action="append", default=[], choices=TARGETS.values())
     p.add_argument("--expect-profile", action="append", default=[], metavar="TARGET=PROFILE")
     p = sub.add_parser("select-reports")
     p.add_argument("--reports", required=True)
@@ -2178,6 +2187,9 @@ def main():
             args.run_examples or getattr(args, "prepare_primary", False) or getattr(args, "resume_primary", False)):
         parser.error("examples and primary bootstrap phases require the full profile")
     if args.command == "linux":
+        args.cross_targets = args.cross_targets.split(",") if args.cross_targets else []
+        if set(args.cross_targets) - set(CROSS_TARGETS):
+            parser.error("--cross-targets must name supported primary followers")
         return linux(args)
     if args.command == "linux-arm64":
         return linux(args, "linux-arm64")
