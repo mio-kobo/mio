@@ -681,13 +681,11 @@ waza is_raw_producer(opcode: int64) -> bool {
 
 // Opcodes whose body needs no stopped Epoch in the cooperative thread builds.
 //
-// Why an Epoch-free body is safe: gc_begin returns only after every registered thread that is not blocked has acknowledged the Epoch at a
-// solved poll, and a thread acknowledges only at the poll in front of an opcode. So an opcode body that runs without an Epoch of its own is
-// never concurrent with an Epoch owner (an owner waits for it to finish), with a collection, or with any other Epoch-owning mutation. It can
-// only run concurrently with other Epoch-free bodies, which therefore must not write memory that another thread reads. Allocation
-// (runtime_alloc) enters its own Epoch, so exempting an opcode never exempts an allocation. The argument needs every mutation to be a full
-// stop-the-world Epoch: a protocol with a separate, cheaper heap lock (docs/darwin-thread-heap-exclusion-design.md) must re-audit the array
-// reads (31, 32, 60: length and payload pointer are two words that a push can replace) before keeping them Epoch-free.
+// Every running mutator must acknowledge an epoch before collection begins.
+// Epoch-free array operations rely on worker ownership and channel locking
+// for array data. They use the concurrent remembered barrier for shared GC
+// metadata. Allocation or boxing inside those operations has its own exact
+// shadow roots and goes through runtime_alloc, which can enter its own epoch.
 //   scalar slot store (19, 23, 49): a non-nullable integer/float/bool value into a global slot or into a non-captured local. The body is one
 //     plain store into __DATA or this thread's own frame: no heap word, header, remembered set, barrier or boxing is involved, and the shadow
 //     roots published before it are unchanged by it. Reference, nullable (boxing allocates) and captured-cell (heap cell + barrier) targets keep the Epoch.
@@ -717,6 +715,9 @@ waza heap_step_exempt(code:arm64.Assembler,type_result:types.TypeAnalysis,functi
     // Epoch, and then only initialize the fresh, unpublished object and pop/push this thread's operand stack. No barrier, remembered-set write or
     // store into a published object occurs (emit_object, emit_array_construct), so they need no Epoch of their own.
     moshi(alloc_lock_enabled(code) && (opcode==30 || opcode==36 || opcode==38 || opcode==56 || opcode==57)){kaesu hai;}
+    // Allocation-lock builds use the cooperative generational collector.
+    // The Old concurrent marker and sweeper retain their epoch and SATB paths.
+    moshi(alloc_lock_enabled(code) && (opcode==33 || opcode==35 || opcode==59 || opcode==61 || opcode==63 || opcode==64)){kaesu hai;}
     moshi(opcode==32 || opcode==34 || opcode==37 || opcode==39 || opcode==40 || opcode==47 || opcode==60){kaesu hai;}
     moshi((opcode>=50 && opcode<=53) || opcode==55 || opcode==66){kaesu hai;}
     moshi(opcode==31){
@@ -1941,7 +1942,7 @@ waza emit_runtime_collect(code: arm64.Assembler, metadata_bytes: int64, observat
 //   0..30  exact 16-byte classes (size >> 4), heads at metadata 24 + 8c (unchanged)
 //   31     496 .. 1023 bytes, head at 24 + 8 * 31 (unchanged)
 //   32..38 power-of-two ranges [2^(c-22), 2^(c-21)) from 1 KiB, the last one unbounded, heads at 2640 + 8c, i.e. the
-//          verified-unused metadata words 2896..2943 (the policy block ends at 2816; 2880 is the pressure query tick).
+//          metadata bytes 2896..2951 (the policy block ends at 2816; 2880 is the pressure query tick).
 // Every block in class c is at least as large as the class minimum and the allocator still checks each block's size,
 // so a block in any class can only satisfy requests it fits. Splitting the former single list for every block of
 // 496 bytes or more avoids first-fit scans over thousands of too-small blocks for each larger request.
@@ -1998,6 +1999,10 @@ waza emit_runtime_alloc(code: arm64.Assembler, gc_stress: bool, observation: boo
         moshi(old_mark_proto_enabled(code)){arm64.assembler_label(code,"runtime_stress_collected");}
         emit(code,arm64.movz_x(21,1,0));
         moshi(alloc_lock_stress_enabled(code)){arm64.assembler_label(code,"runtime_stress_try_skip");}
+    }
+    moshi (lock) {
+        emit(code, arm64.cmp_imm_x(21, 256, iie));
+        arm64.assembler_b_cond(code, 0, "runtime_alloc_retry");
     }
     arm64.assembler_bl(code,"memory_sample");
     arm64.assembler_label(code, "runtime_alloc_retry");
@@ -2077,7 +2082,25 @@ waza emit_runtime_alloc(code: arm64.Assembler, gc_stress: bool, observation: boo
     trace_event(code, mttd.alloc, 19, 31, 20);
     arm64.assembler_label(code, "gen_alloc_registered");
     emit_observation_alloc(code);
+    moshi (lock) {
+        // The soft pressure sample can lag within a page or reuse quota.
+        // Arena, object, goal and commit limits are checked for every request.
+        // Slow allocation and collection take their usual fresh samples.
+        emit(code, arm64.cmp_imm_x(21, 256, iie));
+        arm64.assembler_b_cond(code, 3, "runtime_alloc_sample");
+        arm64.assembler_cbz_x(code, 0, "runtime_alloc_return");
+        emit(code, arm64.ldr_x(9, 23, 0));
+        emit(code, arm64.ldr_x(10, 23, memory_SampledArenaEnd));
+        emit(code, arm64.cmp_x(9, 10));
+        arm64.assembler_b_cond(code, 8, "runtime_alloc_sample");
+        emit(code, arm64.ldr_x(9, 23, 296));
+        emit(code, arm64.ldr_x(10, 23, memory_NextSampleBytes));
+        emit(code, arm64.cmp_x(9, 10));
+        arm64.assembler_b_cond(code, 3, "runtime_alloc_return");
+        arm64.assembler_label(code, "runtime_alloc_sample");
+    }
     arm64.assembler_bl(code,"memory_sample");
+    moshi (lock) { arm64.assembler_label(code, "runtime_alloc_return"); }
     emit(code, arm64.ldp_post_x(21, 22, 31, 16)); emit(code, arm64.ldp_post_x(19, 20, 31, 16)); emit(code, arm64.ldp_post_x(29, 30, 31, 16)); emit(code, arm64.ret());
 }
 
@@ -2249,8 +2272,16 @@ waza emit_array_runtime(code: arm64.Assembler) -> unit {
     emit(code, arm64.str_x(30, 31, 0));
     emit(code, arm64.str_x(0, 31, 8));
     emit(code, arm64.str_x(1, 31, 16));
+    moshi (alloc_lock_enabled(code)) {
+        arm64.assembler_cbz_x(code, 0, "runtime_error");
+        emit(code, arm64.ldr_x(10, 0, 8));
+        emit(code, arm64.ldr_x(11, 0, 16));
+        emit(code, arm64.cmp_x(10, 11));
+        arm64.assembler_b_cond(code, 3, "runtime_array_push_store");
+    }
     move_bits(code, 1, uint32(0), uint32(1));
     arm64.assembler_bl(code, "runtime_array_reserve");
+    moshi (alloc_lock_enabled(code)) { arm64.assembler_label(code, "runtime_array_push_store"); }
     emit(code, arm64.ldr_x(12, 31, 8));
     emit(code, arm64.ldr_x(9, 31, 16));
     emit(code, arm64.ldr_x(10, 12, 8));

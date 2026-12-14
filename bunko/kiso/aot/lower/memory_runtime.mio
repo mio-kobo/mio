@@ -27,6 +27,11 @@ teisu memory_SystemNextQuery = 2880;
 // 2888 (also unused, zero at start): CNTFRQ_EL0, cached on first use.
 teisu memory_CounterFrequency = 2888;
 teisu memory_SystemState = 2752;
+// Heap metadata after the final free-bin head. Accessed only in a stopped
+// epoch, under the Darwin allocation lock, or during startup.
+teisu memory_NextSampleBytes = 2640 + free_class_count * 8;
+teisu memory_SampledArenaEnd = memory_NextSampleBytes + 8;
+teisu memory_SampleBytes = 65536; // byte quota when reusing free blocks
 waza emit_memory_adapters(code: arm64.Assembler) -> unit {
     emit_memory_policy(code);
     arm64.assembler_label(code, "memory_sample");
@@ -46,6 +51,14 @@ waza emit_memory_adapters(code: arm64.Assembler) -> unit {
     emit(code, arm64.add_x(9, 9, 10));
     emit(code, arm64.movn_x(10, 16383, 0));
     emit(code, arm64.and_x(9, 9, 10));
+    moshi (alloc_lock_enabled(code)) {
+        emit(code, arm64.add_imm_x(12, 23, 3072, iie));
+        emit(code, arm64.add_x(12, 12, 9));
+        emit(code, arm64.str_x(12, 23, memory_SampledArenaEnd));
+        emit(code, arm64.ldr_x(12, 23, 296));
+        emit(code, arm64.add_imm_x(12, 12, memory_SampleBytes / 4096, hai));
+        emit(code, arm64.str_x(12, 23, memory_NextSampleBytes));
+    }
     emit(code, arm64.add_x(9, 9, 9));
     move_bits(code, 10, uint32(0), uint32(65536));
     emit(code, arm64.add_x(9, 9, 10));
