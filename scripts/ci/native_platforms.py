@@ -706,22 +706,164 @@ def count(pattern, text):
     return int(match.group(1)) if match else 0
 
 
+def native_test_jobs():
+    raw = os.environ.get("MIO_TEST_JOBS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return max(1, min(os.cpu_count() or 1, 4))
+
+
+def batch_test_targets(all_packages, eligible_packages):
+    """Partition eligible_packages into maximal recursive `<dir>/...` targets whose discovered
+    packages are all eligible, falling back to single packages when a subtree contains an
+    ineligible TARGET_ONLY_PACKAGES entry or only one eligible package."""
+    eligible_set = set(eligible_packages)
+    all_sorted = sorted(all_packages)
+    batches = []
+
+    def visit(prefix, candidates):
+        eligible = [p for p in candidates if p in eligible_set]
+        if not eligible:
+            return
+        if len(eligible) == len(candidates) and len(eligible) >= 2:
+            batches.append((prefix + "/...", eligible))
+            return
+        if prefix in eligible_set:
+            batches.append((prefix, [prefix]))
+        children = {}
+        head = prefix + "/"
+        for pkg in candidates:
+            if not pkg.startswith(head):
+                continue
+            rest = pkg[len(head):]
+            child = head + rest.split("/", 1)[0]
+            children.setdefault(child, []).append(pkg)
+        for child in sorted(children):
+            visit(child, children[child])
+
+    roots = {}
+    for pkg in all_sorted:
+        top = pkg.split("/", 1)[0]
+        roots.setdefault(top, []).append(pkg)
+    for top in sorted(roots):
+        visit(top, roots[top])
+    return batches
+
+
+def _json_package_failure_reason(entry, code, fallback):
+    pkg_error = entry.get("error")
+    if isinstance(pkg_error, dict) and (pkg_error.get("code") or pkg_error.get("message")):
+        return "exit %s: %s %s" % (code, pkg_error.get("code", ""), pkg_error.get("message", ""))
+    parts = []
+    for test in entry.get("tests") or ():
+        if test.get("status") not in ("failed", "compile_failed"):
+            continue
+        name = test.get("name", "<test>")
+        err = test.get("error")
+        failures = test.get("failures") or ()
+        if isinstance(err, dict) and (err.get("code") or err.get("message")):
+            parts.append("%s: %s %s" % (name, err.get("code", ""), err.get("message", "")))
+        elif failures and isinstance(failures[0], dict):
+            parts.append("%s: %s" % (name, failures[0].get("message") or failures[0].get("code", "")))
+        else:
+            parts.append("%s: %s" % (name, test.get("status")))
+    if parts:
+        return "exit %s: %s" % (code, brief("; ".join(parts)))
+    return "exit %s: %s" % (code, brief(fallback))
+
+
+def _record_mio_test_result(report, package, status, allow_skip, reason, seconds, passed, failed, skipped, failures):
+    report.check("mio-test " + package, "PASS" if status == "PASS" else "FAIL" if status == "FAIL" else
+                 ("SKIP" if allow_skip else "FAIL"), "native", reason,
+                 required=status != "SKIP" or not allow_skip, seconds=round(seconds, 1),
+                 passed=passed, failed=failed, skipped=skipped)
+    if status == "SKIP" and allow_skip and passed > 0:
+        report.check("mio-test " + package + " (non-skipped)", "PASS", "native", "", passed=passed)
+    if status == "FAIL" or (status == "SKIP" and not allow_skip):
+        failures.append(package)
+
+
 def native_mio_test(report, cli, skips_allowed, target="", packages=None):
     """Every package with *_test.mio. A skipped test is never a pass: skips are reported separately (SKIP, with the
     test's own reason). Where every test must run (darwin-arm64, the primary target) a skip is a required failure."""
     failures = []
-    for package in test_packages() if packages is None else packages:
-        label = "mio-test-" + package.replace("/", "_")
+    explicit = packages is not None
+    all_packages = list(packages) if explicit else test_packages()
+    eligible = []
+    for package in all_packages:
         only = TARGET_ONLY_PACKAGES.get(package)
         if only and target and target not in only:
             report.check("mio-test " + package, "NOT_RUN", "native",
                          "no native backend for this package on %s yet (runs on %s)" % (target, ", ".join(only)), required=False)
             continue
-        allow_skip = skips_allowed and package != TCP_PACKAGE
+        eligible.append(package)
+
+    jobs = native_test_jobs()
+    batches = [(pkg, [pkg]) for pkg in eligible] if explicit or jobs <= 1 else batch_test_targets(all_packages, eligible)
+
+    for target_arg, batch_packages in batches:
         if time.monotonic() - STARTED > BUDGET_SECONDS:
-            report.check("mio-test " + package, "NOT_RUN", "native", "platform time budget (%ds) exhausted" % BUDGET_SECONDS)
-            failures.append(package)
+            for package in batch_packages:
+                report.check("mio-test " + package, "NOT_RUN", "native",
+                             "platform time budget (%ds) exhausted" % BUDGET_SECONDS)
+                failures.append(package)
             continue
+
+        if target_arg.endswith("/..."):
+            label = "mio-test-batch-" + target_arg[:-4].replace("/", "_")
+            command = [cli, "test", target_arg, f"-j={jobs}", "--format=json", "--lang", "en-US",
+                       "--bunko-root", str(ROOT / "bunko")]
+            code, out, err, seconds = run(report, label, command, timeout=max(900, 120 * len(batch_packages)))
+            payload = None
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict) and isinstance(parsed.get("packages"), list):
+                    payload = parsed
+            except ValueError:
+                payload = None
+            if payload is None or code not in (0, 1):
+                detail = "exit %s: %s" % (code, brief(err or out))
+                for package in batch_packages:
+                    _record_mio_test_result(report, package, "FAIL", skips_allowed and package != TCP_PACKAGE,
+                                            detail, seconds / max(1, len(batch_packages)), 0, 0, 0, failures)
+                continue
+            by_path = {}
+            for entry in payload["packages"]:
+                if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                    key = entry["path"].replace("\\", "/").lstrip("./")
+                    by_path[key] = entry
+            for package in batch_packages:
+                allow_skip = skips_allowed and package != TCP_PACKAGE
+                entry = by_path.get(package)
+                if entry is None:
+                    _record_mio_test_result(report, package, "FAIL", allow_skip,
+                                            "package missing from batched mio test JSON output (exit %s): %s" % (code, brief(err or out)),
+                                            0.0, 0, 0, 0, failures)
+                    continue
+                tests = entry.get("tests") or []
+                passed = sum(1 for t in tests if t.get("status") == "passed")
+                skipped = sum(1 for t in tests if t.get("status") == "skipped")
+                failed = sum(1 for t in tests if t.get("status") in ("failed", "compile_failed"))
+                reasons = sorted({t.get("skip_reason", "").strip() for t in tests
+                                  if t.get("status") == "skipped" and t.get("skip_reason")})
+                pkg_ms = sum(t.get("duration_ms", 0) for t in tests if isinstance(t.get("duration_ms"), (int, float)))
+                pkg_seconds = pkg_ms / 1000.0
+                pkg_status = entry.get("status", "")
+                ok = pkg_status == "passed" and failed == 0 and (passed > 0 or skipped > 0)
+                status = "PASS" if ok and passed > 0 and skipped == 0 else "FAIL" if not ok else "SKIP"
+                reason = ("" if status == "PASS" else
+                          _json_package_failure_reason(entry, code, err or out) if status == "FAIL" else
+                          "%d skipped: %s" % (skipped, "; ".join(reasons)[:300]))
+                _record_mio_test_result(report, package, status, allow_skip, reason,
+                                        pkg_seconds, passed, failed, skipped, failures)
+            continue
+
+        package = batch_packages[0]
+        label = "mio-test-" + package.replace("/", "_")
+        allow_skip = skips_allowed and package != TCP_PACKAGE
         # This check parses the human-readable summary, so pin its language.
         command = [cli, "test", package, "--lang", "en-US"]
         if package == "bunko/kiso/thread":
@@ -736,16 +878,11 @@ def native_mio_test(report, cli, skips_allowed, target="", packages=None):
         complete = "Tests complete:" in text
         ok = code == 0 and complete and failed == 0 and (passed > 0 or skipped > 0)  # nothing executed is a failure
         status = "PASS" if ok and passed > 0 and skipped == 0 else "FAIL" if not ok else "SKIP"
-        report.check("mio-test " + package, "PASS" if status == "PASS" else "FAIL" if status == "FAIL" else
-                     ("SKIP" if allow_skip else "FAIL"), "native",
-                     "" if status == "PASS" else ("exit %s: %s" % (code, brief(text)) if status == "FAIL" else
-                                                  "%d skipped: %s" % (skipped, "; ".join(reasons)[:300])),
-                     required=status != "SKIP" or not allow_skip, seconds=round(seconds, 1),
-                     passed=passed, failed=failed, skipped=skipped)
-        if status == "SKIP" and allow_skip and passed > 0:
-            report.check("mio-test " + package + " (non-skipped)", "PASS", "native", "", passed=passed)
-        if status == "FAIL" or (status == "SKIP" and not allow_skip):
-            failures.append(package)
+        reason = ("" if status == "PASS" else
+                  ("exit %s: %s" % (code, brief(text)) if status == "FAIL" else
+                   "%d skipped: %s" % (skipped, "; ".join(reasons)[:300])))
+        _record_mio_test_result(report, package, status, allow_skip, reason,
+                                seconds, passed, failed, skipped, failures)
     return not failures
 
 

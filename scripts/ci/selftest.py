@@ -921,6 +921,81 @@ exit "$result"
                     native.native_mio_test(report, "mio", skips_allowed=True)
                 self.assertEqual(report.checks[0]["status"], expected, text)
 
+    def test_batch_test_targets_partitions_clean_subtrees_for_all_targets(self):
+        all_pkgs = native.test_packages()
+        for target in native.TARGETS.values():
+            with self.subTest(target=target):
+                eligible = [p for p in all_pkgs
+                            if not native.TARGET_ONLY_PACKAGES.get(p) or target in native.TARGET_ONLY_PACKAGES[p]]
+                ineligible = set(all_pkgs) - set(eligible)
+                batches = native.batch_test_targets(all_pkgs, eligible)
+                covered = [pkg for _, pkgs in batches for pkg in pkgs]
+                self.assertEqual(sorted(covered), sorted(eligible))
+                self.assertEqual(len(covered), len(set(covered)))
+                for arg, pkgs in batches:
+                    if arg.endswith("/..."):
+                        prefix = arg[:-4]
+                        self.assertGreaterEqual(len(pkgs), 2)
+                        for bad in ineligible:
+                            self.assertFalse(bad == prefix or bad.startswith(prefix + "/"), (target, arg, bad))
+                    else:
+                        self.assertEqual(pkgs, [arg])
+        linux_batches = dict(native.batch_test_targets(all_pkgs, all_pkgs))
+        self.assertEqual(set(linux_batches), {"bunko/...", "selfhost/..."})
+
+    def test_native_mio_test_batched_json_records_per_package_results(self):
+        pkgs = ["bunko/a", "bunko/b", "bunko/c", "bunko/d"]
+        payload = {
+            "schema_version": 1,
+            "packages": [
+                {"path": "bunko/a", "status": "passed", "tests": [{"name": "t1", "status": "passed", "duration_ms": 120}]},
+                {"path": "bunko/b", "status": "passed", "tests": [
+                    {"name": "t1", "status": "passed", "duration_ms": 50},
+                    {"name": "t2", "status": "skipped", "skip_reason": "macOS only", "duration_ms": 0},
+                ]},
+                {"path": "bunko/c", "status": "failed", "tests": [
+                    {"name": "t1", "status": "failed", "failures": [{"code": "E0602", "message": "boom"}], "duration_ms": 30},
+                ]},
+                # bunko/d intentionally omitted to verify missing packages fail closed
+            ],
+            "summary": {"status": "failed", "passed": 2, "failed": 1, "duration_ms": 200},
+        }
+        seen_argv = []
+        def fake_batch(report, label, argv, **kwargs):
+            seen_argv.append(argv)
+            return 1, json.dumps(payload), "", 0.2
+        with tempfile.TemporaryDirectory() as directory, patch.object(native, "test_packages", return_value=pkgs), \
+             patch.dict(os.environ, {"MIO_TEST_JOBS": "4"}):
+            report = self.native_report(directory, "linux-amd64")
+            with patch.object(native, "run", side_effect=fake_batch):
+                ok = native.native_mio_test(report, "mio", skips_allowed=True, target="linux-amd64")
+            self.assertFalse(ok)
+            self.assertEqual(len(seen_argv), 1)
+            self.assertIn("bunko/...", seen_argv[0])
+            self.assertIn("-j=4", seen_argv[0])
+            self.assertIn("--format=json", seen_argv[0])
+            by_name = {c["name"]: c for c in report.checks}
+            self.assertEqual(by_name["mio-test bunko/a"]["status"], "PASS")
+            self.assertEqual(by_name["mio-test bunko/b"]["status"], "SKIP")
+            self.assertFalse(by_name["mio-test bunko/b"]["required"])
+            self.assertEqual(by_name["mio-test bunko/b (non-skipped)"]["status"], "PASS")
+            self.assertEqual(by_name["mio-test bunko/c"]["status"], "FAIL")
+            self.assertIn("boom", by_name["mio-test bunko/c"]["reason"])
+            self.assertEqual(by_name["mio-test bunko/d"]["status"], "FAIL")
+            self.assertIn("missing", by_name["mio-test bunko/d"]["reason"])
+            # When skips_allowed=False (darwin-arm64), a skipped package is a required FAIL.
+            report2 = self.native_report(directory, "darwin-arm64")
+            with patch.object(native, "run", side_effect=fake_batch):
+                native.native_mio_test(report2, "mio", skips_allowed=False, target="darwin-arm64")
+            by_name2 = {c["name"]: c for c in report2.checks}
+            self.assertEqual(by_name2["mio-test bunko/b"]["status"], "FAIL")
+            self.assertTrue(by_name2["mio-test bunko/b"]["required"])
+            # Invalid JSON fails every package in the batch.
+            report3 = self.native_report(directory, "linux-amd64")
+            with patch.object(native, "run", side_effect=self.fake_run("not-json", 2)):
+                self.assertFalse(native.native_mio_test(report3, "mio", skips_allowed=True, target="linux-amd64"))
+            self.assertEqual([c["status"] for c in report3.checks], ["FAIL"] * len(pkgs))
+
     def test_native_report_selection_uses_latest_attempt_per_target(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
