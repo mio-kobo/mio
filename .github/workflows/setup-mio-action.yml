@@ -8,7 +8,24 @@ on:
 permissions:
   contents: read
 jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      setup: ${{ steps.scope.outputs.setup }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/ci/path_scope.py
   setup:
+    needs: scope
+    if: needs.scope.outputs.setup == 'true'
     name: setup-mio / ${{ matrix.os }} / ${{ matrix.distribution }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
@@ -49,3 +66,26 @@ jobs:
       - name: Rejection was a failure
         shell: bash
         run: test "${{ steps.bad.outcome }}" = failure
+  gate:
+    name: Setup Mio / required
+    if: always()
+    needs: [scope, setup]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          TEST_RESULT: ${{ needs.setup.result }}
+          EXPECTED: ${{ needs.scope.outputs.setup == 'true' }}
+          DOCS_ONLY: ${{ needs.scope.outputs.docs_only }}
+        run: |
+          set -eu
+          test "$SCOPE_RESULT" = success
+          if [ "$EXPECTED" = true ]; then
+            test "$TEST_RESULT" = success
+          else
+            test "$TEST_RESULT" = skipped
+            reason="out of scope"
+            if [ "$DOCS_ONLY" = true ]; then reason="docs-only"; fi
+            echo "SKIPPED ($reason)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

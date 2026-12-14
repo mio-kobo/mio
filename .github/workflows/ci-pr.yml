@@ -23,49 +23,58 @@ jobs:
       native_needs_go: ${{ steps.plan.outputs.native_needs_go }}
       macos_modules: ${{ steps.plan.outputs.macos_modules }}
       native_verification: ${{ steps.plan.outputs.native_verification }}
-    env:
-      MIO_CI_RESULTS: build/ci-results/quick-${{ github.run_id }}-${{ github.run_attempt }}-infrastructure
+      docs_only: ${{ steps.plan.outputs.docs_only }}
+      quality_target: ${{ steps.plan.outputs.quality_target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 2 # GitHub's tested merge commit and its parents
+      - id: plan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          MIO_NATIVE_VERIFICATION: ${{ vars.MIO_NATIVE_VERIFICATION }}
+        run: python3 scripts/ci/plan.py plan --base "$BASE_SHA" --head "$HEAD_SHA" --output build/ci-plan/plan.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quick-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci-plan/plan.json
+          if-no-files-found: error
+          retention-days: 7
+  quality:
+    name: Quick / quality
+    needs: infrastructure
+    if: needs.infrastructure.outputs.quality_target != ''
+    runs-on: ${{ needs.infrastructure.outputs.quality_target == 'macos-arm64' && 'macos-15' || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    env:
+      TARGET: ${{ needs.infrastructure.outputs.quality_target }}
+      MIO_CI_RESULTS: build/ci-results/quick-${{ github.run_id }}-${{ github.run_attempt }}-quality
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.12'
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: false
-      - id: plan
-        env:
-          # A validation push or manual run has no PR diff. An empty comparison selects complete Quick coverage.
-          BASE_SHA: >-
-            ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha ||
-            ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.sha) }}
-          HEAD_SHA: ${{ github.sha }}
-          # Native Verification stays deferred (NOT_RUN) unless the repository variable is exactly "enabled".
-          MIO_NATIVE_VERIFICATION: ${{ vars.MIO_NATIVE_VERIFICATION }}
-        run: python scripts/ci/plan.py plan --base "$BASE_SHA" --head "$HEAD_SHA" --output build/ci-plan/plan.json
-      - run: bash scripts/ci/run.sh linux-amd64 quality quick
+          cache: true
+          cache-dependency-path: go.mod
+      - run: bash scripts/ci/run.sh "$TARGET" quality quick
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: quick-plan-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build/ci-plan/plan.json
-          if-no-files-found: error
-          retention-days: 7
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: quick-infrastructure-${{ github.run_id }}-${{ github.run_attempt }}
+          name: quick-quality-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.MIO_CI_RESULTS }}/
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: success()
         with:
-          name: quick-infrastructure-report-${{ github.run_id }}-${{ github.run_attempt }}
+          name: quick-quality-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.MIO_CI_RESULTS }}/*/report.json
           if-no-files-found: error
           retention-days: 7
@@ -82,14 +91,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.12'
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: go.mod
       - run: bash scripts/ci/run.sh linux-amd64 "$MODULES" quick
       - uses: actions/upload-artifact@v4
         if: always()
@@ -120,14 +130,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.12'
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: go.mod
       - run: bash scripts/ci/run.sh macos-arm64 "$MODULES" quick
       - uses: actions/upload-artifact@v4
         if: always()
@@ -161,7 +172,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.12'
@@ -169,8 +180,8 @@ jobs:
         if: needs.infrastructure.outputs.native_needs_go == 'true'
         with:
           go-version-file: go.mod
-          cache: false
-      # Materialize and verify the trusted Native V21 Seed via scripts/ci/seed_source.py --ensure.
+          cache: true
+          cache-dependency-path: go.mod
       - run: bash scripts/ci/run.sh macos-arm64 "$MODULES" quick
       - uses: actions/upload-artifact@v4
         if: always()
@@ -189,7 +200,7 @@ jobs:
   gate:
     name: Mio CI / required
     if: always()
-    needs: [infrastructure, reference, macos, native]
+    needs: [infrastructure, quality, reference, macos, native]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -204,10 +215,10 @@ jobs:
           name: quick-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: build/ci-plan-download
       - uses: actions/download-artifact@v4
-        if: needs.infrastructure.result == 'success'
+        if: needs.quality.result == 'success'
         with:
-          name: quick-infrastructure-report-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build/ci-evidence/infrastructure
+          name: quick-quality-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci-evidence/quality
       - uses: actions/download-artifact@v4
         if: needs.macos.result == 'success'
         with:
@@ -226,13 +237,14 @@ jobs:
       - name: Verify required jobs against the recorded plan and execution reports
         env:
           INFRASTRUCTURE: ${{ needs.infrastructure.result }}
+          QUALITY: ${{ needs.quality.result }}
           NATIVE: ${{ needs.native.result }}
           REFERENCE: ${{ needs.reference.result }}
           MACOS: ${{ needs.macos.result }}
         run: >-
           python scripts/ci/plan.py gate --plan build/ci-plan-download/plan.json
           --infrastructure "$INFRASTRUCTURE" --native "$NATIVE" --reference "$REFERENCE" --macos "$MACOS"
-          --infrastructure-results build/ci-evidence/infrastructure
+          --quality "$QUALITY" --quality-results build/ci-evidence/quality
           --native-results build/ci-evidence/native --reference-results build/ci-evidence/reference
           --macos-results build/ci-evidence/macos
           --output build/ci-gate/report.json

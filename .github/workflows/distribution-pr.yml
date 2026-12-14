@@ -15,8 +15,10 @@ jobs:
   scope:
     runs-on: ubuntu-24.04
     outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      run_packaging: ${{ steps.scope.outputs.run_packaging }}
       wrapper_only: ${{ steps.scope.outputs.wrapper_only }}
-      kind: ${{ steps.resolve.outputs.kind }}
+      kind: ${{ steps.resolve.outputs.kind || 'candidate' }}
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
       branch: ${{ steps.resolve.outputs.branch }}
@@ -25,12 +27,14 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
-        fetch-depth: 0
+        fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
         persist-credentials: false
     - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      if: github.event_name == 'workflow_dispatch'
       with:
         python-version: '3.12'
     - id: resolve
+      if: github.event_name == 'workflow_dispatch'
       name: Resolve the release version, archive branch and bootstrap profile
       env:
         STABLE: ${{ inputs.stable_version }}
@@ -69,23 +73,32 @@ jobs:
             print('%s=%s' % (key, data.get(key, '')))
         PY
     - id: scope
-      name: Detect wrapper-only changes
+      name: Route distribution and wrapper changes
       env:
-        BASE: ${{ github.event.pull_request.base.sha }}
+        BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
       shell: bash
       run: |
-        python - <<'PYCODE'
-        import os, subprocess, sys
-        sys.path.insert(0, 'scripts/package_managers')
+        PYTHONPATH=scripts/ci:scripts/package_managers python3 - <<'PYCODE'
+        import json, os
         from fixture import wrapper
-        base = os.environ['BASE']
-        paths = subprocess.check_output(['git', 'diff', '--name-only', base, 'HEAD'], text=True).splitlines() if base else []
-        only = bool(paths) and all(wrapper(p) for p in paths)
-        with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-            f.write('wrapper_only=' + str(only).lower() + '\n')
+        import path_scope
+
+        event = os.environ['GITHUB_EVENT_NAME']
+        if event in ('pull_request', 'merge_group'):
+            paths = path_scope.pr_paths(os.environ['BASE'], os.environ['GITHUB_SHA'], event == 'merge_group')
+            scope = path_scope.route(paths)
+        else:
+            paths = []
+            scope = path_scope.route(paths, event)
+        changes = [path for path in paths if not path_scope.documentation(path)]
+        wrapper_only = bool(changes) and '.github/workflows/distribution-pr.yml' not in changes and all(map(wrapper, changes))
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
+            print('docs_only=' + json.dumps(scope['docs_only']), file=stream)
+            print('run_packaging=' + json.dumps(scope['distribution']), file=stream)
+            print('wrapper_only=' + json.dumps(wrapper_only), file=stream)
         PYCODE
     - uses: actions/upload-artifact@v4
-      if: always()
+      if: github.event_name == 'workflow_dispatch' && always()
       with:
         name: release-scope-${{ github.run_id }}-${{ github.run_attempt }}
         path: build/scope/
@@ -137,7 +150,7 @@ jobs:
     uses: ./.github/workflows/web.yml
   wrapper-regression:
     needs: [scope, packaging-tests]
-    if: needs.scope.outputs.wrapper_only == 'true'
+    if: needs.scope.outputs.run_packaging == 'true' && needs.scope.outputs.wrapper_only == 'true'
     permissions:
       contents: read
       actions: read
@@ -146,6 +159,8 @@ jobs:
       targets: '[{"target":"windows-amd64","runner":"windows-2025"}]'
       chocolatey_only: true
   packaging-tests:
+    needs: scope
+    if: needs.scope.outputs.run_packaging == 'true'
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -386,19 +401,33 @@ jobs:
       env:
         RESULTS: ${{ toJSON(needs) }}
       run: |
-        python - <<'PY'
+        python3 - <<'PY'
         import json, os
+        from pathlib import Path
+
         results = json.loads(os.environ['RESULTS'])
-        wrapper = results.pop('wrapper-regression')['result']
-        assert results.pop('scope')['result'] == 'success'
-        if wrapper != 'skipped':
-            assert wrapper == 'success' and results.pop('packaging-tests')['result'] == 'success' and all(job['result'] == 'skipped' for job in results.values()), results
+        scope = results.pop('scope')
+        assert scope['result'] == 'success', results
+        outputs = scope['outputs']
+        if outputs['run_packaging'] == 'false':
+            assert all(job['result'] == 'skipped' for name, job in results.items() if name != 'summary'), results
+            assert results['summary']['result'] == 'success', results
+            message = 'SKIPPED (docs-only)' if outputs['docs_only'] == 'true' else 'SKIPPED (out of scope)'
+            print(message)
+            Path(os.environ['GITHUB_STEP_SUMMARY']).write_text(message + '\n')
+        elif outputs['wrapper_only'] == 'true':
+            assert results.pop('wrapper-regression')['result'] == 'success', results
+            assert results.pop('packaging-tests')['result'] == 'success', results
+            assert results.pop('summary')['result'] == 'success', results
+            assert all(job['result'] == 'skipped' for job in results.values()), results
         else:
+            assert outputs['run_packaging'] == 'true' and outputs['wrapper_only'] == 'false', outputs
+            assert results.pop('wrapper-regression')['result'] == 'skipped', results
             assert all(job['result'] == 'success' for job in results.values()), results
         PY
   linux:
     needs: scope
-    if: needs.scope.outputs.wrapper_only != 'true'
+    if: needs.scope.outputs.run_packaging == 'true' && needs.scope.outputs.wrapper_only != 'true'
     name: Distribution native / linux-amd64
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -415,7 +444,8 @@ jobs:
     - uses: actions/setup-go@v5
       with:
         go-version-file: go.mod
-        cache: false
+        cache: ${{ needs.scope.outputs.kind == 'candidate' }}
+        cache-dependency-path: go.mod
     - name: Build the reference VM host (go-hosted Stage A and VM oracle only)
       run: go build -o build/native/refvm ./tests/windows-amd64/refvm
     - name: Prepare source-free candidate build inputs
@@ -474,7 +504,7 @@ jobs:
   follower-darwin-arm64:
     name: Distribution native / darwin-arm64
     needs: [scope, linux]
-    if: needs.scope.outputs.wrapper_only != 'true' && !cancelled() && needs.linux.result == 'success'
+    if: needs.scope.outputs.run_packaging == 'true' && needs.scope.outputs.wrapper_only != 'true' && !cancelled() && needs.linux.result == 'success'
     runs-on: macos-15
     timeout-minutes: 150
     steps:
@@ -529,7 +559,7 @@ jobs:
   follower-windows-amd64:
     name: Distribution native / windows-amd64
     needs: [scope, linux]
-    if: needs.scope.outputs.wrapper_only != 'true' && !cancelled() && needs.linux.result == 'success'
+    if: needs.scope.outputs.run_packaging == 'true' && needs.scope.outputs.wrapper_only != 'true' && !cancelled() && needs.linux.result == 'success'
     runs-on: windows-2025
     timeout-minutes: 150
     steps:
@@ -604,7 +634,7 @@ jobs:
       source_sha: ${{ github.sha }}
   summary:
     name: Distribution native / required
-    if: always() && needs.scope.outputs.wrapper_only != 'true'
+    if: always()
     needs:
     - scope
     - linux
@@ -615,20 +645,43 @@ jobs:
     - qualify-windows-arm64
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      VERIFY_NATIVE: ${{ needs.scope.result == 'success' && needs.scope.outputs.run_packaging == 'true' && needs.scope.outputs.wrapper_only == 'false' }}
     steps:
+    - name: Check native packaging scope
+      env:
+        SCOPE_RESULT: ${{ needs.scope.result }}
+        DOCS_ONLY: ${{ needs.scope.outputs.docs_only }}
+        RUN_PACKAGING: ${{ needs.scope.outputs.run_packaging }}
+        WRAPPER_ONLY: ${{ needs.scope.outputs.wrapper_only }}
+      run: |
+        set -eu
+        test "$SCOPE_RESULT" = success
+        for output in "$RUN_PACKAGING" "$WRAPPER_ONLY" "$DOCS_ONLY"; do
+          case "$output" in true|false) ;; *) exit 1 ;; esac
+        done
+        if [ "$VERIFY_NATIVE" = false ]; then
+          reason="out of scope"
+          if [ "$DOCS_ONLY" = true ]; then reason="docs-only"; fi
+          echo "SKIPPED ($reason)" | tee -a "$GITHUB_STEP_SUMMARY"
+        fi
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      if: env.VERIFY_NATIVE == 'true'
       with:
         persist-credentials: false
     - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      if: env.VERIFY_NATIVE == 'true'
       with:
         python-version: '3.12'
     - uses: ./.github/actions/download-run-artifact
+      if: env.VERIFY_NATIVE == 'true'
       with:
         artifact: native-report-*
         path: build/native-reports
         group: 'true'
         current_attempt_only: ${{ needs.scope.outputs.kind == 'stable' && 'true' || 'false' }}
     - name: Combine the platform reports (fails unless every required check is PASS)
+      if: env.VERIFY_NATIVE == 'true'
       env:
         NATIVE_LINUX_JOB_RESULT: ${{ needs.linux.result }}
         NATIVE_DARWIN_ARM64_JOB_RESULT: ${{ needs.follower-darwin-arm64.result }}
@@ -662,7 +715,7 @@ jobs:
         python scripts/ci/bunko_matrix.py --check --reports build/native-reports --output build/native-summary --require-pass
         --platforms darwin-arm64,linux-amd64,windows-amd64,linux-arm64,darwin-amd64,windows-arm64
     - uses: actions/upload-artifact@v4
-      if: always()
+      if: always() && env.VERIFY_NATIVE == 'true'
       with:
         name: native-summary-${{ github.run_id }}-${{ github.run_attempt }}
         path: build/native-summary/
