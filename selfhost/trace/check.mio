@@ -1,0 +1,148 @@
+yobu "kiso/array";
+yobu "kiso/encoding/mttd";
+
+koukai kata Transition { slot: int64; event: Event; }
+
+koukai kata CheckReport {
+    confirmed: int64;
+    possible: int64;
+    insufficient: int64;
+    gc_ticks: int64;
+    bad: int64;
+    missing: int64;
+    dropped: int64;
+    events: int64;
+    complete: bool;
+    transitions: []Transition;
+    invalid_epochs: []int64;
+}
+
+// Registry epochs can have large values in a retained suffix. Sort only the
+// observations actually present in the bounded rings, independently of value.
+waza sorted_epochs(values: []int64) -> []int64 {
+    moshi (len(values) < 2) { kaesu values; }
+    kaku source = values;
+    kaku target = array.make[int64](len(values), 0);
+    kaku width = 1;
+    aida (width < len(values)) {
+        kaku start = 0;
+        aida (start < len(values)) {
+            kaku middle = start + width;
+            moshi (middle > len(values)) { middle = len(values); }
+            kaku end = middle + width;
+            moshi (end > len(values)) { end = len(values); }
+            kaku left = start;
+            kaku right = middle;
+            kaku at = start;
+            aida (at < end) {
+                moshi (right == end || (left < middle && source[left] <= source[right])) {
+                    target[at] = source[left]; left = left + 1;
+                } sore { target[at] = source[right]; right = right + 1; }
+                at = at + 1;
+            }
+            start = end;
+        }
+        kaku swap = source; source = target; target = swap;
+        width = width * 2;
+    }
+    kaesu source;
+}
+
+// An observed duplicate or a zero epoch is conclusive even with incomplete
+// history. Inferring a missing request requires every ring and every row.
+waza registry_violations(requests: []int64, acknowledgements: []int64, intact: bool) -> []int64 {
+    kaku req = sorted_epochs(requests);
+    kaku ack = sorted_epochs(acknowledgements);
+    kaku problems: []int64 = [];
+    kaku i = 0;
+    kaku j = 0;
+    kaku expected = 1;
+    aida (i < len(req) || j < len(ack) || (intact && expected <= len(req))) {
+        // At most len(req) implied epochs can exist in an intact file.
+        kaku epoch: int64 = 9223372036854775807;
+        moshi (i < len(req)) { epoch = req[i]; }
+        moshi (j < len(ack) && ack[j] < epoch) { epoch = ack[j]; }
+        moshi (intact && expected <= len(req) && expected < epoch) { epoch = expected; }
+        kaku start = i;
+        aida (i < len(req) && req[i] == epoch) { i = i + 1; }
+        aida (j < len(ack) && ack[j] == epoch) { j = j + 1; }
+        kaku count = i - start;
+        moshi (epoch == 0 || count > 1 || (intact && (count != 1 || epoch > len(req)))) {
+            array.push(problems, epoch);
+        }
+        moshi (epoch == expected) { expected = expected + 1; }
+    }
+    kaesu problems;
+}
+
+koukai waza check(input: Input) -> CheckReport {
+    kaku header = input.header;
+    kaku transitions: []Transition = [];
+    kaku requests: []int64 = [];
+    kaku acknowledgements: []int64 = [];
+    kaku rings = 0;
+    kaku complete = iie;
+    kaku bad = 0;
+    moshi (header == mu) { bad = 1; }
+    sore {
+        moshi (header.rings != 1 && header.rings != mttd.max_rings) { bad = 1; }
+        sore {
+            rings = header.rings;
+            complete = header.sealed && input.size == mttd.file_bytes(rings) && input.size == len(input.data);
+        }
+    }
+    kaku closed_errors = 0;
+    kaku possible = 0;
+    kaku insufficient = 0;
+    kaku gc_ticks: int64 = 0;
+    kaku missing = 0;
+    kaku dropped = 0;
+    kaku events = 0;
+    kaku main_prefix = iie;
+    kaku starts = 0;
+    kaku ends = 0;
+    kaku slot = 0;
+    aida (slot < rings) {
+        kaku window = read_ring(input, slot);
+        missing = missing + window.missing;
+        bad = bad + window.invalid;
+        dropped = dropped + window.dropped;
+        events = events + len(window.events);
+        moshi (slot == 0) { main_prefix = window.dropped == 0; }
+        kaku local = check_window(window, slot, rings > 1, complete);
+        kaku i = 0;
+        aida (i < len(local.confirmed)) {
+            array.push(transitions, Transition { slot: slot, event: local.confirmed[i] });
+            i = i + 1;
+        }
+        closed_errors = closed_errors + local.open_at_seal;
+        possible = possible + local.possible;
+        insufficient = insufficient + local.insufficient;
+        moshi (gc_ticks < 0 || local.gc_ticks < 0 || local.gc_ticks > 9223372036854775807 - gc_ticks) {
+            gc_ticks = -1;
+        } sore { gc_ticks = gc_ticks + local.gc_ticks; }
+        i = 0;
+        aida (i < len(window.events)) {
+            kaku e = window.events[i];
+            moshi (e.kind == mttd.safepoint_request) { array.push(requests, e.context); }
+            moshi (e.kind == mttd.safepoint_enter) { array.push(acknowledgements, e.context); }
+            moshi (e.kind == mttd.process_start) {
+                starts = starts + 1;
+                moshi (slot != 0 || e.seq != 1) { bad = bad + 1; }
+            }
+            moshi (e.kind == mttd.process_end) {
+                ends = ends + 1;
+                moshi (slot != 0 || e.seq != window.head) { bad = bad + 1; }
+            }
+            i = i + 1;
+        }
+        slot = slot + 1;
+    }
+    moshi (complete && (ends != 1 || (main_prefix && starts != 1) || starts > 1)) { bad = bad + 1; }
+    kaku intact = complete && bad == 0 && missing == 0 && dropped == 0;
+    moshi (!intact || gc_ticks < 0) { insufficient = insufficient + 1; }
+    kaku epochs = registry_violations(requests, acknowledgements, intact);
+    kaesu CheckReport { confirmed: len(transitions) + closed_errors + len(epochs), possible: possible,
+        insufficient: insufficient, gc_ticks: gc_ticks, bad: bad, missing: missing, dropped: dropped,
+        events: events, complete: complete, transitions: transitions, invalid_epochs: epochs };
+}
