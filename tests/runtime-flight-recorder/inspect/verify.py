@@ -1,4 +1,4 @@
-"""Exercise the five public trace commands against independent V1 file bytes."""
+"""Exercise the public trace commands against independent V1 file bytes."""
 
 import argparse
 from collections import Counter
@@ -24,7 +24,7 @@ NAMES = ("", "PROCESS_START", "PROCESS_END", "GC_START", "GC_END", "GC_MARK_STAR
          "THREAD_EXIT", "THREAD_PARK", "THREAD_UNPARK", "WAIT", "WAKE", "ALLOCATOR_EXPAND",
          "LOCK_ACQUIRE", "LOCK_RELEASE", "OUT_OF_MEMORY")
 LANGUAGES = ("en-US", "zh-CN")
-USAGE = "mio trace <inspect|stats|gc|scheduler|check> <file>"
+USAGE = "mio trace <inspect|stats|gc|scheduler|check|perfetto> <file>"
 
 
 def require(ok, reason):
@@ -104,9 +104,40 @@ def main():
                 fields.update(confirmed=0, possible=0, insufficient=0, coverage=locales["en-US"]["trace.coverage"])
             report(cli(["trace", mode, "sample.mttd"], data), fields, listing)
 
+        cmd = ["trace", "perfetto", "sample.mttd"]
+        exported = json.loads(cli(cmd, data))
+        require(exported["displayTimeUnit"] == "ns" and exported["metadata"]["events"] == len(rows),
+                "Perfetto export metadata differs from the input")
+        events = exported["traceEvents"]
+        slices = {event["name"]: event for event in events if event["ph"] == "X"}
+        require(slices["GC"]["dur"] == 2.5 and slices["Thread Park"]["tid"] != slices["GC"]["tid"],
+                "expected correctly scaled GC and park slices on separate tracks")
+        target = work / "trace.json"
+        target.write_text("old output")
+        completed = subprocess.run([mio, *cmd, "-o", target], cwd=work, capture_output=True, timeout=15)
+        require(completed.returncode == 0 and not completed.stdout and not completed.stderr and
+                json.loads(target.read_bytes()) == exported, "file export differs from standard output")
+        failed = subprocess.run([mio, *cmd, "-o", work / "absent-dir" / "trace.json"],
+                                cwd=work, capture_output=True, timeout=15)
+        require(failed.returncode == 1 and not failed.stdout and b"E_IO" in failed.stderr,
+                "could not diagnose a file write failure")
+        failed = subprocess.run([mio, *cmd, "-o", "sample.mttd"], cwd=work, capture_output=True, timeout=15)
+        require(failed.returncode == 1 and (work / "sample.mttd").read_bytes() == data,
+                "explicitly reusing the input path must preserve the trace")
+
         samples = {name: blob for name, blob, _ in vectors() if name in {
             "missing-tail-rows", "overwritten-lock-acquire", "corrupt-mid-cycle", "request-absent",
             "acknowledged-across-two-epochs", "mismatched-park-epoch"}}
+        for name, status, history in [("missing-tail-rows", "incomplete", "partial"),
+                                      ("overwritten-lock-acquire", "complete", "lossy")]:
+            metadata = json.loads(cli(cmd, samples[name]))["metadata"]
+            require(metadata["status"] == status and metadata["history"] == history,
+                    f"{name}: wrong Perfetto metadata")
+        (work / "sample.mttd").write_bytes(samples["corrupt-mid-cycle"])
+        failed = subprocess.run([mio, *cmd, "-o", target], cwd=work, capture_output=True, timeout=15)
+        require(failed.returncode == 1 and not failed.stdout and b"E_TRACE" in failed.stderr and
+                json.loads(target.read_bytes()) == exported, "corrupt trace changed the existing output")
+
         for name, status, fields in [
             ("missing-tail-rows", 1, common(2, status="incomplete", history="partial", missing=2)),
             ("overwritten-lock-acquire", 0, common(512, history="lossy", dropped=2)),
@@ -126,9 +157,11 @@ def main():
             tr = locales[lang]
             help_text = cli(["help", "trace"], lang=lang)
             require(USAGE in help_text and tr["trace.command_help"] in help_text, f"{lang}: missing trace help")
+            require("mio trace perfetto <input.mttd> [-o <output.json>]" in help_text,
+                    f"{lang}: missing Perfetto syntax")
             menu = cli(["--help"], lang=lang)
             require("trace" in menu and tr["trace.command_help"] in menu, f"{lang}: missing trace menu entry")
-            for args in (["trace"], ["trace", "--help"], ["trace", "bad", "sample.mttd"], ["trace", "stats", "x", "y"]):
+            for args in (["trace"], ["trace", "--help"], ["trace", "bad", "sample.mttd"], ["trace", "stats", "x", "y"], [*cmd, "-o"], [*cmd, "--output", "out"]):
                 require(cli(args, status=2, lang=lang) == help_text, f"{args}: expected localized command help")
             for blob, path, prefix, key in [(None, "absent.mttd", "", "trace.open_failed"),
                                            (b"MI", "sample.mttd", "status=incomplete\n", "trace.truncated_header"),
@@ -136,7 +169,12 @@ def main():
                                            (capture([1, 2]) + b"x", "sample.mttd", "status=corrupt\n", "trace.trailing_bytes"),
                                            (bytes(128), "sample.mttd", "status=corrupt\n", "trace.invalid_magic")]:
                 got = cli(["trace", "inspect", path], blob, 1, lang)
-                require(got == prefix + "E_TRACE " + tr[key] + "\n", f"{lang}: incorrect {key} diagnostic")
+                expected = prefix + "E_TRACE " + tr[key] + "\n"
+                require(got == expected, f"{lang}: incorrect {key} diagnostic")
+                failed = subprocess.run([mio, "--lang=" + lang, "trace", "perfetto", path],
+                                        cwd=work, capture_output=True, timeout=15)
+                require(failed.returncode == 1 and not failed.stdout and failed.stderr.decode() == expected,
+                        f"{lang}: incorrect Perfetto {key} diagnostic")
             fields = common(2)
             fields.update(confirmed=0, possible=0, insufficient=0, coverage=tr["trace.coverage"])
             report(cli(["trace", "check", "sample.mttd"], capture([1, 2]), lang=lang), fields)
