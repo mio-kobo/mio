@@ -859,9 +859,10 @@ def darwin_thread_programs(report, cli, work):
              "gc_stress", "gc_lifecycle", "channel_races", "channel_lifecycle", "invalid_handles", "concurrent_join", "creation_limit", "lifecycle_cycles",
              "shutdown_active", "epoch_retention", "heap_invariants", "alloc_lock", "alloc_lock_stress", "alloc_lock_wait"]
     stress = ["basic", "nested", "channel_basic", "channel_close", "channel_forward", "concurrent_join", "epoch_retention", "heap_invariants", "alloc_lock_stress"]
-    darwin_cases = {"channel_exhaustion": b"channel exhaustion: ok\n"}
-    names.extend(("channel_exhaustion", "channel_concurrent_alloc"))
-    stress.append("channel_concurrent_alloc")
+    darwin_cases = {"channel_exhaustion": b"channel exhaustion: ok\n",
+                    "array_bulk_safepoint": b"1230159\n200010000\n"}
+    names.extend(("channel_exhaustion", "channel_concurrent_alloc", "array_bulk_safepoint"))
+    stress.extend(("channel_concurrent_alloc", "array_bulk_safepoint"))
     expected = {**module.PROGRAMS, **darwin_cases}
     Path(work).mkdir(parents=True, exist_ok=True)
     failures, passed = [], []
@@ -1403,7 +1404,7 @@ def darwin_thread_repro(report, cli, work):
 
 def darwin_thread_lockstress(report, cli, work):
     """Closes the gap that --gc-stress compiles the allocation lock out (docs/darwin-thread-heap-exclusion-design.md section 12). Test-only image
-    (MIO_ALLOC_LOCK_STRESS=1 with --observe): the real lock fast path and, on every fourth locked attempt, a forced try-failure that falls back to a
+    (MIO_ALLOC_LOCK_STRESS=1 with --observe): TLAB allocations and locked refills, with a forced try-failure every fourth locked attempt. It falls back to a
     real collection, with in-lock checks (no stopped world, epoch counter unchanged) that abort the image. Runs repeatedly; PASS needs the exact
     output AND counters proving that BOTH the lock path (alloc_lock_fast, alloc_lock_invariant_checked) and collections/fallback (alloc_epoch_path,
     alloc_lock_forced_fail, gc_count) really ran in every run. The `violate` image polls inside the locked region on purpose and must trip the checks
@@ -1429,10 +1430,12 @@ def darwin_thread_lockstress(report, cli, work):
     for repeat in range(6):
         code, out, err, seconds = run_sampled(report, "darwin-thread-lockstress-run-%d" % repeat, [image], timeout=240, sample_after=60)
         c = counters(err or "")
-        need = ("alloc_lock_fast", "alloc_epoch_path", "alloc_lock_forced_fail", "alloc_lock_invariant_checked", "gc_count")
+        need = ("tlab_alloc_fast", "tlab_refill", "alloc_lock_fast", "alloc_epoch_path",
+                "alloc_lock_forced_fail", "alloc_lock_invariant_checked", "gc_count")
         missing = [k for k in need if not c.get(k)]
-        lines.append("run%d exit=%s %.1fs fast=%s epoch_path=%s forced=%s checked=%s gc=%s epochs=%s gave_up=%s" % (
-            repeat, code, seconds or 0, c.get("alloc_lock_fast"), c.get("alloc_epoch_path"), c.get("alloc_lock_forced_fail"),
+        lines.append("run%d exit=%s %.1fs tlab_fast=%s refill=%s fast=%s epoch_path=%s forced=%s checked=%s gc=%s epochs=%s gave_up=%s" % (
+            repeat, code, seconds or 0, c.get("tlab_alloc_fast"), c.get("tlab_refill"),
+            c.get("alloc_lock_fast"), c.get("alloc_epoch_path"), c.get("alloc_lock_forced_fail"),
             c.get("alloc_lock_invariant_checked"), c.get("gc_count"), c.get("epochs_entered"), c.get("alloc_lock_gave_up")))
         if code != 0 or out != expected:
             failures.append("run %d: exit %s stdout %r stderr %s" % (repeat, code, out[:80], brief(err, 120)))
