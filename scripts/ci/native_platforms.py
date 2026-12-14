@@ -685,6 +685,14 @@ def mio_test_protocol(report, cli, work):
                  "" if ok and ok2 else "unexpected result: %s | %s" % (brief(text), brief(out2 + err2)))
 
 
+    command = [sys.executable, ROOT / "tests/testrunner/parallel.py", "--mio", cli, "--bunko-root", ROOT / "bunko"]
+    if platform.system() != "Windows" and not report.exec_prefix:
+        command.append("--require-overlap")
+    code, out, err, seconds = run(report, "mio-test-parallel", command)
+    report.check("mio-test-parallel", "PASS" if code == 0 else "FAIL", "native", brief(err or out),
+                 seconds=round(seconds, 1))
+
+
 def test_packages():
     found = set()
     for top in ("bunko", "selfhost"):
