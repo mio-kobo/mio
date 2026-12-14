@@ -395,23 +395,41 @@ class ChocolateyTests(unittest.TestCase):
         import yaml
         workflow = Path(__file__).resolve().parents[2] / '.github/workflows/distribution-pr.yml'
         step = yaml.safe_load(workflow.read_text())['jobs']['required']['steps'][0]['run']
-        script = step.split("python - <<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+        script = step.split("python3 - <<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
         code = compile(script, 'distribution-required', 'exec')
-        results = {name: dict(result='skipped') for name in ('summary', 'candidates', 'docker-full-offline', 'candidate-linux', 'apt-distributions')}
-        results.update({name: dict(result='success') for name in ('scope', 'packaging-tests', 'wrapper-regression')})
-        def gate(data):
-            with patch.dict('os.environ', RESULTS=json.dumps(data)):
-                exec(code, {})
-        gate(results)
+        skipped = {name: dict(result='skipped') for name in (
+            'candidate-darwin', 'candidate-windows', 'docker-full-offline', 'candidate-linux', 'apt-distributions')}
+        wrapper = dict(skipped, summary=dict(result='success'))
+        wrapper.update({name: dict(result='success') for name in ('packaging-tests', 'wrapper-regression')})
+
+        def gate(data, packaging='true', wrapper_only='false', docs_only='false', scope_result='success'):
+            scope = dict(result=scope_result, outputs=dict(
+                run_packaging=packaging, wrapper_only=wrapper_only, docs_only=docs_only))
+            with tempfile.TemporaryDirectory() as directory:
+                summary = Path(directory) / 'summary.md'
+                with patch.dict('os.environ', RESULTS=json.dumps(dict(data, scope=scope)), GITHUB_STEP_SUMMARY=str(summary)):
+                    exec(code, {})
+                return summary.read_text() if summary.exists() else ''
+
+        gate(wrapper, wrapper_only='true')
         for status in ('failure', 'skipped', 'cancelled', 'NOT_RUN'):
             with self.assertRaises(AssertionError):
-                gate(dict(results, **{'wrapper-regression': dict(result=status)}))
-        native = {name: dict(result='success') for name in results}
+                gate(dict(wrapper, **{'wrapper-regression': dict(result=status)}), wrapper_only='true')
+        native = {name: dict(result='success') for name in wrapper}
         native['wrapper-regression'] = dict(result='skipped')
         gate(native)
         for status in ('failure', 'skipped', 'NOT_RUN'):
             with self.assertRaises(AssertionError):
                 gate(dict(native, summary=dict(result=status)))
+
+        out_of_scope = dict(skipped, summary=dict(result='success'))
+        out_of_scope.update({name: dict(result='skipped') for name in ('packaging-tests', 'wrapper-regression')})
+        self.assertEqual(gate(out_of_scope, packaging='false'), 'SKIPPED (out of scope)\n')
+        self.assertEqual(gate(out_of_scope, packaging='false', docs_only='true'), 'SKIPPED (docs-only)\n')
+        with self.assertRaises(AssertionError):
+            gate(out_of_scope, packaging='false', scope_result='failure')
+        with self.assertRaises(AssertionError):
+            gate(dict(out_of_scope, **{'candidate-windows': dict(result='success')}), packaging='false')
 
 
 if __name__ == '__main__':

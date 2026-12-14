@@ -13,11 +13,30 @@ concurrency:
     ${{ github.event_name == 'pull_request' && format('native-ffi-fixtures-pr-{0}', github.event.pull_request.number) || format('native-ffi-fixtures-dispatch-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      targets: ${{ steps.scope.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/ci/path_scope.py
   darwin-fixtures:
-    name: Mach-O C fixtures (C host)
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.targets || '[]'), 'darwin-arm64')
+    name: Mach-O C fixtures (C host) tests
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -30,3 +49,26 @@ jobs:
             build/native-ffi-darwin/report.json
             build/native-ffi-darwin/*.log
             build/native-ffi-darwin/*.json
+  gate:
+    name: Mach-O C fixtures (C host)
+    if: always()
+    needs: [scope, darwin-fixtures]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          TEST_RESULT: ${{ needs.darwin-fixtures.result }}
+          EXPECTED: ${{ contains(fromJSON(needs.scope.outputs.targets || '[]'), 'darwin-arm64') }}
+          DOCS_ONLY: ${{ needs.scope.outputs.docs_only }}
+        run: |
+          set -eu
+          test "$SCOPE_RESULT" = success
+          if [ "$EXPECTED" = true ]; then
+            test "$TEST_RESULT" = success
+          else
+            test "$TEST_RESULT" = skipped
+            reason="out of scope"
+            if [ "$DOCS_ONLY" = true ]; then reason="docs-only"; fi
+            echo "SKIPPED ($reason)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

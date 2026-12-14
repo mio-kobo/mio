@@ -49,21 +49,25 @@ class WorkflowYamlTests(unittest.TestCase):
             'QUALIFY_WINDOWS_ARM64': '${{ needs.qualify-windows-arm64.result }}',
         })
 
-    def test_secondary_chains_have_explicit_smoke_and_release_routes(self):
+    def test_secondary_chains_have_scoped_full_and_release_routes(self):
         native = load('native.yml')['jobs']
         full = load('ci-full.yml')
         release = load('distribution-pr.yml')['jobs']
         self.assertIn('schedule', triggers(full))
-        self.assertIn("'pull_request' && github.event_name != 'merge_group'", full['jobs']['native']['if'])
+        self.assertNotIn('pull_request', triggers(full))
+        self.assertEqual(triggers(full)['schedule'], [{'cron': '19 19 * * 0'}])
+        self.assertEqual(full['jobs']['native']['if'], "github.event_name != 'merge_group'")
+        self.assertEqual(triggers(load('native.yml'))['workflow_dispatch']['inputs']['comprehensive']['type'], 'boolean')
         self.assertTrue(full['jobs']['native']['with']['comprehensive'])
-        self.assertEqual(native['linux']['needs'], 'bootstrap')
-        self.assertEqual(native['follower']['needs'], 'bootstrap')
+        self.assertEqual(native['linux']['needs'], ['scope', 'bootstrap'])
+        self.assertEqual(native['follower']['needs'], ['scope', 'bootstrap'])
         for target in ('linux-arm64', 'darwin-amd64', 'windows-arm64'):
             with self.subTest(target=target):
                 secondary = native[target]
                 qualifier = release['qualify-' + target]
                 self.assertEqual(secondary['uses'], qualifier['uses'])
-                self.assertIn('smoke', secondary['with'])
+                self.assertNotIn('smoke', secondary['with'])
+                self.assertIn(target, secondary['if'])
                 self.assertNotIn('smoke', qualifier['with'])
                 self.assertTrue(qualifier['with']['run_examples'])
                 self.assertIn('qualify-' + target, release['summary']['needs'])
