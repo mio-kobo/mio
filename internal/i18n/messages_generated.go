@@ -140,6 +140,7 @@ const KeyTestSummary Key = "test.summary"
 const KeyTraceCloseFailed Key = "trace.close_failed"
 const KeyTraceCommandHelp Key = "trace.command_help"
 const KeyTraceCoverage Key = "trace.coverage"
+const KeyTraceInitFailed Key = "trace.init_failed"
 const KeyTraceInvalidHeader Key = "trace.invalid_header"
 const KeyTraceInvalidMagic Key = "trace.invalid_magic"
 const KeyTraceOpenFailed Key = "trace.open_failed"
@@ -149,6 +150,7 @@ const KeyTraceReadRecords Key = "trace.read_records"
 const KeyTraceTrailingBytes Key = "trace.trailing_bytes"
 const KeyTraceTruncatedHeader Key = "trace.truncated_header"
 const KeyTraceUnknownVersion Key = "trace.unknown_version"
+const KeyTraceUnsupportedCAbi Key = "trace.unsupported_c_abi"
 
 var messages = map[Language]map[Key]string{
 	Language("ar-SA"): {
@@ -289,6 +291,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "تعذّر إغلاق ملف التتبّع",
 		KeyTraceCommandHelp:       "افحص تسجيل تشغيل أصلي.",
 		KeyTraceCoverage:          "مراحل جمع القمامة، أزواج نقاط الأمان، الحقب الموقوفة، مناطق الحجب، قفل تخصيص الذاكرة، أعمار مسارات التنفيذ",
+		KeyTraceInitFailed:        "تعذّرت تهيئة التسجيل (يلزم ملف محلي جديد وذاكرة مثبّتة)",
 		KeyTraceInvalidHeader:     "ترويسة ملف التتبّع غير صالحة",
 		KeyTraceInvalidMagic:      "بصمة ملف التتبّع غير صالحة",
 		KeyTraceOpenFailed:        "تعذّر فتح ملف التتبّع",
@@ -298,6 +301,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "بايتات زائدة غير متوقعة في نهاية الملف",
 		KeyTraceTruncatedHeader:   "ترويسة ملف التتبّع مبتورة",
 		KeyTraceUnknownVersion:    "إصدار تنسيق التتبّع غير مدعوم",
+		KeyTraceUnsupportedCAbi:   "لا يُدعم تسجيل البرامج التي تستخدم ABI للغة C",
 	},
 	Language("bn-BD"): {
 		KeyBunkoDependency:        "নির্ভরতা লোড করা যায়নি: {0}",
@@ -437,6 +441,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "ট্রেস ফাইল বন্ধ করা যায়নি",
 		KeyTraceCommandHelp:       "নেটিভ প্রোগ্রাম চলার সময়ের রেকর্ড পরিদর্শন করুন।",
 		KeyTraceCoverage:          "GC পর্যায়, নিরাপদ বিন্দুর জোড়া, স্থগিত পর্ব, ব্লকিং অঞ্চল, বরাদ্দের লক, থ্রেডের জীবনচক্র",
+		KeyTraceInitFailed:        "রেকর্ডিং শুরু করা যায়নি (নতুন স্থানীয় ফাইল ও লক করা মেমরি প্রয়োজন)",
 		KeyTraceInvalidHeader:     "ট্রেসের হেডার বৈধ নয়",
 		KeyTraceInvalidMagic:      "ট্রেসের স্বাক্ষর বৈধ নয়",
 		KeyTraceOpenFailed:        "ট্রেস ফাইল খোলা যায়নি",
@@ -446,6 +451,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "ফাইলের শেষে অপ্রত্যাশিত বাইট আছে",
 		KeyTraceTruncatedHeader:   "ট্রেসের হেডার অসম্পূর্ণ",
 		KeyTraceUnknownVersion:    "ট্রেস ফরম্যাটের এই সংস্করণ সমর্থিত নয়",
+		KeyTraceUnsupportedCAbi:   "C ABI ব্যবহারকারী প্রোগ্রাম রেকর্ড করার সুবিধা নেই",
 	},
 	Language("cs-CZ"): {
 		KeyBunkoDependency:        "nelze načíst závislost: {0}",
@@ -585,6 +591,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "Nelze zavřít soubor trasování",
 		KeyTraceCommandHelp:       "Prohlédnout záznam běhu nativní aplikace.",
 		KeyTraceCoverage:          "fáze GC, páry bezpečných bodů, epochy zastavení, blokující úseky, zámek alokace, životní cykly vláken",
+		KeyTraceInitFailed:        "Nelze inicializovat záznam (je potřeba nový místní soubor a uzamčená paměť)",
 		KeyTraceInvalidHeader:     "Neplatná hlavička trasování",
 		KeyTraceInvalidMagic:      "Neplatná signatura trasování",
 		KeyTraceOpenFailed:        "Nelze otevřít soubor trasování",
@@ -594,6 +601,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "Neočekávané bajty na konci souboru",
 		KeyTraceTruncatedHeader:   "Neúplná hlavička trasování",
 		KeyTraceUnknownVersion:    "Nepodporovaná verze formátu trasování",
+		KeyTraceUnsupportedCAbi:   "Záznam programů používajících ABI jazyka C není podporován",
 	},
 	Language("da-DK"): {
 		KeyBunkoDependency:        "kan ikke indlæse afhængighed: {0}",
@@ -733,6 +741,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "Sporingsfilen kunne ikke lukkes",
 		KeyTraceCommandHelp:       "Undersøg en optagelse af et indbygget programs kørsel.",
 		KeyTraceCoverage:          "GC-faser, par af sikkerhedspunkter, stoppede epoker, blokerende områder, allokeringslås, trådenes livscyklus",
+		KeyTraceInitFailed:        "Optagelsen kunne ikke startes (kræver en ny lokal fil og låst hukommelse)",
 		KeyTraceInvalidHeader:     "Ugyldig header i sporingsfilen",
 		KeyTraceInvalidMagic:      "Sporingsfilens signatur er ugyldig",
 		KeyTraceOpenFailed:        "Sporingsfilen kunne ikke åbnes",
@@ -742,6 +751,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "Uventede byte i slutningen af filen",
 		KeyTraceTruncatedHeader:   "Afkortet header i sporingsfilen",
 		KeyTraceUnknownVersion:    "Sporingsformatets version understøttes ikke",
+		KeyTraceUnsupportedCAbi:   "Optagelse af programmer, der bruger C-ABI, understøttes ikke",
 	},
 	Language("de-DE"): {
 		KeyBunkoDependency:        "Abhängigkeit konnte nicht geladen werden: {0}",
@@ -881,6 +891,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "Trace-Datei kann nicht geschlossen werden",
 		KeyTraceCommandHelp:       "Eine Laufzeitaufzeichnung eines nativen Programms untersuchen.",
 		KeyTraceCoverage:          "GC-Phasen, Safepoint-Paare, angehaltene Epochen, Blockierungsbereiche, Allokatorsperre, Thread-Lebensdauer",
+		KeyTraceInitFailed:        "Aufzeichnung kann nicht initialisiert werden (neue lokale Datei und gesperrter Speicher erforderlich)",
 		KeyTraceInvalidHeader:     "Ungültiger Trace-Dateikopf",
 		KeyTraceInvalidMagic:      "Ungültige Trace-Dateikennung",
 		KeyTraceOpenFailed:        "Trace-Datei kann nicht geöffnet werden",
@@ -890,6 +901,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "Unerwartete Bytes am Dateiende",
 		KeyTraceTruncatedHeader:   "Trace-Dateikopf ist abgeschnitten",
 		KeyTraceUnknownVersion:    "Nicht unterstützte Trace-Formatversion",
+		KeyTraceUnsupportedCAbi:   "Programme mit C-ABI können nicht aufgezeichnet werden",
 	},
 	Language("el-GR"): {
 		KeyBunkoDependency:        "αδυναμία φόρτωσης εξάρτησης: {0}",
@@ -1029,6 +1041,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "Αδύνατο το κλείσιμο του αρχείου ίχνους",
 		KeyTraceCommandHelp:       "Εξετάστε μια καταγραφή εκτέλεσης εγγενούς προγράμματος.",
 		KeyTraceCoverage:          "φάσεις GC, ζεύγη ασφαλών σημείων, εποχές παύσης, περιοχές αναμονής, κλείδωμα εκχώρησης μνήμης, κύκλοι ζωής νημάτων",
+		KeyTraceInitFailed:        "Αδύνατη η αρχικοποίηση της καταγραφής (απαιτούνται νέο τοπικό αρχείο και δεσμευμένη μνήμη)",
 		KeyTraceInvalidHeader:     "Μη έγκυρη κεφαλίδα ίχνους",
 		KeyTraceInvalidMagic:      "Μη έγκυρη υπογραφή ίχνους",
 		KeyTraceOpenFailed:        "Αδύνατο το άνοιγμα του αρχείου ίχνους",
@@ -1038,6 +1051,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "Μη αναμενόμενα byte στο τέλος του αρχείου",
 		KeyTraceTruncatedHeader:   "Περικομμένη κεφαλίδα ίχνους",
 		KeyTraceUnknownVersion:    "Μη υποστηριζόμενη έκδοση της μορφής ίχνους",
+		KeyTraceUnsupportedCAbi:   "Δεν υποστηρίζεται η καταγραφή προγραμμάτων που χρησιμοποιούν το ABI της C",
 	},
 	Language("en-GB"): {
 		KeyBunkoDependency:        "could not load dependency: {0}",
@@ -1177,6 +1191,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "cannot close trace",
 		KeyTraceCommandHelp:       "Inspect a native runtime flight recording.",
 		KeyTraceCoverage:          "GC phases, safepoint pairs, stopped epochs, blocking regions, allocation lock, thread lifetimes",
+		KeyTraceInitFailed:        "cannot initialise recording (requires a new local file and wired memory)",
 		KeyTraceInvalidHeader:     "invalid trace header",
 		KeyTraceInvalidMagic:      "invalid trace magic",
 		KeyTraceOpenFailed:        "cannot open trace",
@@ -1186,6 +1201,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "unexpected trailing bytes",
 		KeyTraceTruncatedHeader:   "truncated trace header",
 		KeyTraceUnknownVersion:    "unsupported trace version",
+		KeyTraceUnsupportedCAbi:   "recording C ABI programs is unsupported",
 	},
 	Language("en-US"): {
 		KeyBunkoDependency:        "could not load dependency: {0}",
@@ -1325,6 +1341,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "cannot close trace",
 		KeyTraceCommandHelp:       "Inspect a native runtime flight recording.",
 		KeyTraceCoverage:          "GC phases, safepoint pairs, stopped epochs, blocking regions, allocation lock, thread lifetimes",
+		KeyTraceInitFailed:        "cannot initialize recording (requires a new local file and wired memory)",
 		KeyTraceInvalidHeader:     "invalid trace header",
 		KeyTraceInvalidMagic:      "invalid trace magic",
 		KeyTraceOpenFailed:        "cannot open trace",
@@ -1334,6 +1351,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "unexpected trailing bytes",
 		KeyTraceTruncatedHeader:   "truncated trace header",
 		KeyTraceUnknownVersion:    "unsupported trace version",
+		KeyTraceUnsupportedCAbi:   "recording C ABI programs is unsupported",
 	},
 	Language("es-ES"): {
 		KeyBunkoDependency:        "no se pudo cargar la dependencia: {0}",
@@ -1473,6 +1491,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "no se puede cerrar la traza",
 		KeyTraceCommandHelp:       "Inspeccionar un registro del entorno de ejecución nativo.",
 		KeyTraceCoverage:          "fases del GC, pares de puntos seguros, épocas detenidas, regiones de bloqueo, cerrojo de asignación, ciclo de vida de los hilos",
+		KeyTraceInitFailed:        "no se puede iniciar la grabación (requiere un archivo local nuevo y memoria fijada)",
 		KeyTraceInvalidHeader:     "cabecera de traza no válida",
 		KeyTraceInvalidMagic:      "firma de traza no válida",
 		KeyTraceOpenFailed:        "no se puede abrir la traza",
@@ -1482,6 +1501,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "bytes inesperados al final del archivo",
 		KeyTraceTruncatedHeader:   "cabecera de traza truncada",
 		KeyTraceUnknownVersion:    "versión del formato de traza no compatible",
+		KeyTraceUnsupportedCAbi:   "no se admite la grabación de programas que usan la ABI de C",
 	},
 	Language("es-MX"): {
 		KeyBunkoDependency:        "no se pudo cargar la dependencia: {0}",
@@ -1621,6 +1641,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "no se puede cerrar la traza",
 		KeyTraceCommandHelp:       "Inspeccionar un registro del entorno de ejecución nativo.",
 		KeyTraceCoverage:          "fases del GC, pares de puntos seguros, épocas detenidas, regiones de bloqueo, candado de asignación, ciclo de vida de los hilos",
+		KeyTraceInitFailed:        "no se puede iniciar la grabación (se requiere un archivo local nuevo y memoria fijada)",
 		KeyTraceInvalidHeader:     "encabezado de traza inválido",
 		KeyTraceInvalidMagic:      "firma de traza inválida",
 		KeyTraceOpenFailed:        "no se puede abrir la traza",
@@ -1630,6 +1651,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "bytes inesperados al final del archivo",
 		KeyTraceTruncatedHeader:   "encabezado de traza truncado",
 		KeyTraceUnknownVersion:    "versión del formato de traza no compatible",
+		KeyTraceUnsupportedCAbi:   "no se admite grabar programas que usan la ABI de C",
 	},
 	Language("fa-IR"): {
 		KeyBunkoDependency:        "بارگیری وابستگی ممکن نبود: {0}",
@@ -1769,6 +1791,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "بستن فایل ردگیری ممکن نیست",
 		KeyTraceCommandHelp:       "یک ثبت زمان اجرای بومی را بررسی کنید.",
 		KeyTraceCoverage:          "مراحل جمع‌آوری زباله، جفت‌های نقطهٔ امن، دوره‌های توقف، نواحی مسدودکننده، قفل تخصیص، طول عمر رشته‌ها",
+		KeyTraceInitFailed:        "راه‌اندازی ثبت ممکن نیست (فایل محلی تازه و حافظهٔ قفل‌شده لازم است)",
 		KeyTraceInvalidHeader:     "سرآیند فایل ردگیری نامعتبر است",
 		KeyTraceInvalidMagic:      "امضای فایل ردگیری نامعتبر است",
 		KeyTraceOpenFailed:        "باز کردن فایل ردگیری ممکن نیست",
@@ -1778,6 +1801,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "بایت‌های غیرمنتظره در انتهای فایل",
 		KeyTraceTruncatedHeader:   "سرآیند فایل ردگیری ناقص است",
 		KeyTraceUnknownVersion:    "نسخهٔ قالب ردگیری پشتیبانی نمی‌شود",
+		KeyTraceUnsupportedCAbi:   "ثبت برنامه‌هایی که از ABI زبان C استفاده می‌کنند پشتیبانی نمی‌شود",
 	},
 	Language("fi-FI"): {
 		KeyBunkoDependency:        "riippuvuutta ei voitu ladata: {0}",
@@ -1917,6 +1941,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "Jäljitystiedostoa ei voi sulkea",
 		KeyTraceCommandHelp:       "Tutki natiivin suoritusympäristön tallennetta.",
 		KeyTraceCoverage:          "GC-vaiheet, turvapisteparit, pysäytetyt epookit, estävät alueet, varauslukko, säikeiden elinkaaret",
+		KeyTraceInitFailed:        "Tallennusta ei voi alustaa (tarvitaan uusi paikallinen tiedosto ja lukittua muistia)",
 		KeyTraceInvalidHeader:     "Virheellinen jäljitystiedoston otsake",
 		KeyTraceInvalidMagic:      "Virheellinen jäljitystiedoston tunniste",
 		KeyTraceOpenFailed:        "Jäljitystiedostoa ei voi avata",
@@ -1926,6 +1951,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "Tiedoston lopussa on odottamattomia tavuja",
 		KeyTraceTruncatedHeader:   "Jäljitystiedoston otsake on katkennut",
 		KeyTraceUnknownVersion:    "Jäljitysmuodon versiota ei tueta",
+		KeyTraceUnsupportedCAbi:   "C-ABI:a käyttävien ohjelmien tallennusta ei tueta",
 	},
 	Language("fil-PH"): {
 		KeyBunkoDependency:        "hindi ma-load ang dependency: {0}",
@@ -2065,6 +2091,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "hindi maisara ang trace file",
 		KeyTraceCommandHelp:       "Siyasatin ang rekord ng pagpapatakbo ng native na programa.",
 		KeyTraceCoverage:          "mga yugto ng GC, mga pares ng ligtas na punto, mga epoch ng paghinto, mga bahaging nagba-block, lock ng alokasyon, mga siklo ng buhay ng thread",
+		KeyTraceInitFailed:        "hindi masimulan ang pagrekord (kailangan ang bagong lokal na file at naka-lock na memory)",
 		KeyTraceInvalidHeader:     "hindi wasto ang header ng trace file",
 		KeyTraceInvalidMagic:      "hindi wasto ang lagda ng trace file",
 		KeyTraceOpenFailed:        "hindi mabuksan ang trace file",
@@ -2074,6 +2101,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "may di-inaasahang mga byte sa dulo ng file",
 		KeyTraceTruncatedHeader:   "putol ang header ng trace file",
 		KeyTraceUnknownVersion:    "hindi suportado ang bersyon ng format ng trace",
+		KeyTraceUnsupportedCAbi:   "hindi suportado ang pagrekord sa mga programang gumagamit ng C ABI",
 	},
 	Language("fr-FR"): {
 		KeyBunkoDependency:        "impossible de charger la dépendance : {0}",
@@ -2213,6 +2241,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "impossible de fermer la trace",
 		KeyTraceCommandHelp:       "Examiner un enregistrement du runtime natif.",
 		KeyTraceCoverage:          "phases du GC, paires de points sûrs, époques à l’arrêt, régions bloquantes, verrou d’allocation, durée de vie des threads",
+		KeyTraceInitFailed:        "impossible d’initialiser l’enregistrement (nouveau fichier local et mémoire verrouillée requis)",
 		KeyTraceInvalidHeader:     "en-tête de trace non valide",
 		KeyTraceInvalidMagic:      "signature de trace non valide",
 		KeyTraceOpenFailed:        "impossible d’ouvrir la trace",
@@ -2222,6 +2251,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "octets inattendus en fin de fichier",
 		KeyTraceTruncatedHeader:   "en-tête de trace tronqué",
 		KeyTraceUnknownVersion:    "version du format de trace non prise en charge",
+		KeyTraceUnsupportedCAbi:   "l’enregistrement des programmes utilisant l’ABI C n’est pas pris en charge",
 	},
 	Language("he-IL"): {
 		KeyBunkoDependency:        "לא ניתן לטעון את התלות: {0}",
@@ -2361,6 +2391,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "לא ניתן לסגור את קובץ המעקב",
 		KeyTraceCommandHelp:       "בדיקת הקלטה מסביבת הריצה הטבעית.",
 		KeyTraceCoverage:          "שלבי איסוף אשפה, זוגות של נקודות בטוחות, תקופות עצירה, קטעים חוסמים, נעילת הקצאה, מחזורי חיים של תהליכונים",
+		KeyTraceInitFailed:        "לא ניתן לאתחל את ההקלטה (נדרשים קובץ מקומי חדש וזיכרון נעול)",
 		KeyTraceInvalidHeader:     "כותרת קובץ המעקב אינה תקינה",
 		KeyTraceInvalidMagic:      "חתימת קובץ המעקב אינה תקינה",
 		KeyTraceOpenFailed:        "לא ניתן לפתוח את קובץ המעקב",
@@ -2370,6 +2401,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "בתים מיותרים בסוף הקובץ",
 		KeyTraceTruncatedHeader:   "כותרת קובץ המעקב קטועה",
 		KeyTraceUnknownVersion:    "גרסת פורמט המעקב אינה נתמכת",
+		KeyTraceUnsupportedCAbi:   "אין תמיכה בהקלטת תוכניות שמשתמשות ב־ABI של C",
 	},
 	Language("hi-IN"): {
 		KeyBunkoDependency:        "निर्भरता लोड नहीं हो सकी: {0}",
@@ -2509,6 +2541,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "ट्रेस फ़ाइल बंद नहीं की जा सकी",
 		KeyTraceCommandHelp:       "मूल प्रोग्राम के रनटाइम की रिकॉर्डिंग की जाँच करें।",
 		KeyTraceCoverage:          "GC चरण, सुरक्षित बिंदुओं के जोड़े, रुके हुए कालखंड, ब्लॉक करने वाले क्षेत्र, आवंटन लॉक, थ्रेड जीवनचक्र",
+		KeyTraceInitFailed:        "रिकॉर्डिंग शुरू नहीं हो सकी (नई स्थानीय फ़ाइल और लॉक की गई मेमोरी चाहिए)",
 		KeyTraceInvalidHeader:     "ट्रेस का हेडर अमान्य है",
 		KeyTraceInvalidMagic:      "ट्रेस फ़ाइल की पहचान अमान्य है",
 		KeyTraceOpenFailed:        "ट्रेस फ़ाइल नहीं खोली जा सकी",
@@ -2518,6 +2551,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "फ़ाइल के अंत में अनपेक्षित बाइट हैं",
 		KeyTraceTruncatedHeader:   "ट्रेस का हेडर अधूरा है",
 		KeyTraceUnknownVersion:    "ट्रेस प्रारूप का यह संस्करण समर्थित नहीं है",
+		KeyTraceUnsupportedCAbi:   "C ABI का उपयोग करने वाले प्रोग्राम की रिकॉर्डिंग समर्थित नहीं है",
 	},
 	Language("hu-HU"): {
 		KeyBunkoDependency:        "nem tölthető be a függőség: {0}",
@@ -2657,6 +2691,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "A nyomkövetési fájl nem zárható be",
 		KeyTraceCommandHelp:       "Vizsgáljon meg egy natív futásidejű felvételt.",
 		KeyTraceCoverage:          "GC-fázisok, biztonságos pontok párjai, megállított korszakok, blokkoló régiók, memóriafoglalási zár, szálak életciklusa",
+		KeyTraceInitFailed:        "A rögzítés nem indítható el (új helyi fájl és zárolt memória szükséges)",
 		KeyTraceInvalidHeader:     "Érvénytelen nyomkövetési fejléc",
 		KeyTraceInvalidMagic:      "Érvénytelen nyomkövetési aláírás",
 		KeyTraceOpenFailed:        "A nyomkövetési fájl nem nyitható meg",
@@ -2666,6 +2701,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "Váratlan bájtok a fájl végén",
 		KeyTraceTruncatedHeader:   "Csonka nyomkövetési fejléc",
 		KeyTraceUnknownVersion:    "A nyomkövetési formátum verziója nem támogatott",
+		KeyTraceUnsupportedCAbi:   "A C ABI-t használó programok rögzítése nem támogatott",
 	},
 	Language("id-ID"): {
 		KeyBunkoDependency:        "dependensi tidak dapat dimuat: {0}",
@@ -2805,6 +2841,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "berkas jejak tidak dapat ditutup",
 		KeyTraceCommandHelp:       "Periksa rekaman eksekusi program natif.",
 		KeyTraceCoverage:          "fase GC, pasangan titik aman, epok penghentian, bagian yang memblokir, kunci alokasi, siklus hidup utas",
+		KeyTraceInitFailed:        "perekaman tidak dapat dimulai (memerlukan berkas lokal baru dan memori terkunci)",
 		KeyTraceInvalidHeader:     "tajuk berkas jejak tidak valid",
 		KeyTraceInvalidMagic:      "tanda pengenal jejak tidak valid",
 		KeyTraceOpenFailed:        "berkas jejak tidak dapat dibuka",
@@ -2814,6 +2851,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "ada bita yang tidak terduga di akhir berkas",
 		KeyTraceTruncatedHeader:   "tajuk berkas jejak terpotong",
 		KeyTraceUnknownVersion:    "versi format jejak tidak didukung",
+		KeyTraceUnsupportedCAbi:   "perekaman program yang memakai ABI C tidak didukung",
 	},
 	Language("it-IT"): {
 		KeyBunkoDependency:        "impossibile caricare la dipendenza: {0}",
@@ -2953,6 +2991,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "impossibile chiudere la traccia",
 		KeyTraceCommandHelp:       "Esamina una registrazione del runtime nativo.",
 		KeyTraceCoverage:          "fasi del GC, coppie di punti sicuri, epoche di arresto, regioni bloccanti, blocco di allocazione, durata dei thread",
+		KeyTraceInitFailed:        "impossibile inizializzare la registrazione (servono un nuovo file locale e memoria bloccata)",
 		KeyTraceInvalidHeader:     "intestazione della traccia non valida",
 		KeyTraceInvalidMagic:      "firma della traccia non valida",
 		KeyTraceOpenFailed:        "impossibile aprire la traccia",
@@ -2962,6 +3001,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "byte inattesi alla fine del file",
 		KeyTraceTruncatedHeader:   "intestazione della traccia troncata",
 		KeyTraceUnknownVersion:    "versione del formato della traccia non supportata",
+		KeyTraceUnsupportedCAbi:   "la registrazione dei programmi che usano l’ABI C non è supportata",
 	},
 	Language("ja-JP"): {
 		KeyBunkoDependency:        "依存関係を読み込めません: {0}",
@@ -3101,6 +3141,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "トレースを閉じられません",
 		KeyTraceCommandHelp:       "ネイティブランタイムのフライト記録を調べる。",
 		KeyTraceCoverage:          "GC フェーズ、セーフポイントの開始と終了、停止エポック、ブロッキング区間、割り当てロック、スレッドの寿命",
+		KeyTraceInitFailed:        "記録を初期化できません（新しいローカルファイルとロック済みメモリが必要です）",
 		KeyTraceInvalidHeader:     "トレースのヘッダーが正しくありません",
 		KeyTraceInvalidMagic:      "トレースのマジック番号が正しくありません",
 		KeyTraceOpenFailed:        "トレースを開けません",
@@ -3110,6 +3151,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "末尾に余分なバイトがあります",
 		KeyTraceTruncatedHeader:   "トレースのヘッダーが途中で切れています",
 		KeyTraceUnknownVersion:    "未対応のトレース形式のバージョンです",
+		KeyTraceUnsupportedCAbi:   "C ABI を使うプログラムの記録には対応していません",
 	},
 	Language("ko-KR"): {
 		KeyBunkoDependency:        "의존성을 불러올 수 없습니다: {0}",
@@ -3249,6 +3291,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "추적 파일을 닫을 수 없습니다",
 		KeyTraceCommandHelp:       "네이티브 런타임의 실행 기록을 검사합니다.",
 		KeyTraceCoverage:          "GC 단계, 세이프포인트 쌍, 중지된 에포크, 블로킹 구간, 할당 잠금, 스레드 수명",
+		KeyTraceInitFailed:        "기록을 초기화할 수 없습니다(새 로컬 파일과 잠긴 메모리가 필요함)",
 		KeyTraceInvalidHeader:     "추적 헤더가 잘못되었습니다",
 		KeyTraceInvalidMagic:      "추적 파일의 매직 값이 잘못되었습니다",
 		KeyTraceOpenFailed:        "추적 파일을 열 수 없습니다",
@@ -3258,6 +3301,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "파일 끝에 불필요한 바이트가 있습니다",
 		KeyTraceTruncatedHeader:   "추적 헤더가 잘렸습니다",
 		KeyTraceUnknownVersion:    "지원하지 않는 추적 형식 버전입니다",
+		KeyTraceUnsupportedCAbi:   "C ABI를 사용하는 프로그램의 기록은 지원하지 않습니다",
 	},
 	Language("ms-MY"): {
 		KeyBunkoDependency:        "kebergantungan tidak dapat dimuatkan: {0}",
@@ -3397,6 +3441,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "fail surih tidak dapat ditutup",
 		KeyTraceCommandHelp:       "Periksa rakaman pelaksanaan program natif.",
 		KeyTraceCoverage:          "fasa GC, pasangan titik selamat, epok hentian, kawasan penyekatan, kunci peruntukan, kitar hayat bebenang",
+		KeyTraceInitFailed:        "rakaman tidak dapat dimulakan (memerlukan fail setempat baharu dan memori terkunci)",
 		KeyTraceInvalidHeader:     "pengepala fail surih tidak sah",
 		KeyTraceInvalidMagic:      "tandatangan surih tidak sah",
 		KeyTraceOpenFailed:        "fail surih tidak dapat dibuka",
@@ -3406,6 +3451,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "terdapat bait yang tidak dijangka di penghujung fail",
 		KeyTraceTruncatedHeader:   "pengepala fail surih terpotong",
 		KeyTraceUnknownVersion:    "versi format surih tidak disokong",
+		KeyTraceUnsupportedCAbi:   "rakaman program yang menggunakan ABI C tidak disokong",
 	},
 	Language("nb-NO"): {
 		KeyBunkoDependency:        "kan ikke laste avhengigheten: {0}",
@@ -3545,6 +3591,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "Kan ikke lukke sporingsfilen",
 		KeyTraceCommandHelp:       "Undersøk et opptak av en innebygd programkjøring.",
 		KeyTraceCoverage:          "GC-faser, par av sikre punkter, stoppede epoker, blokkerende områder, allokeringslås, trådenes livssyklus",
+		KeyTraceInitFailed:        "Kan ikke starte opptaket (krever en ny lokal fil og låst minne)",
 		KeyTraceInvalidHeader:     "Ugyldig filhode i sporingsfilen",
 		KeyTraceInvalidMagic:      "Ugyldig signatur i sporingsfilen",
 		KeyTraceOpenFailed:        "Kan ikke åpne sporingsfilen",
@@ -3554,6 +3601,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "Uventede byte på slutten av filen",
 		KeyTraceTruncatedHeader:   "Avkortet filhode i sporingsfilen",
 		KeyTraceUnknownVersion:    "Versjonen av sporingsformatet støttes ikke",
+		KeyTraceUnsupportedCAbi:   "Opptak av programmer som bruker C-ABI støttes ikke",
 	},
 	Language("nl-NL"): {
 		KeyBunkoDependency:        "kan de afhankelijkheid niet laden: {0}",
@@ -3693,6 +3741,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "Het tracebestand kan niet worden gesloten",
 		KeyTraceCommandHelp:       "Inspecteer een opname van de native uitvoering.",
 		KeyTraceCoverage:          "GC-fasen, paren van veilige punten, gestopte tijdvakken, blokkerende regio’s, toewijzingsslot, levenscycli van threads",
+		KeyTraceInitFailed:        "De opname kan niet worden gestart (een nieuw lokaal bestand en vergrendeld geheugen zijn vereist)",
 		KeyTraceInvalidHeader:     "Ongeldige tracekop",
 		KeyTraceInvalidMagic:      "Ongeldige tracehandtekening",
 		KeyTraceOpenFailed:        "Het tracebestand kan niet worden geopend",
@@ -3702,6 +3751,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "Onverwachte bytes aan het einde van het bestand",
 		KeyTraceTruncatedHeader:   "Afgeknotte tracekop",
 		KeyTraceUnknownVersion:    "De versie van de trace-indeling wordt niet ondersteund",
+		KeyTraceUnsupportedCAbi:   "Opname van programma’s die de C-ABI gebruiken wordt niet ondersteund",
 	},
 	Language("pl-PL"): {
 		KeyBunkoDependency:        "nie można wczytać zależności: {0}",
@@ -3841,6 +3891,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "Nie można zamknąć pliku śladu",
 		KeyTraceCommandHelp:       "Sprawdź zapis wykonania programu natywnego.",
 		KeyTraceCoverage:          "fazy GC, pary punktów bezpiecznych, epoki zatrzymania, obszary blokujące, blokada alokacji, cykle życia wątków",
+		KeyTraceInitFailed:        "Nie można rozpocząć rejestrowania (wymagany jest nowy plik lokalny i zablokowana pamięć)",
 		KeyTraceInvalidHeader:     "Nieprawidłowy nagłówek śladu",
 		KeyTraceInvalidMagic:      "Nieprawidłowa sygnatura śladu",
 		KeyTraceOpenFailed:        "Nie można otworzyć pliku śladu",
@@ -3850,6 +3901,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "Nieoczekiwane bajty na końcu pliku",
 		KeyTraceTruncatedHeader:   "Nagłówek śladu jest ucięty",
 		KeyTraceUnknownVersion:    "Nieobsługiwana wersja formatu śladu",
+		KeyTraceUnsupportedCAbi:   "Rejestrowanie programów używających ABI języka C nie jest obsługiwane",
 	},
 	Language("pt-BR"): {
 		KeyBunkoDependency:        "não foi possível carregar a dependência: {0}",
@@ -3989,6 +4041,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "não foi possível fechar o rastreamento",
 		KeyTraceCommandHelp:       "Inspecione um registro da execução nativa.",
 		KeyTraceCoverage:          "fases do GC, pares de pontos seguros, épocas de parada, regiões de bloqueio, trava de alocação, ciclo de vida das threads",
+		KeyTraceInitFailed:        "não foi possível iniciar a gravação (requer um novo arquivo local e memória fixada)",
 		KeyTraceInvalidHeader:     "cabeçalho do rastreamento inválido",
 		KeyTraceInvalidMagic:      "assinatura do rastreamento inválida",
 		KeyTraceOpenFailed:        "não foi possível abrir o rastreamento",
@@ -3998,6 +4051,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "bytes inesperados no final do arquivo",
 		KeyTraceTruncatedHeader:   "cabeçalho do rastreamento truncado",
 		KeyTraceUnknownVersion:    "versão do formato de rastreamento incompatível",
+		KeyTraceUnsupportedCAbi:   "não há suporte à gravação de programas que usam a ABI de C",
 	},
 	Language("pt-PT"): {
 		KeyBunkoDependency:        "não foi possível carregar a dependência: {0}",
@@ -4137,6 +4191,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "não foi possível fechar o rastreio",
 		KeyTraceCommandHelp:       "Inspecionar um registo da execução nativa.",
 		KeyTraceCoverage:          "fases do GC, pares de pontos seguros, épocas de paragem, regiões de bloqueio, bloqueio de alocação, ciclos de vida das threads",
+		KeyTraceInitFailed:        "não foi possível iniciar a gravação (é necessário um novo ficheiro local e memória fixada)",
 		KeyTraceInvalidHeader:     "cabeçalho do rastreio inválido",
 		KeyTraceInvalidMagic:      "assinatura do rastreio inválida",
 		KeyTraceOpenFailed:        "não foi possível abrir o rastreio",
@@ -4146,6 +4201,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "bytes inesperados no fim do ficheiro",
 		KeyTraceTruncatedHeader:   "cabeçalho do rastreio truncado",
 		KeyTraceUnknownVersion:    "versão do formato de rastreio incompatível",
+		KeyTraceUnsupportedCAbi:   "não é possível gravar programas que usam a ABI de C",
 	},
 	Language("ro-RO"): {
 		KeyBunkoDependency:        "dependența nu poate fi încărcată: {0}",
@@ -4285,6 +4341,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "Fișierul de trasare nu poate fi închis",
 		KeyTraceCommandHelp:       "Inspectați o înregistrare a execuției native.",
 		KeyTraceCoverage:          "faze GC, perechi de puncte sigure, epoci de oprire, regiuni blocante, lacătul alocării, duratele de viață ale firelor",
+		KeyTraceInitFailed:        "Înregistrarea nu poate fi inițializată (sunt necesare un fișier local nou și memorie blocată)",
 		KeyTraceInvalidHeader:     "Antet de trasare nevalid",
 		KeyTraceInvalidMagic:      "Semnătură de trasare nevalidă",
 		KeyTraceOpenFailed:        "Fișierul de trasare nu poate fi deschis",
@@ -4294,6 +4351,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "Octeți neașteptați la sfârșitul fișierului",
 		KeyTraceTruncatedHeader:   "Antetul trasării este trunchiat",
 		KeyTraceUnknownVersion:    "Versiune de format de trasare neacceptată",
+		KeyTraceUnsupportedCAbi:   "Înregistrarea programelor care folosesc ABI-ul C nu este acceptată",
 	},
 	Language("ru-RU"): {
 		KeyBunkoDependency:        "не удалось загрузить зависимость: {0}",
@@ -4433,6 +4491,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "не удалось закрыть трассировку",
 		KeyTraceCommandHelp:       "Просмотреть журнал работы нативной среды выполнения.",
 		KeyTraceCoverage:          "фазы GC, пары безопасных точек, эпохи остановки, области блокировки, блокировка выделения памяти, жизненные циклы потоков",
+		KeyTraceInitFailed:        "не удалось инициализировать запись (нужны новый локальный файл и закреплённая память)",
 		KeyTraceInvalidHeader:     "неверный заголовок трассировки",
 		KeyTraceInvalidMagic:      "неверная сигнатура трассировки",
 		KeyTraceOpenFailed:        "не удалось открыть трассировку",
@@ -4442,6 +4501,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "лишние байты в конце файла",
 		KeyTraceTruncatedHeader:   "заголовок трассировки усечён",
 		KeyTraceUnknownVersion:    "версия формата трассировки не поддерживается",
+		KeyTraceUnsupportedCAbi:   "запись программ, использующих ABI языка C, не поддерживается",
 	},
 	Language("sv-SE"): {
 		KeyBunkoDependency:        "kunde inte läsa in beroendet: {0}",
@@ -4581,6 +4641,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "Spårfilen kan inte stängas",
 		KeyTraceCommandHelp:       "Granska en inspelning av en körning i den inbyggda miljön.",
 		KeyTraceCoverage:          "GC-faser, par av säkra punkter, stoppade epoker, blockerande områden, allokeringslås, trådarnas livscykler",
+		KeyTraceInitFailed:        "Inspelningen kan inte startas (kräver en ny lokal fil och låst minne)",
 		KeyTraceInvalidHeader:     "Ogiltigt spårfilshuvud",
 		KeyTraceInvalidMagic:      "Ogiltig signatur i spårfilen",
 		KeyTraceOpenFailed:        "Spårfilen kan inte öppnas",
@@ -4590,6 +4651,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "Oväntade byte i slutet av filen",
 		KeyTraceTruncatedHeader:   "Avkortat spårfilshuvud",
 		KeyTraceUnknownVersion:    "Spårformatets version stöds inte",
+		KeyTraceUnsupportedCAbi:   "Inspelning av program som använder C-ABI stöds inte",
 	},
 	Language("ta-IN"): {
 		KeyBunkoDependency:        "சார்பை ஏற்ற முடியவில்லை: {0}",
@@ -4729,6 +4791,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "தடக் கோப்பை மூட முடியவில்லை",
 		KeyTraceCommandHelp:       "இயல்புச் செயல்நேரப் பதிவை ஆய்வுசெய்யவும்.",
 		KeyTraceCoverage:          "GC கட்டங்கள், பாதுகாப்புப் புள்ளி இணைகள், நிறுத்தப்பட்ட காலகட்டங்கள், தடைப் பகுதிகள், ஒதுக்கீட்டுப் பூட்டு, இழைகளின் வாழ்நாள்",
+		KeyTraceInitFailed:        "பதிவைத் தொடங்க முடியவில்லை (புதிய உள்ளூர்க் கோப்பும் பூட்டப்பட்ட நினைவகமும் தேவை)",
 		KeyTraceInvalidHeader:     "தடக் கோப்பின் தலைப்பு செல்லாது",
 		KeyTraceInvalidMagic:      "தடக் கோப்பின் அடையாளம் செல்லாது",
 		KeyTraceOpenFailed:        "தடக் கோப்பைத் திறக்க முடியவில்லை",
@@ -4738,6 +4801,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "கோப்பின் முடிவில் எதிர்பாராத பைட்டுகள் உள்ளன",
 		KeyTraceTruncatedHeader:   "தடக் கோப்பின் தலைப்பு துண்டிக்கப்பட்டுள்ளது",
 		KeyTraceUnknownVersion:    "தட வடிவத்தின் இந்தப் பதிப்புக்கு ஆதரவு இல்லை",
+		KeyTraceUnsupportedCAbi:   "C ABI பயன்படுத்தும் நிரல்களைப் பதிவு செய்வதற்கு ஆதரவு இல்லை",
 	},
 	Language("te-IN"): {
 		KeyBunkoDependency:        "డిపెండెన్సీని లోడ్ చేయలేకపోయాం: {0}",
@@ -4877,6 +4941,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "ట్రేస్ ఫైల్ మూసివేయలేకపోయాం",
 		KeyTraceCommandHelp:       "స్థానిక ప్రోగ్రామ్ నడిచినప్పుడు తీసిన రికార్డును పరిశీలించండి.",
 		KeyTraceCoverage:          "GC దశలు, సురక్షిత పాయింట్ల జతలు, నిలిపిన కాలాలు, బ్లాకింగ్ ప్రాంతాలు, కేటాయింపు లాక్, థ్రెడ్ జీవితకాలాలు",
+		KeyTraceInitFailed:        "రికార్డింగ్ ప్రారంభించలేకపోయాం (కొత్త స్థానిక ఫైల్, లాక్ చేసిన మెమరీ అవసరం)",
 		KeyTraceInvalidHeader:     "ట్రేస్ హెడర్ చెల్లదు",
 		KeyTraceInvalidMagic:      "ట్రేస్ ఫైల్ సంతకం చెల్లదు",
 		KeyTraceOpenFailed:        "ట్రేస్ ఫైల్ తెరవలేకపోయాం",
@@ -4886,6 +4951,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "ఫైల్ చివర ఊహించని బైట్లు ఉన్నాయి",
 		KeyTraceTruncatedHeader:   "ట్రేస్ హెడర్ అసంపూర్ణంగా ఉంది",
 		KeyTraceUnknownVersion:    "ట్రేస్ ఫార్మాట్ వెర్షన్‌కు మద్దతు లేదు",
+		KeyTraceUnsupportedCAbi:   "C ABI ఉపయోగించే ప్రోగ్రామ్‌ల రికార్డింగ్‌కు మద్దతు లేదు",
 	},
 	Language("th-TH"): {
 		KeyBunkoDependency:        "ไม่สามารถโหลดส่วนที่ต้องใช้: {0}",
@@ -5025,6 +5091,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "ปิดไฟล์ติดตามไม่ได้",
 		KeyTraceCommandHelp:       "ตรวจสอบบันทึกการทำงานของโปรแกรมเนทีฟ",
 		KeyTraceCoverage:          "ระยะของ GC คู่จุดปลอดภัย ช่วงหยุดทำงาน เขตการบล็อก ล็อกการจัดสรร และวงจรชีวิตของเธรด",
+		KeyTraceInitFailed:        "เริ่มการบันทึกไม่ได้ (ต้องใช้ไฟล์ภายในเครื่องไฟล์ใหม่และหน่วยความจำที่ล็อกไว้)",
 		KeyTraceInvalidHeader:     "ส่วนหัวไฟล์ติดตามไม่ถูกต้อง",
 		KeyTraceInvalidMagic:      "ลายเซ็นไฟล์ติดตามไม่ถูกต้อง",
 		KeyTraceOpenFailed:        "เปิดไฟล์ติดตามไม่ได้",
@@ -5034,6 +5101,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "พบไบต์ที่ไม่คาดคิดท้ายไฟล์",
 		KeyTraceTruncatedHeader:   "ส่วนหัวไฟล์ติดตามถูกตัดให้สั้นลง",
 		KeyTraceUnknownVersion:    "ไม่รองรับเวอร์ชันรูปแบบไฟล์ติดตามนี้",
+		KeyTraceUnsupportedCAbi:   "ไม่รองรับการบันทึกโปรแกรมที่ใช้ ABI ของภาษา C",
 	},
 	Language("tr-TR"): {
 		KeyBunkoDependency:        "bağımlılık yüklenemedi: {0}",
@@ -5173,6 +5241,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "İz dosyası kapatılamadı",
 		KeyTraceCommandHelp:       "Yerel çalışma zamanı kaydını inceleyin.",
 		KeyTraceCoverage:          "GC evreleri, güvenli nokta çiftleri, durdurulmuş dönemler, engelleyen bölgeler, ayırma kilidi, iş parçacığı yaşam döngüleri",
+		KeyTraceInitFailed:        "Kayıt başlatılamadı (yeni bir yerel dosya ve kilitli bellek gerekiyor)",
 		KeyTraceInvalidHeader:     "İz başlığı geçersiz",
 		KeyTraceInvalidMagic:      "İz dosyası imzası geçersiz",
 		KeyTraceOpenFailed:        "İz dosyası açılamadı",
@@ -5182,6 +5251,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "Dosya sonunda beklenmeyen baytlar var",
 		KeyTraceTruncatedHeader:   "İz başlığı kesilmiş",
 		KeyTraceUnknownVersion:    "İz biçiminin bu sürümü desteklenmiyor",
+		KeyTraceUnsupportedCAbi:   "C ABI kullanan programların kaydı desteklenmiyor",
 	},
 	Language("uk-UA"): {
 		KeyBunkoDependency:        "не вдалося завантажити залежність: {0}",
@@ -5321,6 +5391,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "не вдалося закрити трасування",
 		KeyTraceCommandHelp:       "Переглянути запис роботи нативного середовища виконання.",
 		KeyTraceCoverage:          "фази GC, пари безпечних точок, епохи зупинки, ділянки блокування, блокування розподілу пам’яті, життєві цикли потоків",
+		KeyTraceInitFailed:        "не вдалося ініціалізувати запис (потрібні новий локальний файл і закріплена пам’ять)",
 		KeyTraceInvalidHeader:     "неправильний заголовок трасування",
 		KeyTraceInvalidMagic:      "неправильна сигнатура трасування",
 		KeyTraceOpenFailed:        "не вдалося відкрити трасування",
@@ -5330,6 +5401,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "зайві байти в кінці файла",
 		KeyTraceTruncatedHeader:   "заголовок трасування обрізано",
 		KeyTraceUnknownVersion:    "версія формату трасування не підтримується",
+		KeyTraceUnsupportedCAbi:   "запис програм, що використовують ABI мови C, не підтримується",
 	},
 	Language("vi-VN"): {
 		KeyBunkoDependency:        "không tải được phần phụ thuộc: {0}",
@@ -5469,6 +5541,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "không thể đóng tệp vết",
 		KeyTraceCommandHelp:       "Kiểm tra bản ghi quá trình chạy chương trình gốc.",
 		KeyTraceCoverage:          "các giai đoạn GC, cặp điểm an toàn, kỳ tạm dừng, vùng chặn, khóa cấp phát, vòng đời luồng",
+		KeyTraceInitFailed:        "không thể khởi tạo quá trình ghi (cần một tệp cục bộ mới và bộ nhớ được khóa)",
 		KeyTraceInvalidHeader:     "phần đầu tệp vết không hợp lệ",
 		KeyTraceInvalidMagic:      "chữ ký tệp vết không hợp lệ",
 		KeyTraceOpenFailed:        "không thể mở tệp vết",
@@ -5478,6 +5551,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "có byte dư ở cuối tệp",
 		KeyTraceTruncatedHeader:   "phần đầu tệp vết bị cắt cụt",
 		KeyTraceUnknownVersion:    "không hỗ trợ phiên bản định dạng tệp vết",
+		KeyTraceUnsupportedCAbi:   "không hỗ trợ ghi các chương trình dùng ABI C",
 	},
 	Language("zh-CN"): {
 		KeyBunkoDependency:        "无法加载依赖：{0}",
@@ -5617,6 +5691,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "无法关闭记录文件",
 		KeyTraceCommandHelp:       "检查原生运行时的执行记录。",
 		KeyTraceCoverage:          "GC 阶段、安全点事件对、停世界 epoch、阻塞区、分配锁、线程生命周期",
+		KeyTraceInitFailed:        "无法初始化录制（需要新建本地文件并锁定内存）",
 		KeyTraceInvalidHeader:     "记录文件头无效",
 		KeyTraceInvalidMagic:      "记录文件魔数无效",
 		KeyTraceOpenFailed:        "无法打开记录文件",
@@ -5626,6 +5701,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "文件末尾存在多余字节",
 		KeyTraceTruncatedHeader:   "记录文件头被截断",
 		KeyTraceUnknownVersion:    "不支持的记录格式版本",
+		KeyTraceUnsupportedCAbi:   "不支持录制使用 C ABI 的程序",
 	},
 	Language("zh-HK"): {
 		KeyBunkoDependency:        "無法載入相依項目：{0}",
@@ -5765,6 +5841,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "無法關閉記錄檔",
 		KeyTraceCommandHelp:       "檢查原生執行階段的飛行記錄。",
 		KeyTraceCoverage:          "GC 階段、安全點事件對、停世界 epoch、阻塞區、配置鎖、執行緒生命週期",
+		KeyTraceInitFailed:        "無法初始化錄製（需要新建本機檔案及鎖定記憶體）",
 		KeyTraceInvalidHeader:     "記錄檔標頭無效",
 		KeyTraceInvalidMagic:      "記錄檔魔術數字無效",
 		KeyTraceOpenFailed:        "無法開啟記錄檔",
@@ -5774,6 +5851,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "檔案末端有多餘位元組",
 		KeyTraceTruncatedHeader:   "記錄檔標頭遭截斷",
 		KeyTraceUnknownVersion:    "不支援的記錄格式版本",
+		KeyTraceUnsupportedCAbi:   "不支援錄製使用 C ABI 的程式",
 	},
 	Language("zh-TW"): {
 		KeyBunkoDependency:        "無法載入相依項目：{0}",
@@ -5913,6 +5991,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceCloseFailed:       "無法關閉記錄檔",
 		KeyTraceCommandHelp:       "檢查原生執行階段的飛行記錄。",
 		KeyTraceCoverage:          "GC 階段、安全點事件對、停世界 epoch、阻塞區、配置鎖、執行緒生命週期",
+		KeyTraceInitFailed:        "無法初始化錄製（需要新建本機檔案並鎖定記憶體）",
 		KeyTraceInvalidHeader:     "記錄檔標頭無效",
 		KeyTraceInvalidMagic:      "記錄檔魔術數字無效",
 		KeyTraceOpenFailed:        "無法開啟記錄檔",
@@ -5922,6 +6001,7 @@ var messages = map[Language]map[Key]string{
 		KeyTraceTrailingBytes:     "檔案結尾有多餘位元組",
 		KeyTraceTruncatedHeader:   "記錄檔標頭已截斷",
 		KeyTraceUnknownVersion:    "不支援的記錄格式版本",
+		KeyTraceUnsupportedCAbi:   "不支援錄製使用 C ABI 的程式",
 	},
 }
 

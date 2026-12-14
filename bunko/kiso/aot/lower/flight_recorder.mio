@@ -15,7 +15,29 @@ teisu trace_ring_cycle = 8;
 teisu trace_closing = 1;
 teisu trace_writer_failed = 2;
 
-kata Recording { path: string; runtime: string; init_message: string; }
+koukai kata Recording { path: string; runtime: string; init_message: string; }
+
+koukai kata RecordingLayout { imports: []string; runtime_words: int64; }
+
+// Imports occupy the first words after the program data. For workers the
+// shared bridge follows those imports, then the recorder and producer count.
+koukai waza recording_layout(workers: bool, persisted: bool) -> RecordingLayout {
+    moshi (workers) {
+        kaesu RecordingLayout { imports: darwin.worker_symbols(),
+            runtime_words: worker_root_words + trace_runtime_words + 1 };
+    }
+    kaku imports: []string = [];
+    moshi (persisted) { array.push(imports, "_pthread_create"); }
+    kaesu RecordingLayout { imports: imports, runtime_words: trace_runtime_words };
+}
+
+koukai waza compile_recorded(file: mochi.File, capacity: int64, gc_stress: bool, observation: bool,
+    start: int64, join: int64, recording: Recording) -> LowerResult {
+    kaku bindings: []int64 = [];
+    moshi (start != -1 || join != -1) { bindings = [start, join, -1, -1]; }
+    kaesu compile_worker_recording(file, gc_stress, capacity, observation, iie, len(bindings) != 0,
+        bindings, iie, 32768, iie, iie, 3, hai, 0, iie, recording);
+}
 
 // Recorded worker images require the public managed start/join pair. Internal
 // bridge or concurrent-collector bindings use different runtime contracts.
@@ -28,8 +50,7 @@ waza recording_threads_valid(file: mochi.File, attached: bool, bindings: []int64
         || bindings[2] != -1 || bindings[3] != -1) { kaesu iie; }
     kaku spawn = file.functions[start];
     kaku wait = file.functions[join];
-    kaesu string.has_prefix(spawn.name, "$mma::mio/thread/runtime::start::") &&
-        string.has_prefix(wait.name, "$mma::mio/thread/runtime::join::") &&
+    kaesu nativefs.operation(spawn.name) == 41 && nativefs.operation(wait.name) == 42 &&
         spawn.parameter_count == 1 && wait.parameter_count == 1 && spawn.returns_value && wait.returns_value;
 }
 
@@ -49,10 +70,9 @@ waza emit_recording_image_data(code: arm64.Assembler, patches: []macho.AddressPa
     kaku message = string.to_bytes(recording.init_message);
     array.append_all(constants, message);
     kaku persisted = recording.path != "";
-    kaku trace_word = data_words;
-    moshi (worker_roots_enabled(code)) {
-        trace_word = trace_word + len(darwin.worker_symbols()) + worker_root_words;
-    } sore { moshi (persisted) { trace_word = trace_word + 1; } }
+    kaku layout = recording_layout(worker_roots_enabled(code), persisted);
+    kaku trace_word = data_words + len(layout.imports);
+    moshi (worker_roots_enabled(code)) { trace_word = trace_word + worker_root_words; }
     emit_trace_runtime(code, patches, trace_word, header_offset, path_offset, error_offset,
         len(message), persisted, data_words);
 }
