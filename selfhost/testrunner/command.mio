@@ -11,7 +11,6 @@ yobu "kiso/regexp";
 yobu "selfhost/tester";
 yobu "selfhost/pipeline";
 yobu "selfhost/i18n";
-yobu "selfhost/theme";
 
 kata Options {
     target: string;
@@ -22,6 +21,7 @@ kata Options {
     theme: string;
     bunko: string;
     verbose: bool;
+    jobs: int64;
     error: string;
 }
 waza tail(text: string, offset: int64) -> string {
@@ -48,6 +48,7 @@ waza options(args: []string, explicit_language: string, explicit_color: string, 
     }
     kaku bunko = "";
     kaku verbose = iie;
+    kaku jobs = 1;
     kaku color = explicit_color;
     moshi (color == "") {
         color = "auto";
@@ -60,6 +61,23 @@ waza options(args: []string, explicit_language: string, explicit_color: string, 
     kaku at = 2;
     aida (at < len(args) && error == "") {
         kaku option = args[at];
+        moshi (option == "-j" || option == "--jobs" || string.has_prefix(option, "-j=") || string.has_prefix(option, "--jobs=")) {
+            kaku value = "";
+            moshi (option == "-j" || option == "--jobs") {
+                at = at + 1;
+                moshi (at < len(args)) { value = args[at]; }
+            } sore {
+                moshi (string.has_prefix(option, "-j=")) { value = tail(option, 3); }
+                sore { value = tail(option, 7); }
+            }
+            kaku count = convert.parse_int(value);
+            moshi (count != mu) { jobs = count; }
+            moshi (count == mu || jobs <= 0) {
+                error = string.concat("E_OPTIONS ", i18n.text(lang, i18n.key_test_invalid_jobs));
+            }
+            at = at + 1;
+            tsuzuku;
+        }
         moshi (string.has_prefix(option, "--run=")) {
             filter = tail(option, 6);
             moshi (filter == "") {
@@ -144,14 +162,14 @@ waza options(args: []string, explicit_language: string, explicit_color: string, 
         target = option;
         at = at + 1;
     }
-    moshi (target == "") { error = string.concat("E_OPTIONS ", i18n.text(lang, i18n.key_test_missing_target)); }
+    moshi (error == "" && target == "") { error = string.concat("E_OPTIONS ", i18n.text(lang, i18n.key_test_missing_target)); }
     moshi (error == "") {
         kaku library = bunkopath.resolve(bunko, lang);
         bunko = library.root;
         error = library.error;
     }
     kaesu Options {
-        target: target, filter: filter, format: format, color: color, lang: lang, theme: theme_name, bunko: bunko, verbose: verbose, error: error };
+        target: target, filter: filter, format: format, color: color, lang: lang, theme: theme_name, bunko: bunko, verbose: verbose, jobs: jobs, error: error };
 }
 waza write_diagnostic(message: string, opts: Options) -> unit {
     kaku style = diagnostic.Options {
@@ -191,156 +209,89 @@ koukai waza command(args: []string, language: string, color: string, theme_name:
     kaku started = os.monotonic_ms();
     kaku report = string.new_builder();
     put(report, "{\"schema_version\":1,\"packages\":[");
-    kaku passed_count = 0;
-    kaku failed_count = 0;
-    kaku skipped_count = 0;
-    kaku discovered = 0;
+    kaku counts = [0, 0, 0, 0];
+    kaku parallel = iie;
+    moshi (opts.jobs > 1 && len(packages.paths) > 1) {
+        parallel = run_workers(temporary, packages.paths, opts);
+    }
     kaku sequence = 0;
     kaku pi = 0;
     aida (pi < len(packages.paths)) {
         kaku package = path.clean(packages.paths[pi]);
-        moshi (pi > 0) {
-            put(report, ",");
-        }
+        moshi (pi > 0) { put(report, ","); }
         moshi (opts.format != "json") { chant(i18n.format(opts.lang, i18n.key_test_starting, [package])); }
-        // Compile and validate all signatures before applying the filter.
-        kaku plan = tester.plan(".", package, opts.bunko);
         put(report, "{\"path\":");
         put(report, json.quote(package));
         put(report, ",\"status\":");
-        moshi (plan.error != "") {
-            failed_count = failed_count + 1;
-            put(report, "\"compile_failed\",\"tests\":[");
-            kaku code = "E0605";
-            moshi (string.has_prefix(plan.error, "E0601")) {
-                code = "E0601";
-            }
-            moshi (code == "E0601" && len(plan.tests) > 0) {
-                kaku test = plan.tests[len(plan.tests) - 1];
-                put(report, "{\"name\":");
-                put(report, json.quote(test.name));
-                put(report, ",\"path\":");
-                put(report, json.quote(test.path));
-                put(report, ",\"status\":\"compile_failed\",\"duration_ms\":0,\"error\":");
-                put(report, json_error(code, plan.error));
-                put(report, "}");
-            }
-            put(report, "],\"error\":");
-            put(report, json_error(code, plan.error));
-            put(report, "}");
-            moshi (opts.format != "json") { write_diagnostic(plan.error, opts); }
-        }
-        sore {
-            discovered = discovered + len(plan.tests);
-            kaku tests = string.new_builder();
-            kaku ti = 0;
-            kaku selected = 0;
-            kaku package_failed = iie;
-            // One native image for the whole package when the dispatched plan exists: built on the first selected test,
-            // then every selected test runs in its own process from it. A build failure fails every selected test.
-            kaku shared = string.concat(temporary, string.concat("/package-", string.concat(convert.format_int(pi), ".native")));
-            kaku shared_state = 0;
-            kaku shared_error = "";
-            kaku shared_code = "";
-            moshi (len(plan.dispatch) == 0) { shared_state = -1; }
-            aida (ti < len(plan.tests)) {
-                kaku test = plan.tests[ti];
-                moshi (regexp.matches(filter, test.name)) {
-                    moshi (shared_state == 0) {
-                        kaku built = tester.package_image(plan);
-                        shared_state = 1;
-                        moshi (built.error != "") {
-                            shared_error = built.error;
-                            shared_code = "E0605";
-                        }
-                        sore {
-                            shared_error = write_image(shared, built.bytes);
-                            moshi (shared_error != "") {
-                                shared_code = "E_IO";
-                            }
-                        }
-                    }
-                    kaku value = Result {
-                        failures: [], error_code: shared_code, error: shared_error, duration_ms: 0, stdout: [], stderr: [], skipped: "" };
-                    moshi (shared_state < 0) { value = execute(plan, package, test.name, temporary, sequence); }
-                    sore { moshi (shared_error == "") { value = execute_dispatched(shared, test.name, temporary, sequence); } }
-                    sequence = sequence + 1;
-                    moshi (passed(value)) {
-                        passed_count = passed_count + 1;
-                    } sore {
-                        moshi (skipped(value)) {
-                            skipped_count = skipped_count + 1;
-                        } sore {
-                            failed_count = failed_count + 1;
-                            package_failed = hai;
-                        }
-                    }
-                    moshi (selected > 0) {
-                        put(tests, ",");
-                    }
-                    selected = selected + 1;
-                    put(tests, json_result(test.name, test.path, value));
-                    moshi (opts.format != "json") {
-                        human_result(package, test.name, value, opts.lang, theme.resolve_for(opts.color, opts.theme, "/dev/stdout"), opts.format == "short", opts.verbose);
-                    }
-                }
-                ti = ti + 1;
-            }
-            moshi (shared_state == 1 && shared_error == "") {
-                moshi (os.remove(shared) != 0) {
-                    failed_count = failed_count + 1;
-                    package_failed = hai;
-                    write_diagnostic(string.concat("E_IO ", i18n.text(opts.lang, i18n.key_test_io_clean_image)), opts);
-                }
-            }
-            kaku status = "passed";
-            moshi (package_failed) {
-                status = "failed";
-            }
-            put(report, json.quote(status));
-            put(report, ",\"tests\":[");
-            put(report, string.builder_string(tests));
-            put(report, "]}");
+        moshi (parallel) {
+            report_worker_package(report, counts, package, temporary, pi, opts);
+        } sore {
+            sequence = serial_package(report, counts, package, temporary, pi, sequence, filter, opts);
         }
         pi = pi + 1;
     }
+    moshi (parallel) { clean_worker_files(temporary); }
     moshi (os.remove_dir(temporary) != 0) {
-        failed_count = failed_count + 1;
+        counts[count_failed] = counts[count_failed] + 1;
         write_diagnostic(string.concat("E_IO ", i18n.text(opts.lang, i18n.key_test_io_clean_dir)), opts);
     }
     kaku duration = os.monotonic_ms() - started;
     kaku status = "passed";
-    moshi (failed_count > 0) {
+    moshi (counts[count_failed] > 0) {
         status = "failed";
     } sore {
-        moshi (passed_count == 0 && skipped_count == 0) {
+        moshi (counts[count_passed] == 0 && counts[count_skipped] == 0) {
             status = "no_tests";
         }
     }
     put(report, "],\"summary\":{\"status\":");
     put(report, json.quote(status));
     put(report, ",\"passed\":");
-    put(report, convert.format_int(passed_count));
+    put(report, convert.format_int(counts[count_passed]));
     put(report, ",\"failed\":");
-    put(report, convert.format_int(failed_count));
+    put(report, convert.format_int(counts[count_failed]));
     put(report, ",\"duration_ms\":");
     put(report, convert.format_int(duration));
     put(report, "}}");
     moshi (opts.format == "json") { chant(string.builder_string(report)); }
     sore {
-        moshi (passed_count == 0 && failed_count == 0 && skipped_count == 0) {
-            moshi (opts.filter != "" && discovered != 0) {
+        moshi (counts[count_passed] == 0 && counts[count_failed] == 0 && counts[count_skipped] == 0) {
+            moshi (opts.filter != "" && counts[count_discovered] != 0) {
                 chant(i18n.format(opts.lang, i18n.key_test_no_match, [opts.filter]));
             } sore { chant(i18n.text(opts.lang, i18n.key_test_none)); }
         }
-        chant(summary(opts.lang, passed_count, failed_count));
-        moshi (skipped_count > 0) {
-            chant(i18n.format(opts.lang, i18n.key_test_skipped, [convert.format_int(skipped_count)]));
+        chant(summary(opts.lang, counts[count_passed], counts[count_failed]));
+        moshi (counts[count_skipped] > 0) {
+            chant(i18n.format(opts.lang, i18n.key_test_skipped, [convert.format_int(counts[count_skipped])]));
         }
         chant(string.concat(i18n.text(opts.lang, i18n.key_test_duration), string.concat(": ", string.concat(seconds(duration), "s"))));
     }
-    moshi (failed_count > 0) {
+    moshi (counts[count_failed] > 0) {
         kaesu 1;
     }
     kaesu 0;
+}
+
+waza serial_package(report: string.StringBuilder, counts: []int64, package: string, temporary: string, index: int64, sequence: int64, filter: regexp.Program, opts: Options) -> int64 {
+    kaku run = prepare_package(package, opts.bunko, temporary, index);
+    moshi (run.plan.error != "") {
+        report_compile_failure(report, counts, package_info(run.plan), opts);
+        kaesu sequence;
+    }
+    counts[count_discovered] = counts[count_discovered] + len(run.plan.tests);
+    kaku tests = string.new_builder();
+    kaku before = counts[count_failed];
+    kaku ti = 0;
+    kaku next = sequence;
+    aida (ti < len(run.plan.tests)) {
+        kaku test = run.plan.tests[ti];
+        moshi (regexp.matches(filter, test.name)) {
+            kaku value = run_case(run, test.name, next);
+            report_case(tests, counts, package, test.name, test.path, value, opts, next == sequence);
+            next = next + 1;
+        }
+        ti = ti + 1;
+    }
+    report_package_end(report, tests, counts, before, clean_package(run), opts);
+    kaesu next;
 }

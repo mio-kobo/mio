@@ -6,7 +6,7 @@ on:
     branches: [integration/mio-2.2.0-pr-batch]
   workflow_dispatch:
   pull_request:
-    branches: ['Mio-[0-9]*', 'feat/v2.2-darwin-arm64-*']
+    branches: ['Mio-[0-9]*', 'EXP/windows-amd64-c-ffi', 'feat/v2.2-darwin-arm64-*']
 permissions:
   contents: read
 concurrency:
@@ -23,49 +23,61 @@ jobs:
       native_needs_go: ${{ steps.plan.outputs.native_needs_go }}
       macos_modules: ${{ steps.plan.outputs.macos_modules }}
       native_verification: ${{ steps.plan.outputs.native_verification }}
-    env:
-      MIO_CI_RESULTS: build/ci-results/quick-${{ github.run_id }}-${{ github.run_attempt }}-infrastructure
+      docs_only: ${{ steps.plan.outputs.docs_only }}
+      targets: ${{ steps.plan.outputs.targets }}
+      distribution: ${{ steps.plan.outputs.distribution }}
+      setup: ${{ steps.plan.outputs.setup }}
+      quality_target: ${{ steps.plan.outputs.quality_target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 2 # GitHub's tested merge commit and its parents
+      - id: plan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          MIO_NATIVE_VERIFICATION: ${{ vars.MIO_NATIVE_VERIFICATION }}
+        run: python3 scripts/ci/plan.py plan --base "$BASE_SHA" --head "$HEAD_SHA" --output build/ci-plan/plan.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quick-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci-plan/plan.json
+          if-no-files-found: error
+          retention-days: 7
+  quality:
+    name: Quick / quality
+    needs: infrastructure
+    if: needs.infrastructure.outputs.quality_target == 'linux-amd64'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TARGET: ${{ needs.infrastructure.outputs.quality_target }}
+      MIO_CI_RESULTS: build/ci-results/quick-${{ github.run_id }}-${{ github.run_attempt }}-quality
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.12'
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: false
-      - id: plan
-        env:
-          # A validation push or manual run has no PR diff. An empty comparison selects complete Quick coverage.
-          BASE_SHA: >-
-            ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha ||
-            ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.sha) }}
-          HEAD_SHA: ${{ github.sha }}
-          # Native Verification stays deferred (NOT_RUN) unless the repository variable is exactly "enabled".
-          MIO_NATIVE_VERIFICATION: ${{ vars.MIO_NATIVE_VERIFICATION }}
-        run: python scripts/ci/plan.py plan --base "$BASE_SHA" --head "$HEAD_SHA" --output build/ci-plan/plan.json
-      - run: bash scripts/ci/run.sh linux-amd64 quality quick
+          cache: true
+          cache-dependency-path: go.mod
+      - run: bash scripts/ci/run.sh "$TARGET" quality quick
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: quick-plan-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build/ci-plan/plan.json
-          if-no-files-found: error
-          retention-days: 7
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: quick-infrastructure-${{ github.run_id }}-${{ github.run_attempt }}
+          name: quick-quality-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.MIO_CI_RESULTS }}/
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: success()
         with:
-          name: quick-infrastructure-report-${{ github.run_id }}-${{ github.run_attempt }}
+          name: quick-quality-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.MIO_CI_RESULTS }}/*/report.json
           if-no-files-found: error
           retention-days: 7
@@ -82,14 +94,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.12'
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: go.mod
       - run: bash scripts/ci/run.sh linux-amd64 "$MODULES" quick
       - uses: actions/upload-artifact@v4
         if: always()
@@ -105,116 +118,247 @@ jobs:
           path: ${{ env.MIO_CI_RESULTS }}/*/report.json
           if-no-files-found: error
           retention-days: 7
-  macos:
-    name: Quick / macos-arm64
+  native-platforms:
+    name: Native platforms
     needs: infrastructure
-    # GitHub-hosted Apple Silicon. Runs the supplementary (Go / VM reference) modules that do not need the trusted
-    # Native Seed. Nothing here is a Native Verification result.
-    if: needs.infrastructure.outputs.macos_modules != ''
+    if: github.event_name == 'pull_request' && needs.infrastructure.outputs.targets != '[]'
+    uses: ./.github/workflows/native-platforms.yml
+    with:
+      split_apple: true
+      source_sha: ${{ github.sha }}
+  distribution:
+    name: Distribution candidates
+    needs: infrastructure
+    if: >-
+      github.event_name == 'pull_request' && needs.infrastructure.outputs.distribution == 'true' &&
+      github.base_ref != 'EXP/windows-amd64-c-ffi'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/distribution-candidates.yml
+    with:
+      split_apple: true
+  apple:
+    name: Apple Silicon checks
+    needs: [infrastructure, reference, native-platforms, distribution]
+    # Admit the only Apple Silicon runner after the cheap Linux checks and Stage A producers.
+    if: >-
+      !cancelled() && needs.infrastructure.result == 'success' &&
+      (needs.reference.result == 'success' || needs.reference.result == 'skipped') &&
+      (needs.native-platforms.result == 'success' || needs.native-platforms.result == 'skipped') &&
+      (needs.distribution.result == 'success' || needs.distribution.result == 'skipped') &&
+      (needs.infrastructure.outputs.quality_target == 'macos-arm64' || needs.infrastructure.outputs.macos_modules != '' ||
+      needs.infrastructure.outputs.native_modules != '' || needs.distribution.outputs.requires_apple == 'true' ||
+      (github.event_name == 'pull_request' && (needs.infrastructure.outputs.setup == 'true' ||
+      contains(fromJSON(needs.infrastructure.outputs.targets || '[]'), 'darwin-arm64'))))
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 360
+    outputs:
+      quality: ${{ steps.quality.outcome }}
+      supplementary: ${{ steps.supplementary.outcome }}
+      seed_native: ${{ steps.seed-native.outcome }}
+      native: ${{ steps.platform-native.outcome }}
+      fixtures: ${{ steps.fixtures.outcome }}
+      packaging: ${{ steps.packaging.outcome }}
     env:
-      MIO_CI_RESULTS: build/ci-results/quick-${{ github.run_id }}-${{ github.run_attempt }}-macos-arm64
-      MODULES: ${{ needs.infrastructure.outputs.macos_modules }}
+      MIO_CI_JOBS: '3'
+      QUALITY_DIR: build/ci-results/apple-quality
+      SUPPLEMENTARY_DIR: build/ci-results/apple-supplementary
+      SEED_DIR: build/ci-results/apple-seed-native
+      RUN_DARWIN_NATIVE: ${{ github.event_name == 'pull_request' && contains(fromJSON(needs.infrastructure.outputs.targets || '[]'), 'darwin-arm64') }}
+      RUN_DARWIN_PACKAGING: ${{ needs.distribution.outputs.requires_apple == 'true' }}
+      RUN_SETUP: ${{ github.event_name == 'pull_request' && needs.infrastructure.outputs.setup == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 0
+          fetch-depth: 1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
           python-version: '3.12'
       - uses: actions/setup-go@v5
+        if: >-
+          needs.infrastructure.outputs.quality_target == 'macos-arm64' ||
+          needs.infrastructure.outputs.macos_modules != '' || needs.infrastructure.outputs.native_needs_go == 'true'
         with:
           go-version-file: go.mod
-          cache: false
-      - run: bash scripts/ci/run.sh macos-arm64 "$MODULES" quick
-      - uses: actions/upload-artifact@v4
-        if: always()
+          cache: true
+          cache-dependency-path: go.mod
+      - id: quality
+        name: Run CI quality checks on macOS
+        if: needs.infrastructure.outputs.quality_target == 'macos-arm64'
+        env:
+          MIO_CI_RESULTS: ${{ env.QUALITY_DIR }}
+        run: bash scripts/ci/run.sh macos-arm64 quality quick
+      - id: supplementary
+        name: Verify Go and VM reference modules on macOS
+        if: needs.infrastructure.outputs.macos_modules != ''
+        env:
+          MIO_CI_RESULTS: ${{ env.SUPPLEMENTARY_DIR }}
+          MODULES: ${{ needs.infrastructure.outputs.macos_modules }}
+        run: bash scripts/ci/run.sh macos-arm64 "$MODULES" quick
+      - uses: actions/cache@v4
+        if: needs.infrastructure.outputs.native_modules != ''
         with:
-          name: quick-macos-arm64-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.MIO_CI_RESULTS }}/
+          path: ${{ runner.temp }}/mio-seeds/native-v21/mio-v2.1.0-darwin-arm64
+          key: mio-verified-seed-native-v21-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bootstrap/seeds/native-v21/mio-v2.1.0-darwin-arm64', 'scripts/distribution/seed_evidence.py') }}
+      - id: seed-native
+        name: Verify the pinned Seed and run native Quick modules
+        if: needs.infrastructure.outputs.native_modules != ''
+        env:
+          MIO_CI_RESULTS: ${{ env.SEED_DIR }}
+          MODULES: ${{ needs.infrastructure.outputs.native_modules }}
+          MIO_NATIVE_SEED: ${{ runner.temp }}/mio-seeds/native-v21/mio-v2.1.0-darwin-arm64
+        run: |
+          if [[ ! -f "$MIO_NATIVE_SEED" ]]; then
+            mkdir -p "$(dirname "$MIO_NATIVE_SEED")"
+            cp bootstrap/seeds/native-v21/mio-v2.1.0-darwin-arm64 "$MIO_NATIVE_SEED"
+          fi
+          python scripts/ci/seed_source.py --check --path "$MIO_NATIVE_SEED"
+          chmod u+x "$MIO_NATIVE_SEED"
+          bash scripts/ci/run.sh macos-arm64 "$MODULES" quick
+      - uses: actions/upload-artifact@v4
+        if: always() && (steps.quality.outcome == 'success' || steps.quality.outcome == 'failure')
+        with:
+          name: quick-apple-quality-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.QUALITY_DIR }}/*/report.json
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && (steps.supplementary.outcome == 'success' || steps.supplementary.outcome == 'failure')
         with:
           name: quick-macos-arm64-report-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.MIO_CI_RESULTS }}/*/report.json
-          if-no-files-found: error
-          retention-days: 7
-  native:
-    name: Native Verification / macos-arm64
-    needs: infrastructure
-    # Only scheduled when the repository variable MIO_NATIVE_VERIFICATION is exactly "enabled" (the plan then lists
-    # native modules). It needs the trusted Native V21 Seed (SHA-256 pinned in scripts/distribution/seed_evidence.py)
-    # at $MIO_NATIVE_SEED (or bootstrap/seeds/native-v21/mio-v2.1.0-darwin-arm64).
-    # Without a verified Seed the runner reports NOT_RUN (exit 2) and this job fails; it can never pass without
-    # executing the native tests.
-    if: needs.infrastructure.outputs.native_modules != ''
-    runs-on: macos-15
-    timeout-minutes: 180
-    env:
-      MIO_CI_RESULTS: build/ci-results/quick-${{ github.run_id }}-${{ github.run_attempt }}-native-macos-arm64
-      MODULES: ${{ needs.infrastructure.outputs.native_modules }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-        with:
-          python-version: '3.12'
-      - uses: actions/setup-go@v5
-        if: needs.infrastructure.outputs.native_needs_go == 'true'
-        with:
-          go-version-file: go.mod
-          cache: false
-      # Materialize and verify the trusted Native V21 Seed via scripts/ci/seed_source.py --ensure.
-      - run: bash scripts/ci/run.sh macos-arm64 "$MODULES" quick
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: quick-native-macos-arm64-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.MIO_CI_RESULTS }}/
+          path: ${{ env.SUPPLEMENTARY_DIR }}/*/report.json
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && (steps.seed-native.outcome == 'success' || steps.seed-native.outcome == 'failure')
         with:
           name: quick-native-macos-arm64-report-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.MIO_CI_RESULTS }}/*/report.json
+          path: ${{ env.SEED_DIR }}/*/report.json
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always() && (steps.quality.outcome != 'skipped' || steps.supplementary.outcome != 'skipped' || steps.seed-native.outcome != 'skipped')
+        with:
+          name: apple-quick-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci-results/
+          if-no-files-found: warn
+          retention-days: 7
+      - id: fixtures
+        name: Mach-O C host fixtures
+        if: env.RUN_DARWIN_NATIVE == 'true'
+        run: python native-tests/darwin.py --output build/native-ffi-darwin
+      - uses: actions/upload-artifact@v4
+        if: always() && env.RUN_DARWIN_NATIVE == 'true'
+        with:
+          name: native-ffi-darwin-fixtures-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/native-ffi-darwin/
+          if-no-files-found: warn
+      - uses: actions/download-artifact@v4
+        if: env.RUN_DARWIN_NATIVE == 'true'
+        with:
+          name: ${{ needs.native-platforms.outputs.stage_a_artifact }}
+          path: build/apple-stage-a
+      - id: platform-native
+        name: Native fixed points, platform suite and examples
+        if: env.RUN_DARWIN_NATIVE == 'true'
+        env:
+          EXPECTED_SHA256: ${{ needs.native-platforms.outputs.darwin_sha }}
+        run: |
+          test -n "$EXPECTED_SHA256"
+          python scripts/ci/native_platforms.py darwin --stage-a build/apple-stage-a/mio-darwin-arm64             --expect-sha256 "$EXPECTED_SHA256" --output build/native/darwin-arm64 --run-examples
+          python scripts/ci/native_platforms.py summary --reports build/native/darwin-arm64 --output build/apple-native-summary             --targets darwin-arm64 --expect-profile darwin-arm64=full --run-examples
+          python scripts/ci/bunko_matrix.py --check --reports build/native/darwin-arm64 --output build/apple-native-summary             --platforms darwin-arm64 --require-pass
+      - uses: actions/upload-artifact@v4
+        if: always() && env.RUN_DARWIN_NATIVE == 'true'
+        with:
+          name: native-report-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/native/darwin-arm64/report.json
+            build/native/darwin-arm64/logs/
+            build/native/darwin-arm64/runtime-abi/
+            build/native/darwin-arm64/native-differential/
+            build/native/darwin-arm64/examples/
+            build/apple-native-summary/
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/download-artifact@v4
+        if: env.RUN_DARWIN_PACKAGING == 'true'
+        with:
+          name: ${{ needs.distribution.outputs.stage_a_artifact }}
+          path: build/apple-package-stage-a
+      - id: packaging
+        name: Verify source-free Core and Full candidates on Darwin
+        if: env.RUN_DARWIN_PACKAGING == 'true'
+        env:
+          EXPECTED_SHA256: ${{ needs.distribution.outputs.darwin_sha }}
+        run: |
+          test -n "$EXPECTED_SHA256"
+          python scripts/distribution/prepare.py --disposable-checkout build/distribution-source
+          python build/distribution-source/scripts/ci/native_platforms.py darwin --profile package             --stage-a build/apple-package-stage-a/mio-darwin-arm64             --expect-sha256 "$EXPECTED_SHA256" --output build/apple-package-native
+          python scripts/ci/native_platforms.py summary --reports build/apple-package-native             --output build/apple-package-summary --targets darwin-arm64 --expect-profile darwin-arm64=package
+          python scripts/distribution/package.py --source build/distribution-source             --compiler build/apple-package-native/work/mio-B --core-compiler build/apple-package-native/work/mio-core-B             --native-report-attempt "$GITHUB_RUN_ATTEMPT" --report build/apple-package-native/report.json             --target darwin-arm64 --output build/candidates
+          python scripts/distribution/verify.py --target darwin-arm64 --output build/candidates
+          python -m pip install PyYAML==6.0.3
+          python scripts/package_managers/test_install.py --assets build/candidates --target darwin-arm64
+      - uses: actions/upload-artifact@v4
+        if: success() && env.RUN_DARWIN_PACKAGING == 'true'
+        with:
+          name: mio-candidates-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/candidates/*.tar.gz
+            build/candidates/SHA256SUMS
+            build/candidates/verification.json
+            build/candidates/native-report.json
+            build/candidates/package-manager-verification.json
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always() && env.RUN_DARWIN_PACKAGING == 'true'
+        with:
+          name: distribution-diagnostics-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/candidates/*.json
+            build/apple-package-native/report.json
+            build/apple-package-native/logs/
+            build/apple-package-summary/
+          if-no-files-found: warn
+          retention-days: 14
+      - uses: ./.github/actions/test-setup-mio
+        if: env.RUN_SETUP == 'true'
+        with:
+          distribution: core
+      - uses: ./.github/actions/test-setup-mio
+        if: env.RUN_SETUP == 'true'
+        with:
+          distribution: full
   gate:
     name: Mio CI / required
     if: always()
-    needs: [infrastructure, reference, macos, native]
+    needs: [infrastructure, quality, reference, apple]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-        with:
-          python-version: '3.12'
       - uses: actions/download-artifact@v4
         with:
           name: quick-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: build/ci-plan-download
       - uses: actions/download-artifact@v4
-        if: needs.infrastructure.result == 'success'
+        if: needs.quality.result == 'success' || needs.apple.outputs.quality == 'success'
         with:
-          name: quick-infrastructure-report-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build/ci-evidence/infrastructure
+          name: ${{ needs.infrastructure.outputs.quality_target == 'macos-arm64' && 'quick-apple-quality-report' || 'quick-quality-report' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci-evidence/quality
       - uses: actions/download-artifact@v4
-        if: needs.macos.result == 'success'
+        if: needs.apple.outputs.supplementary == 'success'
         with:
           name: quick-macos-arm64-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: build/ci-evidence/macos
       - uses: actions/download-artifact@v4
-        if: needs.native.result == 'success'
+        if: needs.apple.outputs.seed_native == 'success'
         with:
           name: quick-native-macos-arm64-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: build/ci-evidence/native
@@ -226,13 +370,14 @@ jobs:
       - name: Verify required jobs against the recorded plan and execution reports
         env:
           INFRASTRUCTURE: ${{ needs.infrastructure.result }}
-          NATIVE: ${{ needs.native.result }}
+          QUALITY: ${{ needs.infrastructure.outputs.quality_target == 'macos-arm64' && (needs.apple.outputs.quality || needs.apple.result) || needs.quality.result }}
+          NATIVE: ${{ needs.apple.outputs.seed_native || needs.apple.result }}
           REFERENCE: ${{ needs.reference.result }}
-          MACOS: ${{ needs.macos.result }}
+          MACOS: ${{ needs.apple.outputs.supplementary || needs.apple.result }}
         run: >-
-          python scripts/ci/plan.py gate --plan build/ci-plan-download/plan.json
+          python3 scripts/ci/plan.py gate --plan build/ci-plan-download/plan.json
           --infrastructure "$INFRASTRUCTURE" --native "$NATIVE" --reference "$REFERENCE" --macos "$MACOS"
-          --infrastructure-results build/ci-evidence/infrastructure
+          --quality "$QUALITY" --quality-results build/ci-evidence/quality
           --native-results build/ci-evidence/native --reference-results build/ci-evidence/reference
           --macos-results build/ci-evidence/macos
           --output build/ci-gate/report.json
@@ -243,3 +388,83 @@ jobs:
           path: build/ci-gate/
           if-no-files-found: error
           retention-days: 7
+
+  native-gate:
+    name: Native / required
+    if: always() && github.event_name == 'pull_request'
+    needs: [infrastructure, native-platforms, apple]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          PLAN: ${{ needs.infrastructure.result }}
+          TARGETS: ${{ needs.infrastructure.outputs.targets }}
+          PLATFORMS_RESULT: ${{ needs.native-platforms.result }}
+          DARWIN_REQUIRED: ${{ contains(fromJSON(needs.infrastructure.outputs.targets || '[]'), 'darwin-arm64') }}
+          DARWIN_RESULT: ${{ needs.apple.outputs.native }}
+          DOCS_ONLY: ${{ needs.infrastructure.outputs.docs_only }}
+        run: |
+          set -eu
+          test "$PLAN" = success
+          test -n "$TARGETS"
+          if [[ "$TARGETS" != '[]' ]]; then
+            test "$PLATFORMS_RESULT" = success
+          else
+            test "$PLATFORMS_RESULT" = skipped
+            reason="out of scope"
+            if [[ "$DOCS_ONLY" == true ]]; then reason="docs-only"; fi
+            echo "SKIPPED ($reason)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "$DARWIN_REQUIRED" == true ]]; then test "$DARWIN_RESULT" = success; fi
+  distribution-gate:
+    name: required
+    if: always() && github.event_name == 'pull_request'
+    needs: [infrastructure, distribution, apple]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          PLAN: ${{ needs.infrastructure.result }}
+          EXPECTED: ${{ needs.infrastructure.outputs.distribution }}
+          DIST_RESULT: ${{ needs.distribution.result }}
+          DARWIN_REQUIRED: ${{ needs.distribution.outputs.requires_apple }}
+          DARWIN_RESULT: ${{ needs.apple.outputs.packaging }}
+          DOCS_ONLY: ${{ needs.infrastructure.outputs.docs_only }}
+        run: |
+          set -eu
+          test "$PLAN" = success
+          if [[ "$EXPECTED" == true && "$GITHUB_BASE_REF" != EXP/windows-amd64-c-ffi ]]; then
+            test "$DIST_RESULT" = success
+            case "$DARWIN_REQUIRED" in
+              true) test "$DARWIN_RESULT" = success ;;
+              false) ;;
+              *) exit 1 ;;
+            esac
+          else
+            test "$DIST_RESULT" = skipped
+            reason="out of scope"
+            if [[ "$DOCS_ONLY" == true ]]; then reason="docs-only"; fi
+            echo "SKIPPED ($reason)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+  ffi-gate:
+    name: Mach-O C fixtures (C host)
+    if: always() && github.event_name == 'pull_request'
+    needs: [infrastructure, apple]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          PLAN: ${{ needs.infrastructure.result }}
+          EXPECTED: ${{ contains(fromJSON(needs.infrastructure.outputs.targets || '[]'), 'darwin-arm64') }}
+          FIXTURE_RESULT: ${{ needs.apple.outputs.fixtures }}
+          DOCS_ONLY: ${{ needs.infrastructure.outputs.docs_only }}
+        run: |
+          set -eu
+          test "$PLAN" = success
+          if [[ "$EXPECTED" == true ]]; then
+            test "$FIXTURE_RESULT" = success
+          else
+            reason="out of scope"
+            if [[ "$DOCS_ONLY" == true ]]; then reason="docs-only"; fi
+            echo "SKIPPED ($reason)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
