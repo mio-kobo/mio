@@ -2,11 +2,12 @@
 CI_MODULE=native-release
 source "$(dirname "$0")/../../scripts/ci/common.sh"
 ci_module() {
-  ci_native release-native tools/native-ci
+  ci_native release-native tools/native-ci/driver
   local temporary output
   # production.sb denies writing anywhere under SOURCE, including build/.
   # Keep the retained production output outside the checkout, as release.yml does.
   temporary=$(mktemp -d "${TMPDIR:-/tmp}/mio-ci-release.XXXXXX")
+  temporary=$(cd "$temporary" && pwd -P)
   output="$temporary/production"
   printf '%s\n' "$output" > "$MIO_CI_MODULE_DIR/production-path.txt"
   local revision
