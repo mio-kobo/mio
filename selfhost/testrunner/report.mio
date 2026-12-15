@@ -102,3 +102,59 @@ koukai waza human_result(package: string, name: string, value: Result, lang: str
         chant(string.concat(lead, string.concat(": ", value.error)));
     }
 }
+
+teisu count_passed = 0;
+teisu count_failed = 1;
+teisu count_skipped = 2;
+teisu count_discovered = 3;
+
+waza report_compile_failure(report: string.StringBuilder, counts: []int64, info: PackageInfo, opts: Options) -> unit {
+    kaku code = "E0605";
+    moshi (string.has_prefix(info.error, "E0601")) { code = "E0601"; }
+    report_package_failure(report, counts, info, code, opts);
+}
+
+waza report_package_failure(report: string.StringBuilder, counts: []int64, info: PackageInfo, code: string, opts: Options) -> unit {
+    counts[count_failed] = counts[count_failed] + 1;
+    put(report, "\"compile_failed\",\"tests\":[");
+    moshi (info.invalid_name != "") {
+        put(report, "{\"name\":");
+        put(report, json.quote(info.invalid_name));
+        put(report, ",\"path\":");
+        put(report, json.quote(info.invalid_path));
+        put(report, ",\"status\":\"compile_failed\",\"duration_ms\":0,\"error\":");
+        put(report, json_error(code, info.error));
+        put(report, "}");
+    }
+    put(report, "],\"error\":");
+    put(report, json_error(code, info.error));
+    put(report, "}");
+    moshi (opts.format != "json") { write_diagnostic(info.error, opts); }
+}
+
+waza report_case(tests: string.StringBuilder, counts: []int64, package: string, name: string, path: string, value: Result, opts: Options, first: bool) -> unit {
+    moshi (passed(value)) {
+        counts[count_passed] = counts[count_passed] + 1;
+    } sore {
+        moshi (skipped(value)) { counts[count_skipped] = counts[count_skipped] + 1; }
+        sore { counts[count_failed] = counts[count_failed] + 1; }
+    }
+    moshi (!first) { put(tests, ","); }
+    put(tests, json_result(name, path, value));
+    moshi (opts.format != "json") {
+        human_result(package, name, value, opts.lang, theme.resolve_for(opts.color, opts.theme, "/dev/stdout"), opts.format == "short", opts.verbose);
+    }
+}
+
+waza report_package_end(report: string.StringBuilder, tests: string.StringBuilder, counts: []int64, before: int64, clean: bool, opts: Options) -> unit {
+    moshi (!clean) {
+        counts[count_failed] = counts[count_failed] + 1;
+        write_diagnostic(string.concat("E_IO ", i18n.text(opts.lang, i18n.key_test_io_clean_image)), opts);
+    }
+    kaku status = "passed";
+    moshi (counts[count_failed] != before) { status = "failed"; }
+    put(report, json.quote(status));
+    put(report, ",\"tests\":[");
+    put(report, string.builder_string(tests));
+    put(report, "]}");
+}

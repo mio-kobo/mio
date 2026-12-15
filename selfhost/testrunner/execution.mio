@@ -101,3 +101,55 @@ waza run_image(image: string, argv: []string, temporary: string, sequence: int64
     }
     kaesu result(packets.failures, "", "", duration, captured_out.data, captured_err.data);
 }
+
+kata ImagePreparation { error: string; code: string; }
+
+kata PackageExecution {
+    plan: tester.TestPlan;
+    package: string;
+    temporary: string;
+    shared: string;
+    image: []ImagePreparation;
+}
+
+waza prepare_package(package: string, bunko: string, temporary: string, index: int64) -> PackageExecution {
+    kaesu PackageExecution {
+        plan: tester.plan(".", package, bunko), package: package, temporary: temporary,
+        shared: string.concat(temporary, string.concat("/package-", string.concat(convert.format_int(index), ".native"))),
+        image: [] };
+}
+
+waza run_case(run: PackageExecution, name: string, sequence: int64) -> Result {
+    moshi (len(run.plan.dispatch) == 0) { kaesu execute(run.plan, run.package, name, run.temporary, sequence); }
+    // Build the shared image only when the first selected test needs it.
+    moshi (len(run.image) == 0) {
+        kaku built = tester.package_image(run.plan);
+        moshi (built.error != "") {
+            array.push(run.image, ImagePreparation { error: built.error, code: "E0605" });
+        } sore {
+            array.push(run.image, ImagePreparation { error: write_image(run.shared, built.bytes), code: "E_IO" });
+        }
+    }
+    kaku image = run.image[0];
+    moshi (image.error != "") { kaesu result([], image.code, image.error, 0, [], []); }
+    kaesu execute_dispatched(run.shared, name, run.temporary, sequence);
+}
+
+waza clean_package(run: PackageExecution) -> bool {
+    kaesu len(run.image) == 0 || run.image[0].error != "" || os.remove(run.shared) == 0;
+}
+
+kata PackageInfo {
+    error: string;
+    invalid_name: string;
+    invalid_path: string;
+    discovered: int64;
+}
+
+waza package_info(plan: tester.TestPlan) -> PackageInfo {
+    moshi (string.has_prefix(plan.error, "E0601") && len(plan.tests) > 0) {
+        kaku test = plan.tests[len(plan.tests) - 1];
+        kaesu PackageInfo { error: plan.error, invalid_name: test.name, invalid_path: test.path, discovered: len(plan.tests) };
+    }
+    kaesu PackageInfo { error: plan.error, invalid_name: "", invalid_path: "", discovered: len(plan.tests) };
+}
