@@ -141,6 +141,13 @@ koukai waza and_rr(a: Assembler, dst: int64, src: int64) -> unit { op_rr(a, 33, 
 koukai waza or_rr(a: Assembler, dst: int64, src: int64) -> unit { op_rr(a, 9, dst, src); }
 koukai waza xor_rr(a: Assembler, dst: int64, src: int64) -> unit { op_rr(a, 49, dst, src); }
 koukai waza cmp_rr(a: Assembler, left: int64, right: int64) -> unit { op_rr(a, 57, left, right); }
+// cmp left, [base + disp]
+koukai waza cmp_load(a: Assembler, left: int64, base: int64, disp: int64) -> unit {
+    moshi (!valid_register(a, left) || !valid_register(a, base)) { kaesu; }
+    rex(a, left, base);
+    byte(a, 59);
+    memory(a, left, base, disp);
+}
 koukai waza test_rr(a: Assembler, left: int64, right: int64) -> unit { op_rr(a, 133, left, right); }
 koukai waza xchg_rr(a: Assembler, left: int64, right: int64) -> unit { op_rr(a, 135, left, right); }
 koukai waza imul_rr(a: Assembler, dst: int64, src: int64) -> unit {
@@ -417,8 +424,15 @@ koukai waza mfence(a: Assembler) -> unit {
 }
 // xchg [base], reg (implicitly locked): sequentially consistent store.
 koukai waza xchg_store(a: Assembler, base: int64, reg: int64) -> unit {
+    xchg_store_width(a, base, reg, hai);
+}
+koukai waza xchg_store32(a: Assembler, base: int64, reg: int64) -> unit {
+    xchg_store_width(a, base, reg, iie);
+}
+waza xchg_store_width(a: Assembler, base: int64, reg: int64, wide: bool) -> unit {
     moshi (!valid_register(a, reg) || !valid_register(a, base)) { kaesu; }
-    rex(a, reg, base);
+    moshi (wide) { rex(a, reg, base); }
+    sore { byte(a, 64 + high(reg) * 4 + high(base)); }
     byte(a, 135);
     memory(a, reg, base, 0);
 }
@@ -446,9 +460,16 @@ koukai waza lock_xadd(a: Assembler, base: int64, reg: int64) -> unit {
 }
 // lock cmpxchg [base], desired : compares with rax, ZF=1 on success, rax=observed.
 koukai waza lock_cmpxchg(a: Assembler, base: int64, desired: int64) -> unit {
+    lock_cmpxchg_width(a, base, desired, hai);
+}
+koukai waza lock_cmpxchg32(a: Assembler, base: int64, desired: int64) -> unit {
+    lock_cmpxchg_width(a, base, desired, iie);
+}
+waza lock_cmpxchg_width(a: Assembler, base: int64, desired: int64, wide: bool) -> unit {
     moshi (!valid_register(a, desired) || !valid_register(a, base)) { kaesu; }
     byte(a, 240);
-    rex(a, desired, base);
+    moshi (wide) { rex(a, desired, base); }
+    sore { byte(a, 64 + high(desired) * 4 + high(base)); }
     byte(a, 15);
     byte(a, 177);
     memory(a, desired, base, 0);

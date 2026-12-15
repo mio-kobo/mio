@@ -63,6 +63,7 @@ def main():
         b"A post-advertisement mismatch\nB pre-syscall mismatch\n"
         b"C four kernel waiters\nD wake-all returned four waiters\n"
         b"G timeout across release and reacquire\nH EINTR and EINVAL\n"
+        b"I wake-one passed across four owners\n"
     )
     cases = [
         ("kernel", kernel, 0, expected_kernel, {}),
