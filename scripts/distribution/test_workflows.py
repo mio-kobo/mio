@@ -165,6 +165,62 @@ class MacOSQuotaTests(unittest.TestCase):
                 self.assertEqual(runners, expected_runners)
                 self.assertLessEqual(sum(runners), 1)
 
+    def test_darwin_stress_is_enabled_only_by_the_weekly_full_workflow(self):
+        full = load('ci-full.yml')
+        self.assertEqual(triggers(full)['schedule'], [{'cron': '19 19 * * 0'}])
+        self.assertIs(full['jobs']['native']['with']['comprehensive'], True)
+        self.assertEqual(full['jobs']['native']['with']['run_thread_stress'],
+                         "${{ github.event_name == 'schedule' }}")
+        native = load('native.yml')
+        self.assertNotIn('run_thread_stress', triggers(native)['workflow_dispatch']['inputs'])
+        self.assertIs(triggers(native)['workflow_call']['inputs']['run_thread_stress']['default'], False)
+        self.assertIn("github.event_name == 'schedule' && inputs.run_thread_stress",
+                      native['jobs']['platforms']['with']['run_thread_stress'])
+        platforms = load('native-platforms.yml')
+        self.assertIs(triggers(platforms)['workflow_call']['inputs']['run_thread_stress']['default'], False)
+        follower = platforms['jobs']['follower']['steps']
+        declaration = next(step['run'] for step in follower if '--run-thread-stress' in step.get('run', ''))
+        self.assertIn("github.event_name == 'schedule' && inputs.run_thread_stress && matrix.command == 'darwin'",
+                      declaration)
+
+    def test_darwin_candidates_reuse_the_full_bootstrap_only_when_both_are_in_scope(self):
+        steps = load('ci-pr.yml')['jobs']['apple']['steps']
+        native = next(step for step in steps if step.get('id') == 'platform-native')
+        packaging = next(step for step in steps if step.get('id') == 'packaging')
+        prepare = next(step for step in steps if '--disposable-checkout build/distribution-source' in step.get('run', ''))
+        self.assertLess(steps.index(prepare), steps.index(native))
+        self.assertEqual(prepare['if'], packaging['if'])
+        cases = ((True, True), (True, False), (False, True))
+        for run_native, run_package in cases:
+            with self.subTest(run_native=run_native, run_package=run_package):
+                env = dict(os.environ, RUN_DARWIN_NATIVE=str(run_native).lower(),
+                           RUN_DARWIN_PACKAGING=str(run_package).lower(), GITHUB_RUN_ATTEMPT='1')
+                stub = 'python() { printf "%s\\n" "$*"; }\n'
+                calls = []
+                for enabled, step, sha in ((run_native, native, 'original'), (run_package, packaging, 'candidate')):
+                    if enabled:
+                        result = subprocess.run(['bash', '-e', '-c', stub + step['run']],
+                                                env=dict(env, EXPECTED_SHA256=sha, PACKAGE_SHA256='candidate'),
+                                                capture_output=True, text=True, check=True)
+                        calls.extend(result.stdout.splitlines())
+                bootstraps = [call for call in calls if 'native_platforms.py darwin ' in call]
+                self.assertEqual(len(bootstraps), 1)
+                bootstrap = bootstraps[0]
+                self.assertEqual('--profile package' in bootstrap, not run_native)
+                self.assertNotIn('--run-thread-stress', bootstrap)
+                self.assertEqual('--expect-sha256 candidate' in bootstrap, run_package)
+                self.assertEqual('--original-sha256 original' in bootstrap, run_native and run_package)
+                self.assertEqual('--package-report build/apple-package-native' in bootstrap,
+                                 run_native and run_package)
+                if run_package:
+                    work = 'build/native/darwin-arm64/work' if run_native else 'build/apple-package-native/work'
+                    self.assertTrue(any(f'--compiler {work}/mio-B --core-compiler {work}/mio-core-B' in c for c in calls))
+                    self.assertTrue(any('--expect-profile darwin-arm64=package' in c for c in calls))
+                    self.assertTrue(any('scripts/distribution/verify.py' in c for c in calls))
+                    self.assertTrue(any('scripts/package_managers/test_install.py' in c for c in calls))
+                if run_native:
+                    self.assertTrue(any('--expect-profile darwin-arm64=full --run-examples' in c for c in calls))
+
     def test_pr_gates_accept_scoped_success_and_reject_missing_apple_evidence(self):
         jobs = load('ci-pr.yml')['jobs']
         cases = (
