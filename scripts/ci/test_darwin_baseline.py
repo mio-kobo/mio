@@ -1,3 +1,5 @@
+from argparse import Namespace
+import json
 from pathlib import Path
 import stat
 import subprocess
@@ -8,6 +10,88 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import native_platforms
+
+
+class DarwinQuickEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        work = TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+
+    def test_local_darwin_cli_stress_is_opt_in(self):
+        command = ["native_platforms.py", "darwin", "--stage-a", "mio-darwin-arm64",
+                   "--expect-sha256", "a" * 64, "--output", str(self.root)]
+        for opts, expected in (([], False), (["--run-thread-stress"], True)):
+            with (patch.object(sys, "argv", command + opts),
+                  patch.object(native_platforms, "follower") as follower):
+                native_platforms.main()
+            self.assertEqual(follower.call_args.args[1], "darwin-arm64")
+            self.assertIs(follower.call_args.args[0].run_thread_stress, expected)
+
+    def test_skipped_stress_is_optional_and_passes_full_summary(self):
+        report = native_platforms.Report("darwin-arm64", self.root / "native")
+        report.data["profile"] = "full"
+        report.check("cli-fixed-point", "PASS", "native")
+        native_platforms.skipped_darwin_thread_stress(report)
+        checks = report.checks[1:]
+        self.assertEqual({item["name"] for item in checks}, {
+            "darwin-thread-phases-baseline", "darwin-thread-phases", "darwin-thread-start-repeat",
+            "darwin-pthread-burst", "darwin-thread-observe",
+        })
+        self.assertTrue(all(item["status"] == "NOT_RUN" and not item["required"] and
+                            "--run-thread-stress" in item["reason"] for item in checks))
+        args = Namespace(reports=report.output, output=self.root / "summary", targets="darwin-arm64",
+                         expect_profile=["darwin-arm64=full"], run_examples=False)
+        self.assertEqual(native_platforms.summary(args), 0)
+
+    def test_package_evidence_preserves_bootstrap_failure_and_provenance(self):
+        report = native_platforms.Report("darwin-arm64", self.root / "native")
+        report.data["profile"] = "full"
+        report.data["distribution_input"] = {"version": "2.2.0-pr.test"}
+        report.hashes.update({"cli-B": "full", "core-cli-B": "core"})
+        report.check("cli-fixed-point", "PASS", "native")
+        report.check("core-cli-fixed-point", "FAIL", "native", "Core images differ")
+        output = self.root / "package"
+        native_platforms.save_package_report(report, output)
+        report.check("darwin-dylib", "PASS", "native")
+        data = json.loads((output / "report.json").read_text())
+        self.assertEqual(data["profile"], "package")
+        for key in ("source_sha", "distribution_input", "run", "hashes"):
+            self.assertEqual(data[key], report.data[key])
+        self.assertEqual(data["checks"][:2], report.checks[:2])
+        self.assertEqual(data["failed_required"], ["core-cli-fixed-point"])
+        self.assertEqual(report.data["profile"], "full")
+
+    def test_original_cross_check_requires_matching_manifest_and_native_image(self):
+        original = self.root / "original"
+        prepared = original / "build/distribution-source"
+        work = self.root / "work"
+        work.mkdir()
+        stage = self.root / "mio-darwin-arm64"
+        stage.write_bytes(b"original")
+        digest = native_platforms.sha256(stage)
+        (self.root / "manifest.json").write_text(json.dumps({"darwin-arm64": {"sha256": digest}}))
+
+        def build(report, label, compiler, entry, target, output, *, cwd, env):
+            self.assertEqual(compiler.read_bytes(), b"original")
+            self.assertEqual((cwd, env["MIO_BUNKO"]), (original, original / "bunko"))
+            output.write_bytes(native_image)
+            return True, "", 1
+
+        for expected, native_image, failed in (
+            (digest, b"original", []),
+            (digest, b"different", ["original-cross-equals-native"]),
+            ("0" * 64, b"original", ["original-stage-a-sha256"]),
+        ):
+            with self.subTest(expected=expected, native_image=native_image):
+                report = native_platforms.Report("darwin-arm64", self.root / "report")
+                report.data["distribution_input"] = {"version": "2.2.0-pr.test"}
+                with (patch.object(native_platforms, "ROOT", prepared),
+                      patch.object(native_platforms, "resolve_git_root", return_value=original),
+                      patch.object(native_platforms, "cli_build", side_effect=build) as compiler):
+                    native_platforms.check_original_cross_build(report, "darwin-arm64", work, stage, expected)
+                self.assertEqual(compiler.call_count, int(expected == digest))
+                self.assertEqual(report.data["failed_required"], failed)
 
 
 def make_repo(root: Path, include_kiso: bool = True) -> tuple[Path, str]:

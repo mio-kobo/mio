@@ -1,0 +1,100 @@
+yobu "kiso/aot/arm64";
+yobu "kiso/aot/macho";
+yobu "kiso/aot/sign";
+yobu "kiso/array";
+yobu "kiso/encoding/mttd";
+yobu "kiso/fs";
+yobu "kiso/math";
+yobu "kiso/os";
+yobu "kiso/runtime/os/darwin";
+yobu "kiso/string";
+
+// Eight test-only data words after the production runtime. No managed objects.
+teisu gate_base = 1 + trace_runtime_words;
+waza data_store(code: arm64.Assembler, patches: []macho.AddressPatch, off: int64, r: int64) -> unit {
+    attached_data_address(code, patches, gate_base + off, 14);
+    emit(code, arm64.str_x(r, 14, 0));
+}
+waza signal_gate(code: arm64.Assembler, patches: []macho.AddressPatch, off: int64) -> unit {
+    attached_data_address(code, patches, gate_base + off, 14);
+    wr_num(code, 13, 1);
+    emit(code, arm64.stlr_x(13, 14));
+}
+waza wait_gate(code: arm64.Assembler, patches: []macho.AddressPatch, off: int64, loop: string, done: string) -> unit {
+    arm64.assembler_label(code, loop);
+    attached_data_address(code, patches, gate_base + off, 14);
+    emit(code, arm64.ldar_x(13, 14));
+    arm64.assembler_cbnz_x(code, 13, done);
+    wr_num(code, 0, 0); wr_num(code, 1, 0); wr_num(code, 2, 1);
+    trace_syscall(code, 230); // sleep up to 1 ms between checks
+    arm64.assembler_b(code, loop);
+    arm64.assembler_label(code, done);
+}
+waza writer_accepted(code: arm64.Assembler, patches: []macho.AddressPatch) -> unit {
+    emit(code, arm64.ldar_x(13, 20)); // actual writer state acquired
+    data_store(code, patches, 3, 13);
+    signal_gate(code, patches, 0);
+    moshi (arm64.assembler_label_word(code, "early") < 0) {
+        kaku gate = 1;
+        moshi (arm64.assembler_label_word(code, "held") >= 0) { gate = 8; } // never released
+        wait_gate(code, patches, gate, "writer_wait_main", "writer_continue");
+    }
+}
+waza close_waiting(code: arm64.Assembler, patches: []macho.AddressPatch) -> unit {
+    emit(code, arm64.stp_pre_x(13, 14, 31, -16)); // preserve the production counter and frequency
+    data_store(code, patches, 4, 11);
+    signal_gate(code, patches, 1);
+    emit(code, arm64.ldp_post_x(13, 14, 31, 16));
+}
+waza dump_state(code: arm64.Assembler, patches: []macho.AddressPatch) -> unit {
+    emit(code, arm64.stp_pre_x(1, 2, 31, -16)); // diagnostic message and length
+    attached_data_address(code, patches, 2, 13);
+    emit(code, arm64.ldar_x(13, 13));
+    data_store(code, patches, 7, 13);
+    attached_data_address(code, patches, gate_base + 3, 1);
+    wr_num(code, 0, 1); wr_num(code, 2, 40); trace_syscall(code, 4);
+    emit(code, arm64.ldp_post_x(1, 2, 31, 16));
+}
+waza writer_returned(code: arm64.Assembler, patches: []macho.AddressPatch) -> unit {
+    data_store(code, patches, 5, 0);
+    emit(code, arm64.read_nzcv(13));
+    data_store(code, patches, 6, 13);
+    moshi (arm64.assembler_label_word(code, "kill_flush") >= 0) {
+        dump_state(code, patches);
+        trace_syscall(code, 20);
+        wr_num(code, 1, 17); trace_syscall(code, 37); // SIGSTOP before publishing the kernel result
+        wr_num(code, 0, 97); trace_syscall(code, 1);
+    }
+}
+waza build_probe() -> unit {
+    kaku args = os.arguments();
+    kaku constants = mttd.header(1, "writer-canary", iie, iie);
+    kaku path = len(constants);
+    array.append_all(constants, string.to_bytes("capture.mttd")); array.push(constants, uint8(0));
+    kaku messages = append_recording_messages(constants, "INIT\n", RecordingDiagnostics {
+        sequence_limit: "LIMIT\n", sync_failed: "E_TRACE_SYNC could not synchronize the trace file\n" });
+    kaku code = arm64.assembler();
+    arm64.assembler_label(code, "trace_enabled");
+    arm64.assembler_label(code, args[2]);
+    kaku patches: []macho.AddressPatch = [];
+    emit(code, arm64.movn_x(13, 0, 0));
+    data_store(code, patches, 5, 13); // syscall has not run
+    arm64.assembler_bl(code, "trace_init");
+    trace_event(code, mttd.process_start, 31, 31, 31);
+    kaku gate = 0;
+    moshi (args[2] == "early") { gate = 2; }
+    wait_gate(code, patches, gate, "main_wait", "main_before_finish");
+    arm64.assembler_bl(code, "trace_finish");
+    dump_state(code, patches);
+    wr_num(code, 0, 0); trace_syscall(code, 1);
+    emit_trace_runtime(code, patches, 1, 0, path, messages, hai, 0);
+    kaku assembled = arm64.assembler_assemble(code);
+    moshi (assembled.error != mu) { math.fail("invalid test labels"); }
+    kaku spec = macho.ImageSpec {words: assembled.words, constants: constants, globals: 0, patches: patches};
+    kaku image = darwin.executable_appended(spec, ["_pthread_create"], trace_runtime_words + 10);
+    moshi (image.error != "") { math.fail(image.error); }
+    kaku signed = sign.adhoc_linked(image.bytes);
+    moshi (signed.error != "") { math.fail(signed.error); }
+    moshi (fs.write_all(args[1], signed.bytes).error != mu || os.chmod(args[1],448)!=0) { math.fail("write error"); }
+}
+build_probe();
