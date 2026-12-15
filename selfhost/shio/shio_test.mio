@@ -78,3 +78,55 @@ waza test_ast_transfer_and_body_only_interface() -> unit {
     kaku c = summarize("unit.mio", different, parser.parse(different));
     testing.expect(a.body != b.body && a.iface == b.iface && a.iface != c.iface, "separate interface and body changes");
 }
+
+waza test_system_cache_paths_and_overrides() -> unit {
+    kaku env = CacheEnvironment {
+        mio_cache: "", home: "/Users/name", xdg_cache_home: "/custom/xdg",
+        local_app_data: "C:\\Users\\name\\Local", user_profile: "D:\\Users\\name"
+    };
+    testing.expect(resolve_cache_root("", "darwin-arm64", env) == "/Users/name/Library/Caches/mio/shio", "macOS default");
+    testing.expect(resolve_cache_root("", "linux-amd64", env) == "/custom/xdg/mio/shio", "Linux XDG cache");
+    testing.expect(resolve_cache_root("", "windows-amd64", env) == "C:/Users/name/Local/mio/shio", "Windows LOCALAPPDATA cache");
+    kaku fallback = CacheEnvironment {
+        mio_cache: "", home: "/home/name", xdg_cache_home: "relative-xdg",
+        local_app_data: "", user_profile: "D:\\Users\\name"
+    };
+    testing.expect(resolve_cache_root("", "linux-arm64", fallback) == "/home/name/.cache/mio/shio", "Linux home fallback");
+    testing.expect(resolve_cache_root("", "windows-arm64", fallback) == "D:/Users/name/AppData/Local/mio/shio", "Windows profile fallback");
+    kaku override = CacheEnvironment {
+        mio_cache: "/custom/mio-cache", home: "/Users/name", xdg_cache_home: "/custom/xdg",
+        local_app_data: "", user_profile: ""
+    };
+    testing.expect(resolve_cache_root("", "darwin-amd64", override) == "/custom/mio-cache", "MIO_CACHE overrides the platform default");
+    testing.expect(resolve_cache_root("/explicit", "darwin-amd64", override) == "/explicit", "explicit path overrides MIO_CACHE");
+    kaku absent = CacheEnvironment { mio_cache: "", home: "", xdg_cache_home: "", local_app_data: "", user_profile: "" };
+    testing.expect(resolve_cache_root("", "windows-amd64", absent) == "" &&
+        resolve_cache_root("", "linux-amd64", absent) == "" &&
+        resolve_cache_root("", "darwin-arm64", absent) == "", "no project-local fallback");
+}
+
+waza test_cleanup_preserves_foreign_buckets_and_files() -> unit {
+    kaku parent = "/tmp";
+    moshi (!fs.is_dir(parent)) { parent = os.getenv("TEMP"); }
+    moshi (!fs.is_dir(parent)) { testing.skip("no test scratch directory"); kaesu; }
+    kaku root = path.join(windows_separators(parent), string.concat("mio-shio-clean-test-", convert.format_int(os.pid())));
+    moshi (fs.create_dir(root).error != mu) { testing.fail("cache scratch directory"); kaesu; }
+    kaku user_file = path.join(root, "keep");
+    fs.write_all(user_file, [uint8(42)]);
+    testing.expect(cache_bucket(user_file, "not a directory") == "", "unusable roots disable caching");
+    kaku bucket = cache_bucket(root, "owned");
+    kaku hash = digest(string.to_bytes("foreign"));
+    kaku prefix = path.join(root, string.concat("builds/", hash_prefix(hash)));
+    fs.create_dir(prefix);
+    kaku foreign = path.join(prefix, hash);
+    fs.create_dir(foreign);
+    kaku foreign_file = path.join(foreign, "native");
+    fs.write_all(foreign_file, [uint8(13)]);
+    kaku stamp = snapshot([], "owned");
+    store_artifact(bucket, "native", stamp, [uint8(8)]);
+    testing.expect(len(artifact_hit(bucket, "native", stamp)) == 1, "owned bucket can store artifacts");
+    testing.expect(clean_cache(root) && clean_cache(root), "clean succeeds twice");
+    testing.expect(!fs.exists(bucket) && fs.is_file(user_file) && fs.is_file(foreign_file), "only owned buckets were removed");
+    os.remove(foreign_file); os.remove_dir(foreign); os.remove_dir(prefix);
+    os.remove_dir(path.join(root, "builds")); os.remove(user_file); os.remove_dir(root);
+}

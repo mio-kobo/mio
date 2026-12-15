@@ -2,6 +2,7 @@ yobu "selfhost/frontend";
 yobu "selfhost/shio";
 yobu "selfhost/i18n";
 yobu "kiso/encoding/mochi";
+yobu "kiso/encoding/json";
 yobu "kiso/aot/lower";
 yobu "kiso/aot/macho";
 yobu "kiso/aot/sign";
@@ -323,10 +324,28 @@ koukai waza build_shio_source(root: string, entry: string, bunko: string, target
     kaesu build_shio_with_identity(root, entry, bunko, target, jobs, directory, identity, gc_stress, verbose);
 }
 
+waza shio_build_context(root: string, entry: string, bunko: string, target: string,
+    identity: string, gc_stress: bool) -> string {
+    kaku parts = [identity, target, frontend.source_identity(root),
+        frontend.source_package_identity(root, entry, bunko), frontend.source_identity(bunko)];
+    kaku out = string.new_builder();
+    kaku at = 0;
+    aida (at < len(parts)) {
+        string.write_string(out, json.quote(parts[at]));
+        at = at + 1;
+    }
+    moshi (gc_stress) { string.write_string(out, "gc-stress"); }
+    kaesu string.builder_string(out);
+}
+
 waza build_shio_with_identity(root: string, entry: string, bunko: string, target: string, jobs: int64,
-    directory: string, identity: string, gc_stress: bool, verbose: bool) -> NativeBuildResult {
-    kaku context = string.concat(identity, target);
-    moshi (gc_stress) { context = string.concat(context, "-gc-stress"); }
+    cache_root: string, identity: string, gc_stress: bool, verbose: bool) -> NativeBuildResult {
+    kaku context = "";
+    kaku directory = "";
+    moshi (cache_root != "" && identity != "") {
+        context = shio_build_context(root, entry, bunko, target, identity, gc_stress);
+        directory = shio.cache_bucket(cache_root, context);
+    }
     kaku windows = string.has_prefix(host_target(), "windows-");
     kaku quota = shio.compute_stage_quotas(jobs, windows);
     kaku build = frontend.ShioBuild {

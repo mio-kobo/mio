@@ -231,6 +231,27 @@ waza report_recording_path(language: string, path: string) -> unit {
     fs.close(file);
 }
 
+waza clean_command(args: []string) -> unit {
+    kaku cache = iie;
+    kaku directory = "";
+    kaku at = 2;
+    aida (at < len(args)) {
+        kaku option = args[at];
+        moshi (option == "--help" || option == "-h") { show_help(cli_language, "clean"); kaesu; }
+        moshi (option == "--cache") { cache = hai; at = at + 1; tsuzuku; }
+        moshi (option == "--cache-dir") {
+            moshi (at + 1 >= len(args) || args[at + 1] == "") {
+                fail(error_message("E_OPTIONS", i18n.key_err_missing_value, option), 2); kaesu;
+            }
+            directory = args[at + 1]; at = at + 2; tsuzuku;
+        }
+        fail(error_message("E_OPTIONS", i18n.key_err_unknown_option, option), 2); kaesu;
+    }
+    moshi (!cache) { fail(error_message("E_OPTIONS", i18n.key_err_clean_cache_flag, ""), 2); kaesu; }
+    directory = shio.selected_cache_root(directory, pipeline.host_target());
+    moshi (!shio.clean_cache(directory)) { fail(error_message("E_CACHE", i18n.key_err_clean_shio, ""), 1); }
+}
+
 waza run() -> unit {
     kaku arguments = os.arguments();
     moshi (len(arguments) > 1 && arguments[1] == "__shio-parse-worker") {
@@ -250,6 +271,7 @@ waza run() -> unit {
     kaku args = globals.rest;
     moshi (len(args) < 2) { show_help(language, ""); kaesu; }
     kaku command = args[1];
+    moshi (command == "clean") { clean_command(args); kaesu; }
     moshi (command == "trace") { os.exit(trace_command(args, language)); kaesu; }
     moshi (command == "test") { os.exit(testrunner.command(args, language, color, selected_theme)); kaesu; }
     moshi (command == "fmt") {
@@ -280,6 +302,7 @@ waza run() -> unit {
     kaku emit_dll = iie;
     kaku jobs = 1;
     kaku incremental = iie;
+    kaku cache_override = "";
     kaku shio_option = "";
     kaku recording = iie;
     kaku record_path = "";
@@ -287,6 +310,12 @@ waza run() -> unit {
         kaku option = args[at];
         moshi (option == "--incremental") {
             incremental = hai; shio_option = option; at = at + 1; tsuzuku;
+        }
+        moshi (option == "--cache-dir") {
+            moshi (at + 1 >= len(args) || args[at + 1] == "") {
+                fail(error_message("E_OPTIONS", i18n.key_err_missing_value, option), 2); kaesu;
+            }
+            cache_override = args[at + 1]; shio_option = option; at = at + 2; tsuzuku;
         }
         moshi (option == "-j" || option == "--jobs") {
             moshi (at + 1 >= len(args)) { fail(error_message("E_OPTIONS", i18n.key_test_invalid_jobs, ""), 2); kaesu; }
@@ -413,6 +442,9 @@ waza run() -> unit {
         sore { array.push(entries, option); } } } } }
         at = at + 1;
     }
+    moshi (cache_override != "" && !incremental) {
+        fail(error_message("E_OPTIONS", i18n.key_err_cache_dir_incremental, ""), 2); kaesu;
+    }
     moshi (shio_option != "" && (command != "build" || build_kind != "exe" || shared ||
         emit_mochi || emit_object || emit_dll || recording || observe || symbols != "" || len(link_raw) != 0 ||
         string.has_suffix(entry, ".mochi"))) {
@@ -483,7 +515,7 @@ waza run() -> unit {
     kaku facade = "";
     moshi (incremental || jobs > 1) {
         kaku cache = "";
-        moshi (incremental) { cache = string.concat(output, ".shio"); }
+        moshi (incremental) { cache = shio.selected_cache_root(cache_override, host); }
         compiled = pipeline.build_shio_source(".", entry, bunko, target, jobs, cache, gc_stress, opts.verbose);
     }
     sore { moshi (recording) {
