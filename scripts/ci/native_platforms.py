@@ -2026,7 +2026,7 @@ def follower(args, target):
             return finish(report)
         smoke(report, cli, target, work)
         if target == "darwin-arm64":
-            for suite in ("core", "gc", "threads", "header", "reader", "records", "checks", "inspect", "build", "options"):
+            for suite in ("core", "publication", "gc", "threads", "header", "reader", "records", "checks", "inspect", "build", "options"):
                 flight_recorder_check(report, cli, suite)
             flight_recorder_check(report, cli)
             darwin_profile(report, cli, work)

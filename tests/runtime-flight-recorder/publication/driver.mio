@@ -1,0 +1,102 @@
+yobu "kiso/aot/arm64";
+yobu "kiso/aot/macho";
+yobu "kiso/aot/sign";
+yobu "kiso/array";
+yobu "kiso/encoding/mttd";
+yobu "kiso/fs";
+yobu "kiso/math";
+yobu "kiso/os";
+yobu "kiso/runtime/os/darwin";
+yobu "kiso/string";
+
+waza install_ring(code: arm64.Assembler, patches: []macho.AddressPatch, offset: int64) -> unit {
+    attached_data_address(code, patches, 1, 9);
+    emit(code, arm64.ldr_x(9, 9, 0));
+    emit(code, arm64.add_imm_x(9, 9, mttd.header_bytes, iie));
+    trace_image_address(code, patches, macho.const_target(), offset, 10);
+    wr_num(code, 11, mttd.ring_bytes / 16);
+    arm64.assembler_label(code, "copy_seed");
+    emit(code, arm64.ldp_x(12, 13, 10, 0));
+    emit(code, arm64.stp_x(12, 13, 9, 0));
+    emit(code, arm64.add_imm_x(9, 9, 16, iie));
+    emit(code, arm64.add_imm_x(10, 10, 16, iie));
+    emit(code, arm64.sub_imm_x(11, 11, 1, iie));
+    arm64.assembler_cbnz_x(code, 11, "copy_seed");
+}
+
+// The probe jumps away only after the selected production instruction has run.
+// It edits this private image before signing; each checked instruction must occur exactly once in trace_record.
+waza stop_after(words: []uint32, first: int64, stop: int64, instruction: uint32) -> unit {
+    kaku found = -1;
+    kaku i = first;
+    aida (i < stop) {
+        moshi (words[i] == instruction) {
+            moshi (found >= 0) { math.fail("ambiguous publication instruction"); }
+            found = i;
+        }
+        i = i + 1;
+    }
+    moshi (found < first || found + 1 >= stop) { math.fail("missing publication instruction"); }
+    words[found + 1] = arm64.b(stop - found - 1).word;
+}
+
+waza build_probe() -> unit {
+    kaku args = os.arguments();
+    moshi (len(args) != 4) { math.fail("expected image, ring seed and mode"); }
+    kaku seed = fs.read_all(args[2]);
+    moshi (seed.error != mu || len(seed.data) != mttd.ring_bytes) { math.fail("invalid ring seed"); }
+    kaku mode = args[3];
+    kaku constants = mttd.header(1, "publication", iie, iie);
+    kaku path = len(constants);
+    array.append_all(constants, string.to_bytes("capture.mttd"));
+    array.push(constants, uint8(0));
+    kaku messages = append_recording_messages(constants, "test init error\n", RecordingDiagnostics {
+        sequence_limit: "E_TRACE_SEQUENCE_LIMIT bounded test\n", sync_failed: "test sync error\n" });
+    aida (len(constants) != (len(constants) / 16) * 16) { array.push(constants, uint8(0)); }
+    kaku seed_offset = len(constants);
+    array.append_all(constants, seed.data);
+
+    kaku code = arm64.assembler();
+    kaku patches: []macho.AddressPatch = [];
+    arm64.assembler_label(code, "trace_enabled");
+    arm64.assembler_bl(code, "trace_init");
+    install_ring(code, patches, seed_offset);
+    moshi (mode != "finish") {
+        wr_num(code, 19, 96);
+        wr_num(code, 20, 102);
+        trace_event(code, mttd.alloc, 19, 31, 20);
+    }
+    moshi (mode == "overflow") {
+        // Capture all bytes at MAX before attempting an unrepresentable GC_START.
+        attached_data_address(code, patches, 1, 9);
+        emit(code, arm64.ldr_x(1, 9, 0));
+        wr_num(code, 0, 1); wr_num(code, 2, mttd.file_bytes(1)); trace_syscall(code, 4);
+        wr_num(code, 19, 1);
+        trace_event(code, mttd.gc_start, 19, -1, 31);
+    }
+    arm64.assembler_bl(code, "trace_finish");
+    wr_num(code, 0, 0); trace_syscall(code, 1);
+    emit_trace_runtime(code, patches, 1, 0, path, messages, hai, 0);
+
+    kaku stop = len(code.words);
+    trace_syscall(code, 20); // Darwin getpid
+    wr_num(code, 1, 17); trace_syscall(code, 37); // kill(getpid(), SIGSTOP)
+    wr_num(code, 0, 97); trace_syscall(code, 1);
+    kaku assembled = arm64.assembler_assemble(code);
+    moshi (assembled.error != mu) { math.fail("probe assembly failed"); }
+    moshi (mode != "finish" && mode != "overflow") {
+        kaku instruction = arm64.dmb_ishst().word;
+        moshi (mode == "payload") { instruction = arm64.stp_x(10, 11, 16, 32).word; }
+        sore { moshi (mode == "checksum") { instruction = arm64.str_x(16, 14, 56).word; }
+        sore { moshi (mode == "head") { instruction = arm64.stlr_x(17, 15).word; }
+        sore { moshi (mode != "invalidate") { math.fail("unknown publication stage"); } } } }
+        stop_after(assembled.words, arm64.assembler_label_word(code, "trace_record"), stop, instruction);
+    }
+    kaku spec = macho.ImageSpec {words: assembled.words, constants: constants, globals: 0, patches: patches};
+    kaku image = darwin.executable_appended(spec, ["_pthread_create"], trace_runtime_words);
+    moshi (image.error != "") { math.fail(image.error); }
+    kaku signed = sign.adhoc_linked(image.bytes);
+    moshi (signed.error != "") { math.fail(signed.error); }
+    moshi (fs.write_all(args[1], signed.bytes).error != mu || os.chmod(args[1], 448) != 0) { math.fail("write failed"); }
+}
+build_probe();
