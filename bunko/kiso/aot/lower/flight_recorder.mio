@@ -14,6 +14,7 @@ teisu trace_done_offset = 120;
 teisu trace_ring_cycle = 8;
 teisu trace_closing = 1;
 teisu trace_writer_failed = 2;
+teisu trace_flushing = 3;
 
 koukai kata Recording { path: string; runtime: string; init_message: string; }
 
@@ -261,18 +262,18 @@ waza emit_trace_runtime(code: arm64.Assembler, patches: []macho.AddressPatch, da
     attached_data_address(code, patches, data_word + trace_overflow_word, 9);
     emit(code, arm64.ldar_x(10, 9));
     arm64.assembler_cbnz_x(code, 10, "trace_limit_error");
-    moshi (worker_roots_enabled(code)) { arm64.assembler_cbnz_x(code, 11, "trace_finish_return"); }
+    moshi (worker_roots_enabled(code)) {
+        moshi (persisted) {
+            // A departing main thread reports a known writer error even with live producers.
+            attached_data_address(code, patches, data_word + 1, 9);
+            emit(code, arm64.ldar_x(10, 9));
+            emit(code, arm64.sub_imm_x(10, 10, trace_writer_failed, iie));
+            arm64.assembler_cbz_x(code, 10, "trace_sync_error");
+        }
+        arm64.assembler_cbnz_x(code, 11, "trace_finish_return");
+    }
     moshi (persisted) {
-        // Closing takes over durability from the periodic writer. The helper
-        // only ever syncs existing bytes, so an overlapping flush is harmless.
-        // An earlier reported helper error prevents a complete seal.
-        attached_data_address(code, patches, data_word + 1, 9);
-        wr_num(code, 10, trace_closing);
-        arm64.assembler_label(code, "trace_claim_close");
-        emit(code, arm64.ldxr_x(11, 9, hai));
-        arm64.assembler_cbnz_x(code, 11, "trace_sync_error");
-        emit(code, arm64.stxr_x(12, 10, 9, hai));
-        arm64.assembler_cbnz_x(code, 12, "trace_claim_close");
+        emit_trace_claim_close(code, patches, data_word);
         emit_trace_sync(code, patches, data_word, bytes);
         arm64.assembler_b_cond(code, 2, "trace_sync_error");
     }
@@ -310,6 +311,36 @@ waza trace_syscall(code: arm64.Assembler, number: int64) -> unit {
     emit(code, arm64.svc(128));
 }
 
+// Closing claims idle once every accepted MS_ASYNC has published its result.
+// While the writer owns the operation, allow one second of counter ticks.
+waza emit_trace_claim_close(code: arm64.Assembler, patches: []macho.AddressPatch, data_word: int64) -> unit {
+    attached_data_address(code, patches, data_word + 1, 9);
+    observation_word(code, 3577471053); // MRS x13, CNTVCT_EL0
+    observation_word(code, 3577470990); // MRS x14, CNTFRQ_EL0
+    wr_num(code, 10, trace_closing);
+    arm64.assembler_label(code, "trace_claim_close");
+    emit(code, arm64.ldxr_x(11, 9, hai));
+    arm64.assembler_cbz_x(code, 11, "trace_close_idle");
+    emit(code, arm64.clrex());
+    emit(code, arm64.sub_imm_x(12, 11, trace_flushing, iie));
+    arm64.assembler_cbnz_x(code, 12, "trace_sync_error");
+    observation_word(code, 3577471052); // MRS x12, CNTVCT_EL0
+    emit(code, arm64.sub_x(12, 12, 13));
+    emit(code, arm64.cmp_x(12, 14));
+    arm64.assembler_b_cond(code, 2, "trace_sync_error"); // elapsed >= one second
+    wr_num(code, 0, 0);
+    wr_num(code, 1, 0);
+    wr_num(code, 2, 1);
+    trace_syscall(code, 230); // poll(NULL, 0, 1 ms)
+    arm64.assembler_b_cond(code, 3, "trace_claim_close");
+    emit(code, arm64.cmp_imm_x(0, 4, iie)); // EINTR
+    arm64.assembler_b_cond(code, 1, "trace_sync_error");
+    arm64.assembler_b(code, "trace_claim_close");
+    arm64.assembler_label(code, "trace_close_idle");
+    emit(code, arm64.stxr_x(12, 10, 9, hai));
+    arm64.assembler_cbnz_x(code, 12, "trace_claim_close");
+}
+
 waza emit_trace_sync(code: arm64.Assembler, patches: []macho.AddressPatch, data_word: int64, bytes: int64) -> unit {
     attached_data_address(code, patches, data_word, 9);
     emit(code, arm64.ldr_x(0, 9, 0));
@@ -336,13 +367,23 @@ waza emit_trace_writer(code: arm64.Assembler, patches: []macho.AddressPatch, dat
     arm64.assembler_b_cond(code, 0, "trace_writer_wait");
     arm64.assembler_b(code, "trace_writer_error");
     arm64.assembler_label(code, "trace_writer_flush");
-    emit(code, arm64.ldar_x(9, 20));
+    wr_num(code, 10, trace_flushing);
+    arm64.assembler_label(code, "trace_writer_claim");
+    emit(code, arm64.ldxr_x(9, 20, hai));
     arm64.assembler_cbnz_x(code, 9, "trace_writer_exit");
+    emit(code, arm64.stxr_x(11, 10, 20, hai));
+    arm64.assembler_cbnz_x(code, 11, "trace_writer_claim");
     move_x(code, 0, 19);
     wr_num(code, 1, bytes);
     wr_num(code, 2, 1); // MS_ASYNC
     trace_syscall(code, 65); // msync
-    arm64.assembler_b_cond(code, 3, "trace_writer_wait");
+    arm64.assembler_b_cond(code, 2, "trace_flush_failed");
+    emit(code, arm64.stlr_x(31, 20)); // successful flush releases ownership
+    arm64.assembler_b(code, "trace_writer_wait");
+    arm64.assembler_label(code, "trace_flush_failed");
+    wr_num(code, 10, trace_writer_failed);
+    emit(code, arm64.stlr_x(10, 20));
+    arm64.assembler_b(code, "trace_writer_exit");
     arm64.assembler_label(code, "trace_writer_error");
     wr_num(code, 10, trace_writer_failed);
     arm64.assembler_label(code, "trace_report_error");
