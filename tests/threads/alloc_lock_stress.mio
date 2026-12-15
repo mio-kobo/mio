@@ -1,6 +1,6 @@
 // Allocation-lock stress program (Darwin thread build, MIO_ALLOC_LOCK_STRESS image; also runs unchanged on every other target). Five mutators
 // allocate structs with managed fields, enum values, arrays of structs and linked lists in tight loops while a rolling window of survivors is
-// mutated in place (element stores into older arrays and array growth are Epoch-owning mutations) and every few allocations a collection runs.
+// mutated in place (older arrays receive young references through element stores and growth) and every few allocations a collection runs.
 // Each result is compared with the same function run sequentially: a lost, duplicated, torn or half-initialized allocation, or an object
 // freed under a lock-path allocation, changes a total or faults.
 yobu "kiso/thread";
@@ -47,6 +47,12 @@ waza churn(seed: int64, rounds: int64) -> int64 {
         kaku k = 0;
         aida (k < len(keep)) {
             kaku b = keep[k];
+            moshi (k == 0 && round - (round / 16) * 16 == 0) {
+                kaku saved_length = len(b.items);
+                array.reserve(b.items, 32);
+                array.append_all(b.items, [Node { value: round, next: head }]);
+                array.truncate(b.items, saved_length);
+            }
             array.push(b.items, Node { value: round + k, next: head });
             b.items[0] = Node { value: b.items[0].value + 1, next: head };
             moshi (len(b.items) > 6) { keep[k] = Box { tag: b.tag + 1, items: [b.items[0]] }; }
