@@ -16,8 +16,25 @@ concurrency:
   group: web-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      web: ${{ steps.scope.outputs.web }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/ci/path_scope.py
   web:
-    name: Web / linux-amd64 + Chromium
+    needs: scope
+    if: needs.scope.outputs.web == 'true'
+    name: Web / linux-amd64 + Chromium tests
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -30,7 +47,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: go.mod
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -83,3 +101,26 @@ jobs:
           path: build/web/
           if-no-files-found: error
           retention-days: 14
+  gate:
+    name: Web / linux-amd64 + Chromium
+    if: always()
+    needs: [scope, web]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          TEST_RESULT: ${{ needs.web.result }}
+          EXPECTED: ${{ needs.scope.outputs.web == 'true' }}
+          DOCS_ONLY: ${{ needs.scope.outputs.docs_only }}
+        run: |
+          set -eu
+          test "$SCOPE_RESULT" = success
+          if [ "$EXPECTED" = true ]; then
+            test "$TEST_RESULT" = success
+          else
+            test "$TEST_RESULT" = skipped
+            reason="out of scope"
+            if [ "$DOCS_ONLY" = true ]; then reason="docs-only"; fi
+            echo "SKIPPED ($reason)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
