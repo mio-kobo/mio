@@ -260,16 +260,37 @@ jobs:
         with:
           name: ${{ needs.native-platforms.outputs.stage_a_artifact }}
           path: build/apple-stage-a
+      - uses: actions/download-artifact@v4
+        if: env.RUN_DARWIN_PACKAGING == 'true'
+        with:
+          name: ${{ needs.distribution.outputs.stage_a_artifact }}
+          path: build/apple-package-stage-a
+      - name: Prepare Darwin candidate inputs
+        if: env.RUN_DARWIN_PACKAGING == 'true'
+        run: python scripts/distribution/prepare.py --disposable-checkout build/distribution-source
       - id: platform-native
         name: Native fixed points, platform suite and examples
         if: env.RUN_DARWIN_NATIVE == 'true'
         env:
           EXPECTED_SHA256: ${{ needs.native-platforms.outputs.darwin_sha }}
+          PACKAGE_SHA256: ${{ needs.distribution.outputs.darwin_sha }}
         run: |
           test -n "$EXPECTED_SHA256"
-          python scripts/ci/native_platforms.py darwin --stage-a build/apple-stage-a/mio-darwin-arm64             --expect-sha256 "$EXPECTED_SHA256" --output build/native/darwin-arm64 --run-examples
-          python scripts/ci/native_platforms.py summary --reports build/native/darwin-arm64 --output build/apple-native-summary             --targets darwin-arm64 --expect-profile darwin-arm64=full --run-examples
-          python scripts/ci/bunko_matrix.py --check --reports build/native/darwin-arm64 --output build/apple-native-summary             --platforms darwin-arm64 --require-pass
+          script=scripts/ci/native_platforms.py
+          args=(--stage-a build/apple-stage-a/mio-darwin-arm64 --expect-sha256 "$EXPECTED_SHA256")
+          if [[ "$RUN_DARWIN_PACKAGING" == true ]]; then
+            test -n "$PACKAGE_SHA256"
+            script=build/distribution-source/$script
+            args=(--stage-a build/apple-package-stage-a/mio-darwin-arm64 --expect-sha256 "$PACKAGE_SHA256"
+              --original-stage-a build/apple-stage-a/mio-darwin-arm64 --original-sha256 "$EXPECTED_SHA256"
+              --package-report build/apple-package-native)
+          fi
+          python "$script" darwin "${args[@]}" --output build/native/darwin-arm64 \
+            --run-examples
+          python scripts/ci/native_platforms.py summary --reports build/native/darwin-arm64 \
+            --output build/apple-native-summary --targets darwin-arm64 --expect-profile darwin-arm64=full --run-examples
+          python scripts/ci/bunko_matrix.py --check --reports build/native/darwin-arm64 \
+            --output build/apple-native-summary --platforms darwin-arm64 --require-pass
       - uses: actions/upload-artifact@v4
         if: always() && env.RUN_DARWIN_NATIVE == 'true'
         with:
@@ -283,22 +304,26 @@ jobs:
             build/apple-native-summary/
           if-no-files-found: warn
           retention-days: 7
-      - uses: actions/download-artifact@v4
-        if: env.RUN_DARWIN_PACKAGING == 'true'
-        with:
-          name: ${{ needs.distribution.outputs.stage_a_artifact }}
-          path: build/apple-package-stage-a
       - id: packaging
         name: Verify source-free Core and Full candidates on Darwin
         if: env.RUN_DARWIN_PACKAGING == 'true'
         env:
           EXPECTED_SHA256: ${{ needs.distribution.outputs.darwin_sha }}
         run: |
-          test -n "$EXPECTED_SHA256"
-          python scripts/distribution/prepare.py --disposable-checkout build/distribution-source
-          python build/distribution-source/scripts/ci/native_platforms.py darwin --profile package             --stage-a build/apple-package-stage-a/mio-darwin-arm64             --expect-sha256 "$EXPECTED_SHA256" --output build/apple-package-native
-          python scripts/ci/native_platforms.py summary --reports build/apple-package-native             --output build/apple-package-summary --targets darwin-arm64 --expect-profile darwin-arm64=package
-          python scripts/distribution/package.py --source build/distribution-source             --compiler build/apple-package-native/work/mio-B --core-compiler build/apple-package-native/work/mio-core-B             --native-report-attempt "$GITHUB_RUN_ATTEMPT" --report build/apple-package-native/report.json             --target darwin-arm64 --output build/candidates
+          compilers=build/native/darwin-arm64/work
+          if [[ "$RUN_DARWIN_NATIVE" != true ]]; then
+            test -n "$EXPECTED_SHA256"
+            python build/distribution-source/scripts/ci/native_platforms.py darwin --profile package \
+              --stage-a build/apple-package-stage-a/mio-darwin-arm64 --expect-sha256 "$EXPECTED_SHA256" \
+              --output build/apple-package-native
+            compilers=build/apple-package-native/work
+          fi
+          python scripts/ci/native_platforms.py summary --reports build/apple-package-native \
+            --output build/apple-package-summary --targets darwin-arm64 --expect-profile darwin-arm64=package
+          python scripts/distribution/package.py --source build/distribution-source \
+            --compiler "$compilers/mio-B" --core-compiler "$compilers/mio-core-B" \
+            --native-report-attempt "$GITHUB_RUN_ATTEMPT" --report build/apple-package-native/report.json \
+            --target darwin-arm64 --output build/candidates
           python scripts/distribution/verify.py --target darwin-arm64 --output build/candidates
           python -m pip install PyYAML==6.0.3
           python scripts/package_managers/test_install.py --assets build/candidates --target darwin-arm64
