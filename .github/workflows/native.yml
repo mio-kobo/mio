@@ -59,26 +59,31 @@ jobs:
         with:
           name: ${{ needs.platforms.outputs.stage_a_artifact }}
           path: stage-a
-      - name: Check the producer's hashes before attesting
+      - name: Prepare the verified primary Stage A images for attestation
         env:
           DARWIN_SHA: ${{ needs.platforms.outputs.darwin_sha }}
           WINDOWS_SHA: ${{ needs.platforms.outputs.windows_sha }}
         run: |
           set -eu
-          entries=0
-          if [[ -n "$DARWIN_SHA" ]]; then
-            echo "$DARWIN_SHA  stage-a/mio-darwin-arm64" | sha256sum --check --strict
-            entries=$((entries + 1))
-          fi
-          if [[ -n "$WINDOWS_SHA" ]]; then
-            echo "$WINDOWS_SHA  stage-a/mio-windows-amd64.exe" | sha256sum --check --strict
-            entries=$((entries + 1))
-          fi
-          test "$entries" -gt 0
-          test "$(find stage-a -maxdepth 1 -type f -name 'mio-*' | wc -l)" -eq "$entries"
+          mkdir verified-stage-a
+          # The shared artifact may also contain Stage A images for secondary platforms.
+          # Only attest the primary images with digests declared by this workflow.
+          verify_image() {
+            local image="$1" expected="$2" checksum
+            [[ -n "$expected" ]] || return 0
+            checksum=$(sha256sum "stage-a/$image")
+            if [[ "${checksum%% *}" != "$expected" ]]; then
+              echo "Stage A SHA-256 mismatch: $image" >&2
+              return 1
+            fi
+            cp "stage-a/$image" verified-stage-a/
+          }
+          test -n "$DARWIN_SHA$WINDOWS_SHA"
+          verify_image mio-darwin-arm64 "$DARWIN_SHA"
+          verify_image mio-windows-amd64.exe "$WINDOWS_SHA"
       - uses: actions/attest-build-provenance@v2
         with:
-          subject-path: stage-a/mio-*
+          subject-path: verified-stage-a/mio-*
   summary:
     name: Native / required
     if: always()
