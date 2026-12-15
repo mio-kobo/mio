@@ -3,13 +3,10 @@ yobu "kiso/convert";
 yobu "kiso/crypto/sha256";
 yobu "kiso/encoding/json";
 yobu "kiso/fs";
-yobu "kiso/os";
 yobu "kiso/path";
 yobu "kiso/string";
-yobu "mio/os/runtime";
 yobu "selfhost/ir";
 yobu "selfhost/parser";
-yobu "selfhost/publication";
 
 koukai kata SourceSummary {
     path: string;
@@ -62,19 +59,6 @@ koukai waza summarize(file: string, source: []uint8, parsed: parser.ParseResult)
     kaku out = AstWriter { bytes: [], word: [0, 0, 0, 0, 0, 0, 0, 0] };
     interface_node(out, parsed.ast, parsed.root, iie);
     kaesu SourceSummary { path: file, body: digest(source), iface: digest(out.bytes) };
-}
-
-// Publish a complete file with the same exclusive staging and replacement
-// primitives as executable publication. A failed cache write is disposable.
-waza publish_cache_file(file: string, data: []uint8) -> bool {
-    kaku stage = string.concat(file, string.concat(".tmp-", convert.format_int(os.pid())));
-    kaku opened = publication.open_exclusive(stage);
-    moshi (opened.error != mu) { kaesu iie; }
-    moshi (fs.write_and_close(opened, data).error == mu && runtime.replace_file(stage, file) == 0) {
-        kaesu hai;
-    }
-    os.remove(stage);
-    kaesu iie;
 }
 
 koukai kata Snapshot {
@@ -162,7 +146,9 @@ koukai waza store_artifact(directory: string, kind: string, stamp: Snapshot, pay
     moshi (!fs.is_dir(directory) && fs.create_dir(directory).error != mu && !fs.is_dir(directory)) { kaesu; }
     kaku record = string.to_bytes(string.concat(stamp.key, digest(payload)));
     array.append_all(record, payload);
-    moshi (!publish_cache_file(path.join(directory, kind), record)) { kaesu; }
-    moshi (!publish_cache_file(path.join(directory, "interfaces.mioi"), stamp.interfaces)) { kaesu; }
-    publish_cache_file(path.join(directory, ".shio_log"), encode_ledger(stamp.ledger));
+    // The frozen seed supplies synchronous file I/O. Readers verify the
+    // complete artifact key and digest and treat a torn write as a miss.
+    moshi (fs.write_all(path.join(directory, kind), record).error != mu) { kaesu; }
+    moshi (fs.write_all(path.join(directory, "interfaces.mioi"), stamp.interfaces).error != mu) { kaesu; }
+    write_ledger(path.join(directory, ".shio_log"), stamp.ledger);
 }
