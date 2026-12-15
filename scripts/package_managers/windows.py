@@ -23,6 +23,10 @@ def installer_script(payload, output, version, flavor, filename):
     ident = 'Mio' if flavor == 'full' else 'MioCore'
     command = 'mio' if flavor == 'full' else 'mio-core'
     appid = windows_product_code(flavor).removesuffix('_is1').strip('{}')
+    app_icon = Path(__file__).resolve().parents[2] / 'assets/icons/mio-app.ico'
+    setup_icon_line = f'\nSetupIconFile={app_icon}' if app_icon.is_file() else ''
+    uninstall_icon = r'{app}\mio-app.ico' if app_icon.is_file() else rf'{{app}}\bin\{command}.exe'
+    extra_files = f'\nSource: "{app_icon}"; DestDir: "{{app}}"; Flags: ignoreversion' if app_icon.is_file() else ''
     return rf'''[Setup]
 AppId={{{{{appid}}}
 AppName=Mio{' Core' if flavor == 'core' else ''}
@@ -38,14 +42,14 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
 ChangesEnvironment=yes
-UninstallDisplayIcon={{app}}\bin\{command}.exe
+UninstallDisplayIcon={uninstall_icon}{setup_icon_line}
 OutputDir={output}
 OutputBaseFilename={filename}
 Compression=lzma2
 SolidCompression=yes
 
 [Files]
-Source: "{payload}\*"; DestDir: "{{app}}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{payload}\*"; DestDir: "{{app}}"; Flags: ignoreversion recursesubdirs createallsubdirs{extra_files}
 
 [InstallDelete]
 Type: filesandordirs; Name: "{{app}}\bunko"
