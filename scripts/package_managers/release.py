@@ -233,9 +233,57 @@ def deb(archive, output, version, flavor, test_version=None):
         shutil.copytree(root, dest)
         (stage / 'usr/bin').mkdir(parents=True)
         (stage / 'usr/bin/mio').symlink_to('../lib/' + name + '/bin/mio')
+        icons_dir = Path(__file__).resolve().parents[2] / 'assets/icons'
+        if icons_dir.is_dir():
+            apps_dir = stage / 'usr/share/icons/hicolor/256x256/apps'
+            mime_icons_dir = stage / 'usr/share/icons/hicolor/256x256/mimetypes'
+            mime_pkg_dir = stage / 'usr/share/mime/packages'
+            apps_dir.mkdir(parents=True, exist_ok=True)
+            mime_icons_dir.mkdir(parents=True, exist_ok=True)
+            mime_pkg_dir.mkdir(parents=True, exist_ok=True)
+            if (icons_dir / 'mio-app-256.png').is_file():
+                shutil.copy2(icons_dir / 'mio-app-256.png', apps_dir / 'mio.png')
+            for src_name, dst_name in (
+                ('mio-file.png', 'text-x-mio.png'),
+                ('test-file.png', 'text-x-mio-test.png'),
+                ('mochi-file.png', 'application-x-mochi.png'),
+            ):
+                if (icons_dir / src_name).is_file():
+                    shutil.copy2(icons_dir / src_name, mime_icons_dir / dst_name)
+            (mime_pkg_dir / 'mio.xml').write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">\n'
+                '  <mime-type type="text/x-mio-test">\n'
+                '    <comment>Mio Test Source</comment>\n'
+                '    <glob pattern="*_test.mio" weight="60"/>\n'
+                '  </mime-type>\n'
+                '  <mime-type type="text/x-mio">\n'
+                '    <comment>Mio Source Code</comment>\n'
+                '    <glob pattern="*.mio" weight="50"/>\n'
+                '  </mime-type>\n'
+                '  <mime-type type="application/x-mochi">\n'
+                '    <comment>Mochi Bytecode</comment>\n'
+                '    <glob pattern="*.mochi"/>\n'
+                '  </mime-type>\n'
+                '</mime-info>\n',
+                encoding='utf-8',
+            )
         control = stage / 'DEBIAN'
         control.mkdir()
         (control / 'control').write_text(f'Package: {name}\nVersion: {test_version or version}\nArchitecture: amd64\nMaintainer: Mio Kobo <maintainers@mio-lang.org>\nSection: devel\nPriority: optional\nConflicts: {other}\nReplaces: {other}\nHomepage: https://github.com/mio-kobo/mio\nDescription: Mio programming language ({flavor})\n')
+        for hook in ('postinst', 'postrm'):
+            hook_path = control / hook
+            hook_path.write_text(
+                '#!/bin/sh\nset -e\n'
+                'if command -v update-mime-database >/dev/null 2>&1; then\n'
+                '  update-mime-database /usr/share/mime >/dev/null 2>&1 || true\n'
+                'fi\n'
+                'if command -v gtk-update-icon-cache >/dev/null 2>&1; then\n'
+                '  gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true\n'
+                'fi\n',
+                encoding='utf-8',
+            )
+            hook_path.chmod(0o755)
         output.mkdir(parents=True, exist_ok=True)
         target = output / f'{name}_{test_version or version}_amd64.deb'
         built = base / target.name

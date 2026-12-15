@@ -260,13 +260,27 @@ func (o *ImportOrganizer) Organize(source []byte, filename string) []byte {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	var stdNames, localNames []string
+	for _, name := range names {
+		if name == "kiso" || strings.HasPrefix(name, "kiso/") {
+			stdNames = append(stdNames, name)
+		} else {
+			localNames = append(localNames, name)
+		}
+	}
 	newline := "\n"
 	if first := bytes.IndexByte(source, '\n'); first > 0 && source[first-1] == '\r' {
 		newline = "\r\n"
 	}
 	var result bytes.Buffer
 	result.Write(source[:start])
-	for _, name := range names {
+	for _, name := range stdNames {
+		result.WriteString("yobu \"" + name + "\";" + newline)
+	}
+	if len(stdNames) > 0 && len(localNames) > 0 {
+		result.WriteString(newline)
+	}
+	for _, name := range localNames {
 		result.WriteString("yobu \"" + name + "\";" + newline)
 	}
 	if start == end && len(names) > 0 {
