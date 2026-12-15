@@ -21,6 +21,10 @@ def smoke(root, target, flavor, metadata_root=None, command=None, manager_files=
     # Inno's generated uninstall support is owned by the installer, not the archive.
     for name in ('unins000.exe', 'unins000.dat', 'unins000.msg'):
         files.pop(name, None)
+    # The Windows installer copies the app icon into the install root.
+    # That file is owned by the installer and is not part of the archive manifest.
+    if target == 'windows-amd64' and 'mio-app.ico' not in m['files']:
+        files.pop('mio-app.ico', None)
     alias = root / 'bin/mio-core.exe'
     if flavor == 'core' and target == 'windows-amd64' and alias.exists() and (root / 'bin/mio.exe').exists():
         assert digest(alias) == digest(root / 'bin/mio.exe'), 'alias differs from compiler'
