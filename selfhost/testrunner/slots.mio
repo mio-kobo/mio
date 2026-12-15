@@ -1,0 +1,78 @@
+yobu "kiso/array";
+yobu "kiso/encoding/binary";
+yobu "kiso/fs";
+yobu "kiso/io";
+yobu "kiso/string";
+
+// Private worker protocol. Integers are signed little-endian words. Byte
+// fields carry a length followed by raw data, including non-UTF8 captures.
+kata SlotWriter { output: io.Writer; word: []uint8; failed: []bool; }
+kata SlotReader { input: io.Reader; word: []uint8; failed: []bool; }
+
+waza slot_writer(file: fs.File) -> SlotWriter {
+    kaesu SlotWriter { output: fs.writer(file), word: array.make[uint8](8, uint8(0)), failed: [iie] };
+}
+waza slot_reader(file: fs.File) -> SlotReader {
+    kaesu SlotReader { input: fs.reader(file), word: array.make[uint8](8, uint8(0)), failed: [iie] };
+}
+
+waza send_raw(slot: SlotWriter, data: []uint8) -> unit {
+    moshi (!slot.failed[0]) { slot.failed[0] = io.write_all(slot.output, data, 0, len(data)).error != mu; }
+}
+waza send_int(slot: SlotWriter, value: int64) -> unit {
+    binary.write_i64_le(slot.word, 0, value);
+    send_raw(slot, slot.word);
+}
+waza send_bytes(slot: SlotWriter, value: []uint8) -> unit {
+    send_int(slot, len(value));
+    send_raw(slot, value);
+}
+waza send_text(slot: SlotWriter, value: string) -> unit { send_bytes(slot, string.to_bytes(value)); }
+waza send_result(slot: SlotWriter, value: Result) -> unit {
+    send_text(slot, value.error_code);
+    send_text(slot, value.error);
+    send_text(slot, value.skipped);
+    send_int(slot, value.duration_ms);
+    send_int(slot, len(value.failures));
+    kaku at = 0;
+    aida (at < len(value.failures)) {
+        send_text(slot, value.failures[at]);
+        at = at + 1;
+    }
+    send_bytes(slot, value.stdout);
+    send_bytes(slot, value.stderr);
+}
+
+waza receive_raw(slot: SlotReader, data: []uint8) -> unit {
+    moshi (!slot.failed[0]) { slot.failed[0] = io.read_full(slot.input, data, 0, len(data)).error != mu; }
+}
+waza receive_int(slot: SlotReader) -> int64 {
+    receive_raw(slot, slot.word);
+    moshi (slot.failed[0]) { kaesu -1; }
+    kaesu binary.read_i64_le(slot.word, 0).value;
+}
+waza receive_bytes(slot: SlotReader, maximum: int64) -> []uint8 {
+    kaku count = receive_int(slot);
+    moshi (count < 0 || count > maximum) { slot.failed[0] = hai; kaesu []; }
+    kaku data = array.make[uint8](count, uint8(0));
+    receive_raw(slot, data);
+    kaesu data;
+}
+waza receive_text(slot: SlotReader) -> string {
+    kaku text = string.from_utf8(receive_bytes(slot, 33554432));
+    moshi (text == mu) { slot.failed[0] = hai; kaesu ""; }
+    kaesu text;
+}
+waza receive_result(slot: SlotReader) -> Result {
+    kaku code = receive_text(slot);
+    kaku message = receive_text(slot);
+    kaku skip = receive_text(slot);
+    kaku duration = receive_int(slot);
+    kaku count = receive_int(slot);
+    kaku failures: []string = [];
+    moshi (count < 0 || count > 100000) { slot.failed[0] = hai; }
+    aida (!slot.failed[0] && len(failures) < count) { array.push(failures, receive_text(slot)); }
+    kaku stdout = receive_bytes(slot, 8388608);
+    kaku stderr = receive_bytes(slot, 8388608);
+    kaesu Result { failures: failures, error_code: code, error: message, duration_ms: duration, stdout: stdout, stderr: stderr, skipped: skip };
+}
