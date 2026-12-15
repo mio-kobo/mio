@@ -1,3 +1,4 @@
+yobu "kiso/encoding/mttd";
 yobu "kiso/aot/arm64";
 yobu "kiso/runtime/gc";
 // M19b: same flags and policy as darwinarm64/m19b_generational.go.
@@ -28,7 +29,10 @@ teisu gen_AdaptStreak = 1184;
 teisu gen_ScannedOld = 1192;
 waza emit_gen_remember(code: arm64.Assembler, owner: int64) -> unit {
     kaku done = block_label("gen_barrier_", len(code.words));
-    emit(code, arm64.sub_imm_x(31, 31, 32, iie));
+    kaku concurrent = alloc_lock_enabled(code);
+    kaku frame = 32; moshi (concurrent) { frame = 48; }
+    emit(code, arm64.sub_imm_x(31, 31, frame, iie));
+    moshi (concurrent) { emit(code, arm64.str_x(13, 31, 32)); }
     emit(code, arm64.str_x(14, 31, 0));
     emit(code, arm64.str_x(15, 31, 8));
     emit(code, arm64.str_x(16, 31, 16));
@@ -40,26 +44,71 @@ waza emit_gen_remember(code: arm64.Assembler, owner: int64) -> unit {
     emit(code, arm64.and_x(15, 15, 17));
     emit(code, arm64.cmp_imm_x(15, 8, iie));
     arm64.assembler_b_cond(code, 1, done);
-    emit_los_side(code, 17, 14, 16);
-    emit(code, arm64.ldr_x(15, 23, 1056));
-    emit(code, arm64.str_x(15, 17, 8));
-    emit(code, arm64.str_x(14, 23, 1056));
-    moshi (old_mark_proto_enabled(code)) { arm64.assembler_bl(code, "old_remember_header"); }
-    sore {
-        emit(code, arm64.ldr_x(15, 14, 0));
-        move_bits(code, 17, uint32(256), uint32(0));
+    moshi (concurrent) {
+        // Claim the remembered bit before touching the object's side link.
+        // The owning mutator reaches its next safepoint only after publishing
+        // the link and updating the count. Minor GC and rebuild consume the
+        // list only after all running mutators acknowledge the stopped epoch.
+        kaku claim = string.concat(done, "_claim");
+        kaku claimed = string.concat(done, "_claimed");
+        kaku publish = string.concat(done, "_publish");
+        kaku republish = string.concat(done, "_republish");
+        kaku count = string.concat(done, "_count");
+        emit(code, arm64.movz_x(17, 256, 0));
+        emit(code, arm64.lsl_x(17, 17, 32));
+        arm64.assembler_label(code, claim);
+        emit(code, arm64.ldxr_x(15, 14, hai));
+        emit(code, arm64.and_x(16, 15, 17));
+        arm64.assembler_cbnz_x(code, 16, claimed);
         emit(code, arm64.orr_x(15, 15, 17));
-        emit(code, arm64.str_x(15, 14, 0));
+        emit(code, arm64.stxr_x(16, 15, 14, hai));
+        arm64.assembler_cbnz_x(code, 16, claim);
+        emit_los_side(code, 17, 14, 16);
+        emit(code, arm64.add_imm_x(16, 23, gen_RememberedHead, iie));
+        arm64.assembler_label(code, publish);
+        emit(code, arm64.ldar_x(15, 16));
+        emit(code, arm64.str_x(15, 17, 8));
+        emit(code, arm64.ldxr_x(13, 16, hai));
+        emit(code, arm64.cmp_x(13, 15));
+        arm64.assembler_b_cond(code, 1, republish);
+        emit(code, arm64.stxr_x(13, 14, 16, hai));
+        arm64.assembler_cbnz_x(code, 13, publish);
+        emit(code, arm64.add_imm_x(16, 23, gen_RememberedCount, iie));
+        arm64.assembler_label(code, count);
+        emit(code, arm64.ldxr_x(15, 16, iie));
+        emit(code, arm64.add_imm_x(15, 15, 1, iie));
+        emit(code, arm64.stxr_x(13, 15, 16, iie));
+        arm64.assembler_cbnz_x(code, 13, count);
+        arm64.assembler_b(code, done);
+        arm64.assembler_label(code, republish);
+        emit(code, arm64.clrex());
+        arm64.assembler_b(code, publish);
+        arm64.assembler_label(code, claimed);
+        emit(code, arm64.clrex());
     }
-    emit(code, arm64.ldr_x(15, 23, 1144));
-    emit(code, arm64.add_imm_x(15, 15, 1, iie));
-    emit(code, arm64.str_x(15, 23, 1144));
+    sore {
+        emit_los_side(code, 17, 14, 16);
+        emit(code, arm64.ldr_x(15, 23, gen_RememberedHead));
+        emit(code, arm64.str_x(15, 17, 8));
+        emit(code, arm64.str_x(14, 23, gen_RememberedHead));
+        moshi (old_mark_proto_enabled(code)) { arm64.assembler_bl(code, "old_remember_header"); }
+        sore {
+            emit(code, arm64.ldr_x(15, 14, 0));
+            move_bits(code, 17, uint32(256), uint32(0));
+            emit(code, arm64.orr_x(15, 15, 17));
+            emit(code, arm64.str_x(15, 14, 0));
+        }
+        emit(code, arm64.ldr_x(15, 23, gen_RememberedCount));
+        emit(code, arm64.add_imm_x(15, 15, 1, iie));
+        emit(code, arm64.str_x(15, 23, gen_RememberedCount));
+    }
     arm64.assembler_label(code, done);
     emit(code, arm64.ldr_x(14, 31, 0));
     emit(code, arm64.ldr_x(15, 31, 8));
     emit(code, arm64.ldr_x(16, 31, 16));
     emit(code, arm64.ldr_x(17, 31, 24));
-    emit(code, arm64.add_imm_x(31, 31, 32, iie));
+    moshi (concurrent) { emit(code, arm64.ldr_x(13, 31, 32)); }
+    emit(code, arm64.add_imm_x(31, 31, frame, iie));
 }
 waza emit_gen_register(code: arm64.Assembler) -> unit {
     arm64.assembler_label(code, "gen_register");
@@ -113,10 +162,13 @@ waza emit_gen_minor(code: arm64.Assembler, observation: bool) -> unit {
     emit(code, arm64.str_x(27, 31, 64));
     emit(code, arm64.str_x(28, 31, 72));
     emit(code, arm64.str_x(30, 31, 80));
+    moshi (wr_tlab_enabled(code)) { arm64.assembler_bl(code, "runtime_tlab_flush_all"); }
     moshi (old_mark_proto_enabled(code)) {
         arm64.assembler_bl(code, "old_pause_heap");
         arm64.assembler_bl(code, "old_note_minor");
     }
+    moshi (trace_enabled(code)) { wr_num(code, 9, 1); trace_event(code, mttd.gc_start, 9, -1, 31); }
+    trace_event(code, mttd.gc_mark_start, 31, -1, 31);
     move_x(code, 20, 24);
     emit(code, arm64.add_imm_x(21, 23, 3072, iie));
     emit(code, arm64.ldr_x(22, 23, 0));
@@ -185,6 +237,8 @@ waza emit_gen_minor(code: arm64.Assembler, observation: bool) -> unit {
     emit(code, arm64.ldr_x(25, 31, 88));
     arm64.assembler_b(code, "gen_rem_loop");
     arm64.assembler_label(code, "gen_sweep_begin");
+    trace_event_from(code, mttd.gc_mark_end, 31, -1, 31, 56);
+    trace_event_from(code, mttd.gc_sweep_start, 31, -1, 31, 56);
     emit(code, arm64.ldr_x(25, 23, 1048));
     emit(code, arm64.str_x(31, 23, 1048));
     emit(code, arm64.str_x(31, 23, 1112));
@@ -308,6 +362,12 @@ waza emit_gen_minor(code: arm64.Assembler, observation: bool) -> unit {
     emit(code, arm64.str_x(20, 31, 104));
     arm64.assembler_bl(code, "los_prune");
     arm64.assembler_bl(code, "gen_adapt");
+    // The minor collector saved its aggregate reclaimed bytes in this native frame.
+    trace_event_from(code, mttd.gc_sweep_end, 31, -1, 31, 56);
+    moshi (trace_enabled(code)) {
+        emit(code, arm64.ldr_x(9, 31, 104));
+        trace_event_from(code, mttd.allocator_reclaim, 9, -1, 31, 56);
+    }
     observation_word(code, 3577471049);
     emit(code, arm64.ldr_x(10, 31, 96));
     emit(code, arm64.sub_x(9, 9, 10));
@@ -325,6 +385,7 @@ waza emit_gen_minor(code: arm64.Assembler, observation: bool) -> unit {
     emit(code, arm64.str_x(31, 23, 1064));
     arm64.assembler_bl(code, "memory_aftergc");
     moshi (old_mark_proto_enabled(code)) { arm64.assembler_bl(code, "old_resume_heap"); }
+    trace_event_from(code, mttd.gc_end, 31, -1, 31, 56);
     emit(code, arm64.ldr_x(30, 31, 80));
     emit(code, arm64.ldr_x(19, 31, 0));
     emit(code, arm64.ldr_x(20, 31, 8));

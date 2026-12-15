@@ -16,10 +16,10 @@ yobu "kiso/array";
 //     线程在离开运行态之前必须先发布帧链（rbp 与标识描述符的调用点 ID），并在重新进入运行态之后再次检查 stop 标志；
 //     收集器则在读取任何状态之前先设置 stop 标志。双方均采用顺序一致的 xchg，保证要么收集器看到线程未运行，
 //     要么线程看到停止请求：正在运行的线程绝不会被扫描，也绝不会被漏扫。
-//   * 堆锁：自旋锁字串行化 rt.alloc（及注册表变更）。运行时例程内部绝不触发回收，因此线程不可能持锁停靠。
+//   * 堆锁：三态 futex 锁串行化全局分配及注册表变更。运行时例程内部绝不触发回收，因此线程不可能持锁停靠。
 //   * 回收：首个在轮询中发现分配量超过阈值（或 stop 标志已置位）的线程通过 lock cmpxchg 抢占 stop 标志，
 //     等待其余已注册 Mutator 全部离开运行态后，标记全局变量、各 Mutator 发布的帧链及入口闭包，
-//     随后清扫（sweep）、清空每线程分配缓存、清除 stop 标志并唤醒所有停靠线程（futex）。
+//     随后封存每线程 TLAB、清扫（sweep）、清除 stop 标志并唤醒所有停靠线程（futex）。
 //   * 线程退出时在锁保护下从链表摘除记录；joiner 等待内核清零 tid，再回收或解除栈映射。
 // rt.blk_enter 与 rt.blk_leave 在 socket/reactor 系统调用期间发布并保留 rec_pin0/rec_pin1。
 // 文件、进程等待等其他阻塞系统调用尚未接入 Safepoint 协议。
@@ -53,17 +53,17 @@ koukai teisu rec_state = 16;
 koukai teisu rec_rbp = 24;
 koukai teisu rec_ret = 32;
 koukai teisu rec_entry = 40;
-// Per-thread allocation cache: five singly linked lists of free blocks of exactly 24, 32, 40, 48 and 56 bytes (record words 11..15; the record is 128 bytes and word 10 is the join status). A small
-// allocation pops from the thread's own list, with no lock and no write to shared memory; an empty list is refilled with 64 blocks carved from one
-// locked allocation. The blocks in a cache are ordinary free blocks (valid header, mark word 0), so a sweep reclaims them like any dead block; the
-// collector empties every thread's lists before it resumes the world.
-koukai teisu rec_cache = 88;                // words 11..15 (88..127); word 10 (80) is the join status
+// The TLAB is private until the mutator stops. The unused range always fits a two-word GC header.
+koukai teisu rec_tlab_cur = 88;
+koukai teisu rec_tlab_end = 96;
+teisu tlab_default_bytes = 32768;
+teisu tlab_max_object_bytes = 4096;
 koukai teisu rec_tid = 48;
 koukai teisu rec_result = 56;
 koukai teisu rec_base = 64;
 koukai teisu rec_size = 72;
 koukai teisu rec_joinerr = 80;           // status of this thread's last join: 0 ok, 22 (EINVAL) = not a live thread handle
-// The allocation cache occupies 88..127. Leave word 128 available for the joined-stack pool; the thread mapping reserves 256 bytes here.
+// The stack pool link is at 128. The thread mapping reserves 256 bytes for the record.
 koukai teisu rec_pin0 = 136;             // two heap references (GC roots) kept alive while the thread is in a blocking region: 0 when unused
 koukai teisu rec_pin1 = 144;
 
@@ -92,140 +92,158 @@ waza fs_self(code: x86_64.Assembler, dst: int64) -> unit {
     x86_64.byte(code, 0);
 }
 
-// rt.mut_lock_acquire / release: clobber rcx, rdx only. A short spin, then sched_yield between attempts: with more runnable threads than cores
-// the holder can be descheduled, and spinners that never yield would burn their whole quantum (measured: 8 cores busy for minutes with 4000 threads).
+// Emit futex(lock, operation, value, NULL), preserving the lock routines' register contract.
+waza emit_lock_futex(code: x86_64.Assembler, operation: int64, value: int64) -> unit {
+    x86_64.push_r(code, x86_64.rax);
+    x86_64.push_r(code, x86_64.rdi);
+    x86_64.push_r(code, x86_64.rsi);
+    x86_64.push_r(code, x86_64.r10);
+    x86_64.push_r(code, x86_64.r11);
+    x86_64.mov_rr(code, x86_64.rdi, x86_64.rcx);
+    x86_64.mov_ri(code, x86_64.rsi, operation);
+    x86_64.mov_ri(code, x86_64.rdx, value);
+    x86_64.xor_rr(code, x86_64.r10, x86_64.r10);
+    x86_64.mov_eax_imm(code, 202);
+    x86_64.syscall(code);
+    x86_64.pop_r(code, x86_64.r11);
+    x86_64.pop_r(code, x86_64.r10);
+    x86_64.pop_r(code, x86_64.rsi);
+    x86_64.pop_r(code, x86_64.rdi);
+    x86_64.pop_r(code, x86_64.rax);
+}
+
+// The 32-bit lock word is 0 (free), 1 (held), or 2 (held with possible sleepers).
+// Acquire and release clobber rcx and rdx only. Lock waiters remain running in the safepoint protocol.
 waza emit_lock_routines(code: x86_64.Assembler) -> unit {
     x86_64.label(code, "rt.mut_lock_acquire");
-    x86_64.push_r(code, x86_64.r8);
     x86_64.push_r(code, x86_64.rax);
-    x86_64.mov_ri(code, x86_64.r8, 0);
     x86_64.mov_ri(code, x86_64.rcx, mut_state_address() + mut_lock);
-    x86_64.label(code, "rt.mut_lock_acquire.try");
+    x86_64.xor_rr(code, x86_64.rax, x86_64.rax);
     x86_64.mov_ri(code, x86_64.rdx, 1);
-    x86_64.xchg_store(code, x86_64.rcx, x86_64.rdx);
+    x86_64.lock_cmpxchg32(code, x86_64.rcx, x86_64.rdx);
+    x86_64.jcc(code, x86_64.cc_e, "rt.mut_lock_acquire.done");
+
+    x86_64.mov_ri(code, x86_64.rdx, 32);
+    x86_64.label(code, "rt.mut_lock_acquire.spin");
+    x86_64.byte(code, 243);
+    x86_64.byte(code, 144);  // pause
+    x86_64.mov_load32(code, x86_64.rax, x86_64.rcx, 0);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_e, "rt.mut_lock_acquire.contended");
+    x86_64.sub_ri(code, x86_64.rdx, 1);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.mut_lock_acquire.spin");
+
+    // A waiter takes ownership with state 2, so its release wakes the next sleeper.
+    // EAGAIN, EINTR and spurious wakes all retry the exchange.
+    x86_64.label(code, "rt.mut_lock_acquire.contended");
+    x86_64.mov_ri(code, x86_64.rdx, 2);
+    x86_64.xchg_store32(code, x86_64.rcx, x86_64.rdx);
     x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
     x86_64.jcc(code, x86_64.cc_e, "rt.mut_lock_acquire.done");
-    x86_64.add_ri(code, x86_64.r8, 1);
-    x86_64.cmp_ri(code, x86_64.r8, 64);
-    x86_64.jcc(code, x86_64.cc_b, "rt.mut_lock_acquire.pause");
-    x86_64.push_r(code, x86_64.rsi);
-    x86_64.push_r(code, x86_64.rdi);
-    x86_64.mov_eax_imm(code, 24);                        // sched_yield
-    x86_64.syscall(code);
-    x86_64.pop_r(code, x86_64.rdi);
-    x86_64.pop_r(code, x86_64.rsi);
+    emit_lock_futex(code, 128, 2);  // FUTEX_WAIT_PRIVATE
     x86_64.mov_ri(code, x86_64.rcx, mut_state_address() + mut_lock);
-    x86_64.mov_ri(code, x86_64.r8, 0);
-    x86_64.label(code, "rt.mut_lock_acquire.pause");
-    x86_64.byte(code, 243);
-    x86_64.byte(code, 144);     // pause
-    x86_64.jmp(code, "rt.mut_lock_acquire.try");
+    x86_64.jmp(code, "rt.mut_lock_acquire.contended");
     x86_64.label(code, "rt.mut_lock_acquire.done");
     x86_64.pop_r(code, x86_64.rax);
-    x86_64.pop_r(code, x86_64.r8);
     x86_64.ret(code);
+
     x86_64.label(code, "rt.mut_lock_release");
     x86_64.mov_ri(code, x86_64.rcx, mut_state_address() + mut_lock);
-    x86_64.mov_ri(code, x86_64.rdx, 0);
-    x86_64.mov_store(code, x86_64.rcx, 0, x86_64.rdx);
+    x86_64.xor_rr(code, x86_64.rdx, x86_64.rdx);
+    x86_64.xchg_store32(code, x86_64.rcx, x86_64.rdx);
+    x86_64.cmp_ri(code, x86_64.rdx, 2);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.mut_lock_release.done");
+    emit_lock_futex(code, 129, 1);  // FUTEX_WAKE_PRIVATE
+    x86_64.label(code, "rt.mut_lock_release.done");
     x86_64.ret(code);
 }
 
-// rt.alloc (mutator mode): take the heap lock around the unchanged single-mutator allocator, which is emitted as rt.alloc.locked.
-waza emit_alloc_wrapper(code: x86_64.Assembler) -> unit {
+// rt.tlab_retire: rcx = record. Preserves rcx, clobbers rdx and r8.
+// Refill and unlink retire only the calling mutator's buffer. STW retires every buffer.
+// The tail becomes visible to the free lists at the next sweep.
+waza emit_tlab_retire(code: x86_64.Assembler) -> unit {
+    x86_64.label(code, "rt.tlab_retire");
+    x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, rec_tlab_cur);
+    x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
+    x86_64.jcc(code, x86_64.cc_e, "rt.tlab_retire.done");
+    x86_64.mov_load(code, x86_64.r8, x86_64.rcx, rec_tlab_end);
+    x86_64.sub_rr(code, x86_64.r8, x86_64.rdx);
+    x86_64.shl_ri(code, x86_64.r8, 8);
+    x86_64.mov_store(code, x86_64.rdx, 0, x86_64.r8);
+    x86_64.xor_rr(code, x86_64.r8, x86_64.r8);
+    x86_64.mov_store(code, x86_64.rdx, 8, x86_64.r8);
+    x86_64.mov_store(code, x86_64.rcx, rec_tlab_cur, x86_64.r8);
+    x86_64.mov_store(code, x86_64.rcx, rec_tlab_end, x86_64.r8);
+    x86_64.label(code, "rt.tlab_retire.done");
+    x86_64.ret(code);
+}
+
+// rt.alloc: rax = size, returns a zeroed block in rax; clobbers rcx, rdx and r8.
+// Keep one header's worth of space reserved at the end. This also rules out an
+// eight-byte remainder, which the linear sweep could not traverse.
+waza emit_alloc_wrapper(code: x86_64.Assembler, gc_threshold: int64) -> unit {
+    // Refill charges the entire reservation to GC. With a small threshold
+    // (e.g. --gc-stress), leave enough budget for several refills per sweep.
+    kaku tlab_bytes = tlab_default_bytes;
+    kaku stress_bytes = (gc_threshold / (4 * object_size_granule)) * object_size_granule;
+    moshi (stress_bytes < tlab_bytes) { tlab_bytes = stress_bytes; }
+    kaku max_object = tlab_max_object_bytes;
+    moshi (tlab_bytes - object_header_bytes < max_object) { max_object = tlab_bytes - object_header_bytes; }
     x86_64.label(code, "rt.alloc");
-    // fast path: sizes 24..56 come from the thread's own cache. rdx = size - 24 = 8 * class (anything else wraps or exceeds 32: slow path)
-    x86_64.mov_rr(code, x86_64.rdx, x86_64.rax);
-    x86_64.sub_ri(code, x86_64.rdx, 24);
-    x86_64.cmp_ri(code, x86_64.rdx, 32);
+    x86_64.lea(code, x86_64.rdx, x86_64.rax, -object_header_bytes);
+    x86_64.cmp_ri(code, x86_64.rdx, max_object - object_header_bytes);
     x86_64.jcc(code, x86_64.cc_a, "rt.alloc.slow");
+    x86_64.and_ri(code, x86_64.rdx, object_size_granule - 1);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.alloc.slow");
+
     fs_self(code, x86_64.rcx);
-    x86_64.add_rr(code, x86_64.rcx, x86_64.rdx);                  // rcx = record + 8 * class
-    x86_64.mov_load(code, x86_64.r8, x86_64.rcx, rec_cache);
-    x86_64.test_rr(code, x86_64.r8, x86_64.r8);
-    x86_64.jcc(code, x86_64.cc_e, "rt.alloc.refill");
-    x86_64.mov_load(code, x86_64.rdx, x86_64.r8, 16);
-    x86_64.mov_store(code, x86_64.rcx, rec_cache, x86_64.rdx);
-    x86_64.mov_ri(code, x86_64.rdx, 0);                           // the block is handed out zeroed (only these three words were written)
-    x86_64.mov_store(code, x86_64.r8, 0, x86_64.rdx);
-    x86_64.mov_store(code, x86_64.r8, 8, x86_64.rdx);
-    x86_64.mov_store(code, x86_64.r8, 16, x86_64.rdx);
+    x86_64.mov_load(code, x86_64.r8, x86_64.rcx, rec_tlab_cur);
+    x86_64.mov_rr(code, x86_64.rdx, x86_64.r8);
+    x86_64.add_rr(code, x86_64.rdx, x86_64.rax);
+    x86_64.lea(code, x86_64.rax, x86_64.rdx, object_header_bytes);
+    x86_64.cmp_load(code, x86_64.rax, x86_64.rcx, rec_tlab_end);
+    x86_64.jcc(code, x86_64.cc_a, "rt.alloc.refill");
+    x86_64.label(code, "rt.alloc.tlab_take");
+    x86_64.mov_store(code, x86_64.rcx, rec_tlab_cur, x86_64.rdx);
     x86_64.mov_rr(code, x86_64.rax, x86_64.r8);
     x86_64.ret(code);
-    // refill: one locked allocation of 64 blocks, carved into free blocks; the first is returned and the rest become the cache
+
     x86_64.label(code, "rt.alloc.refill");
-    x86_64.push_r(code, x86_64.rsi);
-    x86_64.push_r(code, x86_64.rdi);
-    x86_64.push_r(code, x86_64.r9);
-    x86_64.push_r(code, x86_64.r10);
-    x86_64.push_r(code, x86_64.r11);
-    x86_64.mov_rr(code, x86_64.rsi, x86_64.rax);                  // block size
-    x86_64.mov_rr(code, x86_64.rdi, x86_64.rcx);                  // record + 8 * class
-    x86_64.shl_ri(code, x86_64.rax, 6);
-    x86_64.call(code, "rt.alloc.slow");                          // rax = a zeroed chunk of 64 blocks
-    x86_64.mov_rr(code, x86_64.r9, x86_64.rax);
-    x86_64.mov_rr(code, x86_64.r8, x86_64.rsi);
-    x86_64.shl_ri(code, x86_64.r8, 8);                            // free block header: size << 8, kind 0
-    x86_64.mov_rr(code, x86_64.rdx, x86_64.r9);
-    x86_64.mov_ri(code, x86_64.r10, 63);
-    x86_64.label(code, "rt.alloc.carve");
-    x86_64.mov_rr(code, x86_64.r11, x86_64.rdx);
-    x86_64.add_rr(code, x86_64.r11, x86_64.rsi);
-    x86_64.mov_store(code, x86_64.rdx, 0, x86_64.r8);
-    x86_64.mov_store(code, x86_64.rdx, 16, x86_64.r11);
-    x86_64.mov_rr(code, x86_64.rdx, x86_64.r11);
-    x86_64.sub_ri(code, x86_64.r10, 1);
-    x86_64.jcc(code, x86_64.cc_ne, "rt.alloc.carve");
-    x86_64.mov_store(code, x86_64.rdx, 0, x86_64.r8);             // the last block keeps next = 0
-    x86_64.mov_load(code, x86_64.rdx, x86_64.r9, 16);
-    x86_64.mov_store(code, x86_64.rdi, rec_cache, x86_64.rdx);    // the cache is everything after the first block
-    x86_64.mov_ri(code, x86_64.rdx, 0);
-    x86_64.mov_store(code, x86_64.r9, 0, x86_64.rdx);
-    x86_64.mov_store(code, x86_64.r9, 16, x86_64.rdx);
-    x86_64.mov_rr(code, x86_64.rax, x86_64.r9);
-    x86_64.pop_r(code, x86_64.r11);
-    x86_64.pop_r(code, x86_64.r10);
-    x86_64.pop_r(code, x86_64.r9);
-    x86_64.pop_r(code, x86_64.rdi);
-    x86_64.pop_r(code, x86_64.rsi);
-    x86_64.ret(code);
-    // slow path: the heap lock around the unchanged single-mutator allocator
+    x86_64.sub_rr(code, x86_64.rax, x86_64.r8);
+    x86_64.sub_ri(code, x86_64.rax, object_header_bytes);
+    x86_64.push_r(code, x86_64.rax);
+    x86_64.call(code, "rt.tlab_retire");
+    x86_64.mov_ri(code, x86_64.rax, tlab_bytes);
+    x86_64.call(code, "rt.alloc.slow");
+    fs_self(code, x86_64.rcx);
+    x86_64.lea(code, x86_64.rdx, x86_64.rax, tlab_bytes);
+    x86_64.mov_store(code, x86_64.rcx, rec_tlab_end, x86_64.rdx);
+    x86_64.mov_rr(code, x86_64.r8, x86_64.rax);
+    x86_64.pop_r(code, x86_64.rdx);
+    x86_64.add_rr(code, x86_64.rdx, x86_64.r8);
+    x86_64.jmp(code, "rt.alloc.tlab_take");
+
     x86_64.label(code, "rt.alloc.slow");
-    x86_64.mov_ri(code, x86_64.r8, 0);
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address() + mut_lock);
-    x86_64.label(code, "rt.alloc.acquire");
-    // test and test-and-set: a waiter only reads the lock word (a shared cache line) until it looks free; the atomic exchange that writes it
-    // is tried only then. A plain exchange loop made every waiting thread invalidate the line on every attempt.
-    x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, 0);
-    x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
-    x86_64.jcc(code, x86_64.cc_ne, "rt.alloc.busy");
-    x86_64.mov_ri(code, x86_64.rdx, 1);
-    x86_64.xchg_store(code, x86_64.rcx, x86_64.rdx);
-    x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
-    x86_64.jcc(code, x86_64.cc_e, "rt.alloc.held");
-    x86_64.label(code, "rt.alloc.busy");
-    x86_64.add_ri(code, x86_64.r8, 1);
-    x86_64.cmp_ri(code, x86_64.r8, 64);
-    x86_64.jcc(code, x86_64.cc_b, "rt.alloc.pause");
-    x86_64.push_r(code, x86_64.rax);                      // the request size must survive the system call
-    x86_64.push_r(code, x86_64.rsi);
-    x86_64.push_r(code, x86_64.rdi);
-    x86_64.mov_eax_imm(code, 24);                         // sched_yield
-    x86_64.syscall(code);
-    x86_64.pop_r(code, x86_64.rdi);
-    x86_64.pop_r(code, x86_64.rsi);
-    x86_64.pop_r(code, x86_64.rax);
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address() + mut_lock);
-    x86_64.mov_ri(code, x86_64.r8, 0);
-    x86_64.label(code, "rt.alloc.pause");
-    x86_64.byte(code, 243);
-    x86_64.byte(code, 144);
-    x86_64.jmp(code, "rt.alloc.acquire");
-    x86_64.label(code, "rt.alloc.held");
+    x86_64.call(code, "rt.mut_lock_acquire");
     x86_64.call(code, "rt.alloc.locked");
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address() + mut_lock);
-    x86_64.mov_ri(code, x86_64.rdx, 0);
-    x86_64.mov_store(code, x86_64.rcx, 0, x86_64.rdx);
+    x86_64.call(code, "rt.mut_lock_release");
+    // Reuse is private after unlinking from the free list. STW waits until this
+    // mutator leaves the runtime and publishes its roots at a safepoint.
+    x86_64.test_rr(code, x86_64.r8, x86_64.r8);
+    x86_64.jcc(code, x86_64.cc_e, "rt.alloc.finished");
+    x86_64.push_r(code, x86_64.rdi);
+    x86_64.mov_rr(code, x86_64.rdi, x86_64.rax);
+    x86_64.mov_rr(code, x86_64.rdx, x86_64.rax);
+    x86_64.mov_rr(code, x86_64.rcx, x86_64.r8);
+    x86_64.shr_ri(code, x86_64.rcx, 3);
+    x86_64.xor_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.byte(code, 252);  // cld
+    x86_64.byte(code, 243);
+    x86_64.byte(code, 72);
+    x86_64.byte(code, 171);  // rep stosq
+    x86_64.mov_rr(code, x86_64.rax, x86_64.rdx);
+    x86_64.pop_r(code, x86_64.rdi);
+    x86_64.label(code, "rt.alloc.finished");
     x86_64.ret(code);
 }
 
@@ -462,22 +480,17 @@ koukai waza emit_collect_mutators(code: x86_64.Assembler) -> unit {
     x86_64.jmp(code, "rt.mgc.thread_loop");
     x86_64.label(code, "rt.mgc.marked");
     x86_64.call(code, "rt.gc_drain");
-    emit_gc_sweep(code);
-    // the sweep rebuilt every free list from the heap itself, so the blocks in the threads' caches are on them again: empty all caches
+    // Make each unallocated tail a valid block before the linear heap walk.
     x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
-    x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, mut_registry);
-    x86_64.mov_ri(code, x86_64.rax, 0);
-    x86_64.label(code, "rt.mgc.cache_loop");
-    x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
-    x86_64.jcc(code, x86_64.cc_e, "rt.mgc.cache_done");
-    x86_64.mov_store(code, x86_64.rdx, rec_cache, x86_64.rax);
-    x86_64.mov_store(code, x86_64.rdx, rec_cache + 8, x86_64.rax);
-    x86_64.mov_store(code, x86_64.rdx, rec_cache + 16, x86_64.rax);
-    x86_64.mov_store(code, x86_64.rdx, rec_cache + 24, x86_64.rax);
-    x86_64.mov_store(code, x86_64.rdx, rec_cache + 32, x86_64.rax);
-    x86_64.mov_load(code, x86_64.rdx, x86_64.rdx, rec_next);
-    x86_64.jmp(code, "rt.mgc.cache_loop");
-    x86_64.label(code, "rt.mgc.cache_done");
+    x86_64.mov_load(code, x86_64.rcx, x86_64.rcx, mut_registry);
+    x86_64.label(code, "rt.mgc.tlab_loop");
+    x86_64.test_rr(code, x86_64.rcx, x86_64.rcx);
+    x86_64.jcc(code, x86_64.cc_e, "rt.mgc.tlab_done");
+    x86_64.call(code, "rt.tlab_retire");
+    x86_64.mov_load(code, x86_64.rcx, x86_64.rcx, rec_next);
+    x86_64.jmp(code, "rt.mgc.tlab_loop");
+    x86_64.label(code, "rt.mgc.tlab_done");
+    emit_gc_sweep(code);
     // resume the world
     fs_self(code, x86_64.rsi);
     x86_64.mov_ri(code, x86_64.rdx, 0);
@@ -726,7 +739,7 @@ waza emit_thread_start(code: x86_64.Assembler) -> unit {
     x86_64.lea(code, x86_64.r8, x86_64.r13, thread_stack_bytes - 256);
     x86_64.mov_ri(code, x86_64.rcx, -16);
     x86_64.and_rr(code, x86_64.r8, x86_64.rcx);
-    // Reset the recycled record, including the allocation cache and blocking GC pins.
+    // Reset the recycled record, including the TLAB and blocking GC pins.
     x86_64.mov_ri(code, x86_64.rcx, 0);
     kaku record_offset = 0;
     aida (record_offset <= rec_pin1) {
@@ -837,7 +850,11 @@ waza emit_unlink(code: x86_64.Assembler) -> unit {
     x86_64.lea(code, x86_64.rsi, x86_64.rdx, rec_next);
     x86_64.jmp(code, "rt.mut_unlink.scan");
     x86_64.label(code, "rt.mut_unlink.found");
-    x86_64.mov_load(code, x86_64.rdx, x86_64.rdx, rec_next);
+    x86_64.mov_rr(code, x86_64.rcx, x86_64.rdi);
+    x86_64.push_r(code, x86_64.r8);
+    x86_64.call(code, "rt.tlab_retire");
+    x86_64.pop_r(code, x86_64.r8);
+    x86_64.mov_load(code, x86_64.rdx, x86_64.rdi, rec_next);
     x86_64.mov_store(code, x86_64.rsi, 0, x86_64.rdx);
     x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
     x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, mut_count);
@@ -1065,9 +1082,10 @@ waza emit_word_natives(code: x86_64.Assembler) -> unit {
     x86_64.ret(code);
 }
 
-koukai waza emit_mutator_support(code: x86_64.Assembler) -> unit {
+koukai waza emit_mutator_support(code: x86_64.Assembler, gc_threshold: int64) -> unit {
     emit_lock_routines(code);
-    emit_alloc_wrapper(code);
+    emit_alloc_wrapper(code, gc_threshold);
+    emit_tlab_retire(code);
     emit_mut_init(code);
     emit_park(code);
     emit_blocking_region(code);

@@ -1,0 +1,52 @@
+yobu "kiso/encoding/mttd";
+yobu "kiso/runtime/os/darwin";
+yobu "kiso/string";
+yobu "kiso/testing";
+
+waza test_recording_layout_matches_native_imports_and_context_words() -> unit {
+    kaku anonymous = recording_layout(iie, iie);
+    kaku persisted = recording_layout(iie, hai);
+    testing.expect(len(anonymous.imports) == 0 && anonymous.runtime_words == 2, "anonymous single producer");
+    testing.expect(len(persisted.imports) == 1 && persisted.imports[0] == "_pthread_create" &&
+        persisted.runtime_words == 2, "single producer plus the writer import");
+    kaku expected = darwin.worker_symbols();
+    kaku memory = recording_layout(hai, iie);
+    kaku file = recording_layout(hai, hai);
+    testing.expect(memory.runtime_words == worker_root_words + 3 && memory.runtime_words == file.runtime_words,
+        "worker mappings add a separate producer counter");
+    testing.expect(len(memory.imports) == len(expected) && len(file.imports) == len(expected), "worker import count");
+    kaku i = 0;
+    aida (i < len(expected) && i < len(memory.imports) && i < len(file.imports)) {
+        testing.expect(memory.imports[i] == expected[i] && file.imports[i] == expected[i], "preserve worker import offsets");
+        i = i + 1;
+    }
+}
+
+waza test_recorded_lowering_produces_v1_data_and_validates_bindings() -> unit {
+    kaku file = empty_v14([]);
+    kaku config = Recording { path: "test.mttd", runtime: "v1", init_message: "init failed\n" };
+    kaku lowered = compile_recorded(file, 1048576, iie, hai, -1, -1, config);
+    testing.expect(lowered.error == mu && len(lowered.words) > 0, "compile persisted image");
+    kaku at = 0;
+    aida (at + mttd.header_bytes <= len(lowered.constants)) {
+        moshi (lowered.constants[at] == uint8(77) && lowered.constants[at + 7] == uint8(49) &&
+            mttd.word(lowered.constants, at + 8) == mttd.version) { nukeru; }
+        at = at + 1;
+    }
+    testing.expect(at + mttd.header_bytes <= len(lowered.constants), "emitted V1 header");
+    moshi (at + mttd.header_bytes <= len(lowered.constants)) {
+        testing.expect(mttd.word(lowered.constants, at + 16) == mttd.file_bytes(1) &&
+            mttd.word(lowered.constants, at + 40) == 2, "single producer observation flag");
+    }
+    testing.expect(compile_recorded(file, 1048576, iie, iie, -1, 0, config).error != mu, "missing thread start");
+    testing.expect(compile_recorded(file, 1048576, iie, iie, 0, -1, config).error != mu, "missing thread join");
+    testing.expect(compile_recorded(file, 1048576, iie, iie, -2, -2, config).error != mu, "invalid sentinel");
+    kaku empty_version = Recording { path: "", runtime: "", init_message: "" };
+    testing.expect(compile_recorded(file, 1048576, iie, iie, -1, -1, empty_version).error != mu, "nonempty runtime metadata");
+    kaku path = string.from_utf8([uint8(97), uint8(0), uint8(98)]);
+    moshi (path == mu) { testing.fail("invalid fixture path"); kaesu; }
+    kaku invalid_version = Recording { path: "", runtime: path, init_message: "" };
+    testing.expect(compile_recorded(file, 1048576, iie, iie, -1, -1, invalid_version).error != mu, "printable runtime metadata");
+    kaku bad = Recording { path: path, runtime: "v1", init_message: "" };
+    testing.expect(compile_recorded(file, 1048576, iie, iie, -1, -1, bad).error != mu, "embedded NUL in output path");
+}

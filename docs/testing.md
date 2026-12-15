@@ -57,7 +57,7 @@ bash scripts/ci/run.sh macos-arm64 native-release release
 
 会核对真实 OS 和架构。交叉编译不等于原生执行：darwin/windows 的 Stage A 由 Linux 原生 CLI 交叉构建，只在对应 runner 上执行后才计为 PASS。
 
-开发驱动要求 Bash、Python 3.9+、Git；参考测试另需 Go（版本见 go.mod）。原生测试先用主机提供的 `MIO_NATIVE_SEED` 构建当前工作树的 `selfhost/cli`，整次运行只构建一次，再由各模块复用当前源码编译器。Native Seed（bootstrap-v2.1.0-seed.1 的 mio-v2.1.0-darwin-arm64）的 SHA256 必须为：
+开发驱动要求 Bash、Python 3.9+、Git；参考测试另需 Go（版本见 go.mod）。Darwin 原生测试先用固定的 `MIO_NATIVE_SEED` 构建当前源码中的纯 Mio 编译阶段，再由该阶段构建 `selfhost/cli`，整次运行只构建一次，再由各模块复用当前源码编译器。Native Seed（bootstrap-v2.1.0-seed.1 的 mio-v2.1.0-darwin-arm64）的 SHA256 必须为：
 
 ```text
 be555a5e51380a0151c3e4b17d57dd79120123ab170dae3103146d32ab5a0c79
@@ -181,7 +181,19 @@ Windows 开发 checkout 的逐字节 Unicode diagnostic golden 由 `.gitattribut
 
 报告增加 source_revision、source_worktree_dirty、模块 engine 和检查 kind。native 模块必须确实记录 Mio 原生检查，参考 Go 的成功不能代替它。JSONL 追加使用跨进程锁，防止并行检查丢失记录。需要强制执行的 Go 检查使用 `ci_check go-required <name> ...`：任何 SKIP 或空测试都返回 NOT_RUN/2；普通 go 检查保留平台基线跳过，不能由其 PASS 推断全部子测试已运行。
 
-PR workflow 的 `Mio CI / required`（Supplementary CI Gate；名称保持不变以兼容分支保护）根据计划汇总 infrastructure、reference、macos（hosted 补充）作业；Native Verification 启用时同时要求 native 作业。它核验执行报告中的模块集合、源码 SHA、平台、suite 和结果。必需 job 跳过、取消或报告缺失/过期不能成功。文档范围允许显式 SKIP 语言测试，其 PASS 只代表文档所需检查。维护者应在分支规则中将 gate 设为 required；本地修改不会更改远端规则。暂缓期间 gate 的 PASS 不代表 Native Verification 成功，报告的 `native_verification` 字段固定为 NOT_RUN，并在 Step Summary 与 `::warning` 中显示。独立 infrastructure job 不依赖 Native Seed；Quick/Full artifact 名称和目录包含 run ID、attempt、target 或用途，gate 仅下载小型 report artifact，完整日志仍保留。ABCD 上传也只匹配本次运行的目录。
+PR 的 `Mio CI / required` 汇总规划、quality、Linux/Apple Silicon 补充测试及启用时的 Seed 驱动模块。它核验报告中的源码 SHA、模块集合、平台、suite 和结果。计划要求的 job 未成功，或证据缺失，都会使门禁失败。暂缓 Seed 驱动模块时，门禁报告会把这些模块记为 NOT_RUN。原生固定点与平台验证由独立的 `Native / required` 汇总。
+
+### PR 片区与周检
+
+`scripts/ci/path_scope.py` 按 PR 测试用合并提交的 diff 路由。纯文档只运行规划和汇总门禁，记录 `SKIPPED (docs-only)`。单平台改动验证对应目标，多平台取并集。ARM64 公共后端默认走 `darwin-arm64`，跨平台公共核心走 `darwin-arm64` 和 `linux-amd64`。分发相关 PR 仍验证适用的候选包。
+
+PR 的 Apple Silicon 检查集中在 `ci-pr.yml` 的 `apple` job。Linux 参考模块成功或按计划跳过后，以及所需阶段产物准备好后，才分配 `macos-15`。Quick 补充模块、启用时的 Seed 驱动模块、Mach-O fixtures、原生固定点和平台套件，以及命中时的分发和 Setup Mio 测试，共用一个 checkout。Quick 报告和两种 Stage A 的校验各自独立。Darwin 的 Stage A 仍由 Linux runner 交叉构建并执行原有 SHA-256 检查，该步骤与 Linux 原生测试套件独立。Intel 专属验证同样复用一个 `macos-15-intel` 作业；同时涉及两种架构时，Intel 作业先释放槽位。
+
+`scripts/ci/run.sh --jobs 3 macos-arm64 <modules> quick` 或 `MIO_CI_JOBS=3` 会并行运行标记为 `"serial": false` 的模块。未标记的模块保持串行。固定端口测试、会改写 checkout 的 Go bootstrap 测试及带串行声明的模块会在池清空后单独运行。并行模块使用各自的结果和临时目录，报告按原计划顺序汇总。Seed 缓存使用 runner 临时目录镜像，恢复后仍需验证固定 SHA-256、架构和签名，runner 执行前会再次验证。
+
+Full 保留手动、可复用调用、合并队列和 `Mio-2.1` 归档 push。每周计划是周日 19:19 UTC，东京时间周一 04:19。计划检查 `Mio-2.2.0` 的同一个源码 SHA，包含两个主力平台的 Full 模块与 Go 参考自举，以及六个平台的原生完整自举、平台测试和示例。GitHub 只从默认分支发起周检，需要默认分支上的调度入口调用这个版本的 Full。仓库的合并队列要求 Quick、Native、分发、Mach-O fixtures 和 Web 的五个汇总检查。Full 作业也在 `merge_group` 运行，由独立 Native 工作流负责该事件的六平台原生验证。
+
+本地可用 `python3 scripts/ci/path_scope.py --paths selfhost/trace/check.mio selfhost/pipeline/dylib.mio` 查看路由，用 `bash scripts/ci/selftest.sh` 验证门禁与并行报告。
 
 本次问题分类、实际命令与 NOT_RUN 边界见 [可靠性审计](ci-reliability-audit.md)；未合并模块的 test.sh/ci-module.json 方案见 [PR 接入方案](ci-pr-integration.md)。历史 testing-audit.md 保留为上次工作的记录，不能替代本次运行证据。
 
@@ -201,18 +213,18 @@ Quick / Full / Release 三级设计、原架构审计、资源对比和管理员
 | darwin-arm64 / `macos-15` | 实际 OS/arch；Stage A SHA-256 与 Linux job 输出及 manifest 三方一致；原生 CLI A→B→C→D（B=C=D），A=B（交叉构建与本机构建逐字节一致）；冒烟；全部包的原生 `mio test`（此平台任何 SKIP 都是失败）；契约与差分（默认与 `--gc-stress`）。此路径不使用 Go |
 | windows-amd64 / `windows-2025` | 同 darwin 的 Stage A 校验、CLI 固定点、A=B、冒烟、契约与差分。原生 `mio test bunko/kiso/net/tcp`、双进程 TCP echo 和 Winsock 通配地址冲突检查必须通过。Linux runner 另行记录 Windows echo 的交叉编译与 PE 静态检查。Windows 路径不使用 Go |
 
-受信任 GF4 Native Seed 在每个报告中固定为 NOT_RUN：B/C/D 固定点成立与 Seed 的独立可信性是两个不同结果。报告（`report.json`、逐检查日志、契约/差分结果）按 run ID/attempt 上传，`Native / required` 汇总三平台并写入 Step Summary。
+受信任 GF4 Native Seed 在每个报告中固定为 NOT_RUN：B/C/D 固定点成立与 Seed 的独立可信性是两个不同结果。报告（`report.json`、逐检查日志、契约/差分结果）按 run ID/attempt 上传，`Native / required` 汇总本次选中的平台并写入 Step Summary。
 
 Full 通过 `run_examples: true` 启用示例验证。每个平台复用通过固定点检查的本机 CLI B，直接构建并运行 `examples/` 的示例。`mio test examples/tests` 验证测试发现和结果，TCP 客户端与服务端在 loopback 完成实际往返。Winsock 已启用，三个平台的 TCP 示例都必须通过。
 
-平台 artifact 包含 `build/native/<target>/examples/` 中的 `results.json` 和构建、stdout、stderr 日志。适用示例失败、超时或未运行都会让 `Native / required` 失败。普通 PR 默认关闭示例全集，仍执行原有的 Windows TCP 检查。合并前可以手动 dispatch Native 并启用 `run_examples`，或在本机执行 `python3.12 examples/check.py --mio <native-cli>`。
+平台 artifact 包含 `build/native/<target>/examples/` 中的 `results.json` 和构建、stdout、stderr 日志。适用示例失败、超时或未运行都会让 `Native / required` 失败。普通 PR 在选中的主力平台和 Windows AMD64 上执行示例；三条次要自举链可通过手动输入启用示例。合并前可以手动 dispatch Native 并启用 `run_examples`，或在本机执行 `python3.12 examples/check.py --mio <native-cli>`。
 
 ## 暂行措施：Native Verification 推迟（临时，仅开发用 CI）
 
-Quick 和 Full 的 Seed 驱动模块在 GitHub-hosted Runner 上仍处于暂缓状态。GF4 种子已通过不可变 Release 提供，由下文的[稳定版专用工作流](#stable-distribution-and-trusted-gf4)获取和验证。三平台原生 CI 使用独立的验证流程。
+Quick 和 Full 的 Seed 驱动模块在 GitHub-hosted Runner 上仍处于暂缓状态。GF4 种子已通过不可变 Release 提供，由下文的[稳定版专用工作流](#stable-distribution-and-trusted-gf4)获取和验证。六平台原生 CI 使用独立的验证流程。
 
 - **Native Verification 的状态是 NOT_RUN。** 所有 `engine=native` 模块（Core、AOT、GC、selfhost、ABCD、标准库原生测试及 `kiso/aot/x86-64` 等）不会启动，也不会被写成 PASS 或 SKIP 之外的成功状态；计划与报告列出它们并标 NOT_RUN。
-- **补充测试成功不等于 Native 测试成功。** 暂缓期间 `Mio CI / required` 只是 Supplementary CI Gate：infrastructure（quality、自检、发布隔离静态检查）、Linux 参考模块、hosted `macos-15` 上的 Go / VM 参考模块。它通过时报告仍写 `native_verification: NOT_RUN`。
+- **补充测试成功不等于 Native 测试成功。** 暂缓期间 `Mio CI / required` 只是 Supplementary CI Gate：quality（Go 静态检查、自检、发布隔离静态检查）、Linux 参考模块、hosted `macos-15` 上的 Go / VM 参考模块。它通过时报告仍写 `native_verification: NOT_RUN`。
 - **不做的事：** 不下载或生成任何 Seed，不用 Go 编译器或参考 VM 代替 Native Seed，不运行未验证的二进制，不把参考结果写成 Native 结果。
 - **Quick：** `scripts/ci/plan.py plan` 在暂缓时把原生模块移入 `deferred_native_modules`（NOT_RUN），`macos_modules` 为 macOS 上可执行的补充模块。**Full：** `plan.py full` 为 Linux/macOS 只选 `engine != native` 的模块，原生模块列为 NOT_RUN 并写入 Step Summary 与 `full-plan` artifact。
 - **重新启用条件：** (1) 确定并批准受信任 Seed 的分发来源，且在运行前校验固定 SHA-256；(2) 在 `ci-pr.yml` 的 native job 与 Full 的 macOS job 前加入准备 Seed 并导出 `MIO_NATIVE_SEED` 的步骤（不得向 fork PR 提供生产机密）；(3) 设置仓库变量 `MIO_NATIVE_VERIFICATION=enabled`。启用后 Quick 计划恢复 `native_modules`，gate 要求 native job 与其执行报告，Full 恢复 `all full`。仅设置变量而没有 Seed 时，runner 返回 NOT_RUN/2，作业失败，不会成功。
@@ -260,8 +272,10 @@ bootstrap profile uses a separate GitHub-hosted Darwin ARM64 job.
    The branch does not need to be merged into the default branch. The workflow
    rejects a missing branch, a moved branch, an unrelated tag commit, a source
    revision mismatch, and mixed stable/RC inputs. Every job prepares the same
-   committed Full inputs with embedded Bunko. The seed builds Darwin CLI A, then
-   A builds B, B builds C, and C builds D. Darwin B, C, and D must match byte for
+   committed Full inputs with embedded Bunko. For the 2.2 source tree the frozen seed builds the pure Mio compiler stage
+   from `selfhost/bootstrap-stage`. That signed native stage compiles the
+   formal Darwin CLI A from `selfhost/cli` using the same source revision
+   and Bunko inputs. A builds B, B builds C, and C builds D. Darwin B, C, and D must match byte for
    byte. The verified Full compiler also builds a disposable Core source with an
    empty resource table; Core B, C, and D must match. Darwin B and C
    independently build Linux and Windows outputs, which must match for each

@@ -315,14 +315,15 @@ through the GC handshake, and retry. Each kernel wait requests at most 1 ms.
 The wrapper falls back to an Epoch after 64 such rounds, on oversize requests,
 or when the non-collecting allocator returns zero.
 
-The allocation word encodes free (0), held (1), and held with waiter interest
-(2). Only running mutators acquire it (0 → 1). A parked waiter can advertise
-interest (1 → 2) but cannot enter the heap. Darwin ARM64's release exchange
-clears the word and returns the earlier value. If that value was 2, wake all
-waiters. A waiter that races with release either fails to set the flag or
-compares against the new word in the kernel. Spurious wakes and timeouts retry
-after the mutator resumes. The reset and wake use the same state transition in
-ordinary execution and on a forced try-failure in section 12.
+Bit 0 of the allocation word records ownership and the higher bits count
+registered waiters. A parked mutator registers against an owned lock. Unlock
+clears the ownership bit with a release fetch-add and wakes one if the waiter
+count is nonzero. The kernel compares the entire 64-bit word before sleeping.
+If another owner has restored the same word, that owner's unlock also owes a wake.
+A waiter keeps its registration through retries, removes it atomically when
+acquiring, or drops it when abandoning the attempt. A waiter abandoning a free
+lock passes the wake to another registered waiter. Forced try-failure uses the
+same unlock as a successful allocation.
 
 The wait begins with the same published operands that the legacy Epoch path
 would scan. The holder runs through release with its mutator active, so another
@@ -357,10 +358,9 @@ The cold path also rechecks the lock before entering the blocked protocol.
 A Darwin raw syscall sets carry for an errno returned in x0. Wait timeout and
 interruption consume a round and recheck. Wake `ENOENT` is an empty queue. A
 hard error on wait or wake disables further allocation waits for this process.
-An affected waiter leaves the blocked region before falling back. In-flight
-waiters have finite deadlines, so failure of a notification cannot strand them.
-Unlock still atomically exchanges zero through SWPL and wakes all if its old
-value was 2.
+An affected waiter leaves the blocked region and releases its registration
+before falling back. In-flight waits have finite deadlines and recheck the
+lock after timeout.
 
 Run the Darwin witnesses with
 `python3 tests/threads/alloc_wait_deterministic.py --mio /path/to/mio --output /path/to/logs`.
