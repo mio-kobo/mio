@@ -1,0 +1,167 @@
+yobu "kiso/array";
+yobu "kiso/convert";
+yobu "kiso/encoding/json";
+yobu "kiso/fs";
+yobu "kiso/os";
+yobu "kiso/path";
+yobu "kiso/regexp";
+yobu "kiso/string";
+yobu "selfhost/i18n";
+yobu "selfhost/pipeline";
+
+// The v2.1 Seed and the Go-hosted lowerers can build this CLI with the existing
+// process ABI. Windows and restricted hosts use the direct path. The POSIX
+// launcher uses only shell builtins, even when PATH is empty.
+waza run_workers(temporary: string, packages: []string, opts: Options) -> bool {
+    moshi (string.has_prefix(pipeline.host_target(), "windows-") || !fs.exists("/bin/sh")) { kaesu iie; }
+    kaku image = os.executable_path();
+    moshi (image == mu) { kaesu iie; }
+    kaku workers = opts.jobs;
+    moshi (workers > len(packages)) { workers = len(packages); }
+    kaku manifest = string.new_builder();
+    put(manifest, "[");
+    kaku index = 0;
+    aida (index < len(packages)) {
+        moshi (index > 0) { put(manifest, ","); }
+        put(manifest, json.quote(packages[index]));
+        index = index + 1;
+    }
+    put(manifest, "]");
+    kaku list = string.concat(temporary, "/packages.json");
+    moshi (fs.write_all(list, string.to_bytes(string.builder_string(manifest))).error != mu) {
+        os.remove(list);
+        kaesu iie;
+    }
+    // Each lane owns a disjoint stride of the manifest. The marker
+    // distinguishes a forbidden launch from a worker failure. All paths and
+    // options are positional arguments, including paths with shell metacharacters.
+    kaku started = string.concat(temporary, "/workers-started");
+    kaku script = string.concat(": >\"$3/workers-started\" || exit 1; i=0\n",
+        string.concat("while [ \"$i\" -lt \"$2\" ]; do\n",
+            string.concat("    \"$1\" __test-worker \"$3\" \"$i\" \"$2\" \"$4\" \"$5\" >/dev/null 2>&1 &\n",
+                "    i=$((i+1))\ndone\nwait")));
+    os.spawn("/bin/sh", ["/bin/sh", "-c", script, "mio-test", image, convert.format_int(workers), temporary, opts.filter, opts.bunko]);
+    kaku launched = fs.exists(started);
+    moshi (launched) { os.remove(started); }
+    os.remove(list);
+    kaesu launched;
+}
+
+waza slot_path(temporary: string, index: int64) -> string {
+    kaesu string.concat(temporary, string.concat("/result-", convert.format_int(index)));
+}
+
+koukai waza worker(args: []string) -> int64 {
+    moshi (len(args) != 7) { kaesu 2; }
+    kaku temporary = args[2];
+    kaku lane = convert.parse_int(args[3]);
+    kaku stride = convert.parse_int(args[4]);
+    moshi (lane == mu) { kaesu 2; }
+    moshi (stride == mu) { kaesu 2; }
+    moshi (lane < 0 || lane >= stride) { kaesu 2; }
+    kaku filter = regexp.compile(args[5]);
+    moshi (filter.error != "") { kaesu 2; }
+    kaku list = fs.read_all(string.concat(temporary, "/packages.json"));
+    moshi (list.error != mu) { kaesu 2; }
+    kaku manifest = json.parse(list.data);
+    moshi (manifest.error != "") { kaesu 2; }
+    kaku packages = manifest.values[manifest.root].children;
+    kaku index = lane;
+    aida (index < len(packages)) {
+        kaku package = path.clean(json.text(manifest, packages[index]));
+        kaku slot = fs.open_write(slot_path(temporary, index));
+        kaku file = slot.file;
+        moshi (file != mu) {
+            write_worker_package(file, package, args[6], temporary, index, len(packages), filter);
+            fs.close(file);
+        }
+        index = index + stride;
+    }
+    kaesu 0;
+}
+
+waza write_worker_package(file: fs.File, package: string, bunko: string, temporary: string, index: int64, total: int64, filter: regexp.Program) -> unit {
+    kaku run = prepare_package(package, bunko, temporary, index);
+    kaku info = package_info(run.plan);
+    kaku out = slot_writer(file);
+    send_text(out, info.error);
+    send_text(out, info.invalid_name);
+    send_text(out, info.invalid_path);
+    send_int(out, info.discovered);
+    moshi (info.error == "") {
+        kaku ti = 0;
+        aida (ti < len(run.plan.tests)) {
+            kaku test = run.plan.tests[ti];
+            moshi (regexp.matches(filter, test.name)) {
+                // A package's residue modulo total is unique, independently
+                // of which cases are selected or when other lanes finish.
+                kaku value = run_case(run, test.name, ti * total + index);
+                send_int(out, 1);
+                send_text(out, test.name);
+                send_text(out, test.path);
+                send_result(out, value);
+            }
+            ti = ti + 1;
+        }
+    }
+    kaku clean = clean_package(run);
+    kaku terminal = 0;
+    moshi (!clean) { terminal = 2; }
+    send_int(out, terminal);
+}
+
+kata CaseResult { name: string; path: string; value: Result; }
+
+waza report_worker_package(report: string.StringBuilder, counts: []int64, package: string, temporary: string, index: int64, opts: Options) -> unit {
+    kaku slot_name = slot_path(temporary, index);
+    kaku opened = fs.open_read(slot_name);
+    kaku file = opened.file;
+    kaku worker_error = PackageInfo {
+        error: string.concat("E_IO ", i18n.text(opts.lang, i18n.key_test_worker_failed)), invalid_name: "", invalid_path: "", discovered: 0 };
+    moshi (file == mu) {
+        report_package_failure(report, counts, worker_error, "E_IO", opts);
+        kaesu;
+    }
+    kaku input = slot_reader(file);
+    kaku info = PackageInfo { error: receive_text(input), invalid_name: receive_text(input), invalid_path: receive_text(input), discovered: receive_int(input) };
+    kaku cases: []CaseResult = [];
+    kaku marker = receive_int(input);
+    aida (!input.failed[0] && marker == 1 && len(cases) < info.discovered) {
+        kaku name = receive_text(input);
+        kaku path = receive_text(input);
+        array.push(cases, CaseResult { name: name, path: path, value: receive_result(input) });
+        marker = receive_int(input);
+    }
+    kaku closed = fs.close(file);
+    os.remove(slot_name);
+    moshi (input.failed[0] || (marker != 0 && marker != 2) || closed.error != mu) {
+        report_package_failure(report, counts, worker_error, "E_IO", opts);
+        kaesu;
+    }
+    moshi (info.error != "") {
+        report_compile_failure(report, counts, info, opts);
+        kaesu;
+    }
+    counts[count_discovered] = counts[count_discovered] + info.discovered;
+    kaku before = counts[count_failed];
+    kaku tests = string.new_builder();
+    kaku at = 0;
+    aida (at < len(cases)) {
+        kaku test = cases[at];
+        report_case(tests, counts, package, test.name, test.path, test.value, opts, at == 0);
+        at = at + 1;
+    }
+    report_package_end(report, tests, counts, before, marker == 0, opts);
+}
+
+// A worker that crashes may leave a partial slot or a capture. All workers
+// have exited before this sweep, and the directory is private to this run.
+waza clean_worker_files(temporary: string) -> unit {
+    kaku listing = fs.read_dir(temporary);
+    kaku at = 0;
+    aida (at < len(listing.entries)) {
+        kaku entry = listing.entries[at];
+        moshi (!entry.is_dir) { os.remove(path.join(temporary, entry.name)); }
+        at = at + 1;
+    }
+}
