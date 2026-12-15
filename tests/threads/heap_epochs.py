@@ -7,11 +7,10 @@ are counted. This is a static code-generation check: it runs on any host, needs 
 tests/threads/heap_epochs.mio executed by darwin-thread-programs on a real Mac). Expectations:
   - every function keeps a Safepoint poll before every opcode (polls + retains > 0; a retained poll is `attached_roots_retain`, which republishes the roots
     and keeps the thread's own epoch instead of releasing it, see the design document, section 8);
-  - epoch retention never appears without an epoch to retain: scalar_loop and read_loop have no retain sites, ref_store (an allocation followed by
-    stores in the same straight-line run) has at least one;
-  - scalar_loop, read_loop (scalar stores, array/field reads) and alloc_only (struct/array literals bound to non-captured locals; allocation lock) have NO
-    heap-entering site;
-  - ref_store, captured and nullable (reference/array stores, captured cell, nullable boxing) keep at least one.
+  - epoch retention appears only in functions with an epoch to retain. The captured-cell case has at least one retained poll;
+  - scalar_loop, read_loop, alloc_only, ref_store (element assignment) and shared_array (push and backing-buffer growth) have no
+    heap-entering opcode sites. The allocator can still enter an epoch when it needs to collect;
+  - captured and nullable (captured cell, nullable boxing) keep at least one heap-entering site.
 Exit 0 on PASS, 1 on FAIL, 2 on a build problem.
 """
 import argparse
@@ -24,8 +23,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-NO_SITES = ("scalar_loop", "read_loop", "alloc_only")
-KEEP_SITES = ("ref_store", "captured", "nullable")
+NO_SITES = ("scalar_loop", "read_loop", "alloc_only", "ref_store", "shared_array")
+KEEP_SITES = ("captured", "nullable")
 
 
 def text_section(data):
@@ -97,8 +96,8 @@ def main():
         print("%-12s heap_enter sites %3d   safepoint polls %3d   retained polls %3d" % (name, heap, poll, retain))
         if name in NO_SITES and retain != 0:
             failures.append("%s: %d retained polls without an epoch to retain" % (name, retain))
-        if name == "ref_store" and retain == 0:
-            failures.append("ref_store: no retained poll (epoch retention not applied)")
+        if name == "captured" and retain == 0:
+            failures.append("captured: no retained poll (epoch retention not applied)")
         if poll + retain == 0:
             failures.append("%s: no Safepoint poll (missing function or polls removed)" % name)
         if name in NO_SITES and heap != 0:

@@ -64,7 +64,11 @@ class FormatterTests(unittest.TestCase):
             ("/* 前置 */\nwaza f(\n a:int64,\n b:int64\n)->unit{chant(\"mio  \",a+b);}".encode(),
              "/* 前置 */\nwaza f(\n    a: int64,\n    b: int64\n) -> unit { chant(\"mio  \", a + b); }\n".encode()),
             (b"kata Box{\nvalue:int64;\n}\nsentaku State{\nReady;\n}",
-             b"kata Box {\n    value: int64;\n}\nsentaku State {\n    Ready;\n}\n"),
+             b"kata Box {\n    value: int64;\n}\n\nsentaku State {\n    Ready;\n}\n"),
+            (b"waza empty() -> unit { }\nkata Pair<T> { first: T; second: T; }\nwaza cmp<T>(a: int64, b: int64, p: Pair<T>) -> bool {\nkaesu a<b && b>0 ||\na>1;\n}\n",
+             b"waza empty() -> unit {}\n\nkata Pair<T> {\n    first:  T;\n    second: T;\n}\n\nwaza cmp<T>(a: int64, b: int64, p: Pair<T>) -> bool {\n    kaesu a < b && b > 0 ||\n        a > 1;\n}\n"),
+            (b"koukai waza document(data: []uint8, tab_size: int64, insert_spaces: bool, insert_final: bool, trim_final: bool) -> int64 { kaesu 0; }\n",
+             b"koukai waza document(\n    data: []uint8,\n    tab_size: int64,\n    insert_spaces: bool,\n    insert_final: bool,\n    trim_final: bool\n) -> int64 { kaesu 0; }\n"),
             (b"kaku x=1;\nkaku y=2;\r\n",
              b"kaku x = 1;\r\nkaku y = 2;\r\n"),
             (b"// heading\r\n/* first\nsecond\r\nthird */\nkaku x=1;\n",
@@ -83,7 +87,7 @@ class FormatterTests(unittest.TestCase):
 
     def test_shadowing_and_comments(self):
         text = (b'yobu "kiso/os"; // required by the deployment policy\n\n'
-                b'kata Value { monotonic_ms: int64; }\n'
+                b'kata Value { monotonic_ms: int64; }\n\n'
                 b'waza print(os: Value) -> unit { chant(os.monotonic_ms); }\n')
         self.both(text, text)
         source = text[text.index(b"kata "):]

@@ -2,17 +2,32 @@ yobu "kiso/string";
 yobu "kiso/array";
 yobu "kiso/bytes";
 yobu "kiso/convert";
+
 yobu "selfhost/lexer";
 yobu "selfhost/parser";
 
-koukai kata Result { data: []uint8; error: string; }
+koukai kata Result {
+    data:  []uint8;
+    error: string;
+}
 
-kata Style { indent: []uint8; crlf: bool; final_lines: int64; }
+kata Style {
+    indent:      []uint8;
+    crlf:        bool;
+    final_lines: int64;
+}
 
 kata Output {
     buffer: bytes.ByteBuffer;
-    line: []bool;
-    style: Style;
+    line:   []bool;
+    style:  Style;
+}
+
+kata LayoutPlan {
+    generic_angles: []bool;
+    force_newline:  []bool;
+    force_blank:    []bool;
+    colon_pad:      []int64;
 }
 
 waza put(out: Output, value: uint8) -> unit {
@@ -60,6 +75,7 @@ waza horizontal(value: uint8) -> bool {
 }
 
 waza opens(kind: int64) -> bool { kaesu kind == 24 || kind == 26 || kind == 28; }
+
 waza closes(kind: int64) -> bool { kaesu kind == 25 || kind == 27 || kind == 29; }
 
 // Keep this spacing policy aligned with internal/format/spacing.go.
@@ -73,31 +89,499 @@ waza operand_end(kind: int64) -> bool {
         kind == 25 || kind == 29 || kind == 13;
 }
 
-waza space(current: int64, previous: int64, before: int64, spaced: bool) -> bool {
+waza spacing_width(
+    at: int64,
+    current: int64,
+    previous: int64,
+    before: int64,
+    spaced: bool,
+    generic_angles: []bool,
+    colon_pad: []int64
+) -> int64 {
+    moshi (previous == 49 && at > 0 && colon_pad[at - 1] > 0) { kaesu colon_pad[at - 1]; }
     moshi (current == 22 || current == 23 || current == 25 || current == 29 ||
-        current == 30 || current == 49 || current == 13) { kaesu iie; }
-    moshi (previous == 24 || previous == 28 || previous == 30) { kaesu iie; }
-    moshi (previous == 49 || previous == 22 || previous == 23) { kaesu hai; }
-    moshi (previous == 13) { kaesu spaced; }
-    moshi (current == 26) { kaesu hai; }
-    moshi (previous == 26 && current == 27) { kaesu spaced; }
-    moshi (previous == 26 || current == 27 || binary(current) || binary(previous)) { kaesu hai; }
-    moshi (current == 16 || current == 18 || previous == 16 || previous == 18) { kaesu spaced; }
-    moshi (current == 9 || current == 10) { kaesu hai; }
-    moshi (previous == 9 || previous == 10) { kaesu before < 0 || operand_end(before); }
-    moshi (previous == 12) { kaesu iie; }
-    moshi (current == 12) { kaesu hai; }
-    moshi (current == 24 || current == 28) { kaesu previous != 2 && previous != 25 && previous != 29; }
-    kaesu !(previous == 29 && current == 2 && before == 28);
+        current == 30 || current == 49 || current == 13) { kaesu 0; }
+    moshi (previous == 24 || previous == 28 || previous == 30) { kaesu 0; }
+    moshi (previous == 49 || previous == 22 || previous == 23) { kaesu 1; }
+    moshi (previous == 13) {
+        moshi (spaced) { kaesu 1; }
+        kaesu 0;
+    }
+    moshi (current == 26) { kaesu 1; }
+    moshi (previous == 26 && current == 27) { kaesu 0; }
+    moshi (previous == 26 || current == 27) { kaesu 1; }
+    moshi (current == 16 && generic_angles[at]) { kaesu 0; }
+    moshi (previous == 16 && at > 0 && generic_angles[at - 1]) { kaesu 0; }
+    moshi (current == 18 && generic_angles[at]) { kaesu 0; }
+    moshi (previous == 18 && at > 0 && generic_angles[at - 1]) {
+        moshi (current == 24 || current == 28) { kaesu 0; }
+        moshi (current == 18 && generic_angles[at]) { kaesu 0; }
+        kaesu 1;
+    }
+    moshi (current == 16 || current == 18 || previous == 16 || previous == 18) { kaesu 1; }
+    moshi (binary(current) || binary(previous)) { kaesu 1; }
+    moshi (current == 9 || current == 10) { kaesu 1; }
+    moshi (previous == 9 || previous == 10) {
+        moshi (before < 0 || operand_end(before)) { kaesu 1; }
+        kaesu 0;
+    }
+    moshi (previous == 12) { kaesu 0; }
+    moshi (current == 12) { kaesu 1; }
+    moshi (current == 24 || current == 28) {
+        moshi (previous != 2 && previous != 25 && previous != 29) { kaesu 1; }
+        kaesu 0;
+    }
+    moshi (previous == 29 && current == 2 && before == 28) { kaesu 0; }
+    kaesu 1;
 }
 
-kata Gap { lines: int64; spaces: int64; comment: bool; }
+waza is_type_token(kind: int64) -> bool {
+    kaesu kind == 2 || kind == 30 || kind == 22 || kind == 49 ||
+        kind == 28 || kind == 29 || kind == 24 || kind == 25 ||
+        kind == 50 || kind == 13 || kind == 16 || kind == 18;
+}
 
-waza emit_gap(out: Output, source: []uint8, first: int64, end: int64, depth: int64) -> Gap {
+waza is_generic_follow(kind: int64) -> bool {
+    kaesu kind == 26 || kind == 24 || kind == 22 || kind == 25 ||
+        kind == 29 || kind == 23 || kind == 7 || kind == 13 ||
+        kind == 18 || kind == 50;
+}
+
+waza is_upper_ident(source: []uint8, token: lexer.Token) -> bool {
+    moshi (token.end.offset <= token.start.offset) { kaesu iie; }
+    kaku ch = source[token.start.offset];
+    kaesu ch >= uint8(65) && ch <= uint8(90);
+}
+
+waza is_type_context_before(source: []uint8, tokens: []lexer.Token, kinds: []int64, name_idx: int64) -> bool {
+    kaku idx = name_idx;
+    moshi (idx >= 2 && kinds[idx - 1] == 30 && kinds[idx - 2] == 2) { idx = idx - 2; }
+    moshi (idx == 0) { kaesu iie; }
+    kaku prev = kinds[idx - 1];
+    moshi (prev == 42 || prev == 32 || prev == 43 || prev == 49 ||
+        prev == 50 || prev == 29 || prev == 16 || prev == 28) { kaesu hai; }
+    moshi (prev == 22 || prev == 24) { kaesu is_upper_ident(source, tokens[name_idx]); }
+    kaesu iie;
+}
+
+waza match_delimiters(kinds: []int64) -> []int64 {
+    kaku n = len(kinds);
+    kaku matches = array.make[int64](n, -1);
+    kaku stack = array.make[int64](n + 1, 0);
+    kaku top = 0;
+    kaku i = 0;
+    aida (i < n) {
+        kaku k = kinds[i];
+        moshi (opens(k)) {
+            stack[top] = i;
+            top = top + 1;
+        } sore {
+            moshi (closes(k) && top > 0) {
+                top = top - 1;
+                kaku open = stack[top];
+                matches[open] = i;
+                matches[i] = open;
+            }
+        }
+        i = i + 1;
+    }
+    kaesu matches;
+}
+
+waza mark_generic_angles(source: []uint8, tokens: []lexer.Token, kinds: []int64, generic: []bool) -> unit {
+    kaku n = len(kinds);
+    kaku i = 0;
+    aida (i < n) {
+        moshi (kinds[i] != 16 || generic[i]) { i = i + 1; tsuzuku; }
+        moshi (i == 0 || kinds[i - 1] != 2) { i = i + 1; tsuzuku; }
+        kaku is_decl = i >= 2 && (kinds[i - 2] == 32 || kinds[i - 2] == 42 || kinds[i - 2] == 43);
+        moshi (!is_decl && !is_type_context_before(source, tokens, kinds, i - 1)) { i = i + 1; tsuzuku; }
+        kaku angle_depth = 1;
+        kaku paren_depth = 0;
+        kaku bracket_depth = 0;
+        kaku valid = hai;
+        kaku j = i + 1;
+        aida (j < n && angle_depth > 0 && valid) {
+            kaku t = kinds[j];
+            moshi (!is_type_token(t)) { valid = iie; nukeru; }
+            moshi (t == 16) { angle_depth = angle_depth + 1; }
+            moshi (t == 18) { angle_depth = angle_depth - 1; }
+            moshi (t == 24) { paren_depth = paren_depth + 1; }
+            moshi (t == 25) {
+                paren_depth = paren_depth - 1;
+                moshi (paren_depth < 0) { valid = iie; }
+            }
+            moshi (t == 28) { bracket_depth = bracket_depth + 1; }
+            moshi (t == 29) {
+                bracket_depth = bracket_depth - 1;
+                moshi (bracket_depth < 0) { valid = iie; }
+            }
+            j = j + 1;
+        }
+        moshi (!valid || angle_depth != 0 || paren_depth != 0 || bracket_depth != 0) { i = i + 1; tsuzuku; }
+        kaku close_idx = j - 1;
+        moshi (close_idx == i + 1) { i = i + 1; tsuzuku; }
+        moshi (close_idx + 1 < n) {
+            kaku next_kind = kinds[close_idx + 1];
+            moshi (!is_generic_follow(next_kind)) { i = i + 1; tsuzuku; }
+            moshi (next_kind == 24 && !is_decl) { i = i + 1; tsuzuku; }
+        }
+        kaku k = i;
+        aida (k <= close_idx) {
+            moshi (kinds[k] == 16 || kinds[k] == 18) { generic[k] = hai; }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+}
+
+waza gap_has_newline(source: []uint8, first: int64, end: int64) -> bool {
+    kaku i = first;
+    aida (i < end) {
+        moshi (source[i] == uint8(10)) { kaesu hai; }
+        i = i + 1;
+    }
+    kaesu iie;
+}
+
+waza gap_has_horizontal(source: []uint8, first: int64, end: int64) -> bool {
+    kaku i = first;
+    aida (i < end) {
+        moshi (source[i] == uint8(32) || source[i] == uint8(9)) { kaesu hai; }
+        i = i + 1;
+    }
+    kaesu iie;
+}
+
+waza gap_has_comment(source: []uint8, first: int64, end: int64) -> bool {
+    kaku i = first;
+    aida (i + 1 < end) {
+        moshi (source[i] == uint8(47) && (source[i + 1] == uint8(47) || source[i + 1] == uint8(42))) {
+            kaesu hai;
+        }
+        i = i + 1;
+    }
+    kaesu iie;
+}
+
+waza gap_resets_align_group(source: []uint8, first: int64, end: int64) -> bool {
+    kaku at = first;
+    kaku total_lines = 0;
+    kaku lines = 0;
+    aida (at < end) {
+        kaku value = source[at];
+        moshi (value == uint8(10)) {
+            total_lines = total_lines + 1;
+            lines = lines + 1;
+            at = at + 1;
+            tsuzuku;
+        }
+        moshi (horizontal(value)) {
+            at = at + 1;
+            tsuzuku;
+        }
+        moshi (lines > 0) { kaesu hai; }
+        kaku line_comment = at + 1 < end && source[at + 1] == uint8(47);
+        at = at + 2;
+        moshi (line_comment) {
+            aida (at < end && source[at] != uint8(10) && source[at] != uint8(13)) { at = at + 1; }
+        } sore {
+            aida (at + 1 < end && !(source[at] == uint8(42) && source[at + 1] == uint8(47))) {
+                at = at + 1;
+            }
+            at = at + 2;
+        }
+        lines = 0;
+    }
+    kaesu total_lines >= 2;
+}
+
+waza mark_structs(source: []uint8, tokens: []lexer.Token, kinds: []int64, matches: []int64, plan: LayoutPlan) -> unit {
+    kaku n = len(kinds);
+    kaku open_idx = 0;
+    aida (open_idx < n) {
+        moshi (kinds[open_idx] != 26) { open_idx = open_idx + 1; tsuzuku; }
+        kaku close_idx = matches[open_idx];
+        moshi (close_idx <= open_idx + 1) { open_idx = open_idx + 1; tsuzuku; }
+        moshi (kinds[open_idx + 1] != 2 || open_idx + 2 >= close_idx || kinds[open_idx + 2] != 49) {
+            open_idx = open_idx + 1;
+            tsuzuku;
+        }
+        kaku field_names: []int64 = [];
+        kaku field_colons: []int64 = [];
+        kaku field_lens: []int64 = [];
+        kaku depth = 0;
+        kaku valid = hai;
+        kaku at_field = hai;
+        kaku i = open_idx + 1;
+        aida (i < close_idx && valid) {
+            kaku t = kinds[i];
+            moshi (depth == 0 && at_field) {
+                moshi (t != 2 || i + 1 >= close_idx || kinds[i + 1] != 49) {
+                    valid = iie;
+                    nukeru;
+                }
+                array.push(field_names, i);
+                array.push(field_colons, i + 1);
+                array.push(field_lens, tokens[i].end.offset - tokens[i].start.offset);
+                at_field = iie;
+                i = i + 2;
+                tsuzuku;
+            }
+            moshi (opens(t)) {
+                depth = depth + 1;
+            } sore {
+                moshi (closes(t) && depth > 0) {
+                    depth = depth - 1;
+                } sore {
+                    moshi ((t == 22 || t == 23) && depth == 0) {
+                        at_field = hai;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        moshi (!valid || len(field_names) < 2) { open_idx = open_idx + 1; tsuzuku; }
+        kaku f = 0;
+        aida (f < len(field_names)) {
+            plan.force_newline[field_names[f]] = hai;
+            f = f + 1;
+        }
+        plan.force_newline[close_idx] = hai;
+        kaku group_start = 0;
+        aida (group_start < len(field_names)) {
+            kaku max_len = field_lens[group_start];
+            kaku group_end = group_start + 1;
+            aida (group_end < len(field_names)) {
+                kaku name_idx = field_names[group_end];
+                kaku prev_end = tokens[name_idx - 1].end.offset;
+                moshi (gap_resets_align_group(source, prev_end, tokens[name_idx].start.offset)) {
+                    nukeru;
+                }
+                moshi (field_lens[group_end] > max_len) { max_len = field_lens[group_end]; }
+                group_end = group_end + 1;
+            }
+            kaku k = group_start;
+            aida (k < group_end) {
+                plan.colon_pad[field_colons[k]] = 1 + (max_len - field_lens[k]);
+                k = k + 1;
+            }
+            group_start = group_end;
+        }
+        open_idx = open_idx + 1;
+    }
+}
+
+waza is_top_decl_start(kinds: []int64, i: int64) -> bool {
+    kaku k = kinds[i];
+    moshi (k == 32 || k == 42 || k == 43) { kaesu hai; }
+    moshi (k == 47 && i + 1 < len(kinds)) {
+        kaku next = kinds[i + 1];
+        kaesu next == 32 || next == 42 || next == 43;
+    }
+    kaesu iie;
+}
+
+waza mark_top_level_blanks(kinds: []int64, plan: LayoutPlan) -> unit {
+    kaku n = len(kinds);
+    kaku depth = 0;
+    kaku prev_decl = iie;
+    kaku has_prev = iie;
+    kaku i = 0;
+    aida (i < n) {
+        kaku k = kinds[i];
+        moshi (k == 1) { nukeru; }
+        moshi (depth == 0) {
+            kaku at_top = i == 0 || kinds[i - 1] == 23 || kinds[i - 1] == 27;
+            moshi (at_top) {
+                kaku cur_decl = is_top_decl_start(kinds, i);
+                moshi (has_prev && (prev_decl || cur_decl)) { plan.force_blank[i] = hai; }
+                prev_decl = cur_decl;
+                has_prev = hai;
+            }
+        }
+        moshi (opens(k)) { depth = depth + 1; }
+        moshi (closes(k) && depth > 0) { depth = depth - 1; }
+        i = i + 1;
+    }
+}
+
+waza is_continuation(enclosing: int64, prev_kind: int64, cur_kind: int64) -> bool {
+    moshi (enclosing == 24 || enclosing == 28) { kaesu iie; }
+    moshi (prev_kind < 0) { kaesu iie; }
+    moshi (prev_kind == 23 || prev_kind == 26 || prev_kind == 27 ||
+        prev_kind == 22 || prev_kind == 24 || prev_kind == 28) { kaesu iie; }
+    moshi (cur_kind == 27 || cur_kind == 25 || cur_kind == 29 ||
+        cur_kind == 26 || cur_kind == 34) { kaesu iie; }
+    kaesu hai;
+}
+
+waza token_starts_line(source: []uint8, tokens: []lexer.Token, i: int64, plan: LayoutPlan) -> bool {
+    moshi (i == 0) { kaesu hai; }
+    moshi (plan.force_newline[i] || plan.force_blank[i]) { kaesu hai; }
+    kaesu gap_has_newline(source, tokens[i - 1].end.offset, tokens[i].start.offset);
+}
+
+waza compute_line_indent(source: []uint8, tokens: []lexer.Token, kinds: []int64, target: int64, plan: LayoutPlan) -> int64 {
+    kaku cap = target + 2;
+    kaku close_stack = array.make[int64](cap, 0);
+    kaku inner_stack = array.make[int64](cap, 0);
+    kaku delim_stack = array.make[int64](cap, -1);
+    kaku top = 0;
+    kaku line_indent = 0;
+    kaku i = 0;
+    aida (i <= target) {
+        kaku k = kinds[i];
+        kaku prev_kind = -1;
+        moshi (i > 0) { prev_kind = kinds[i - 1]; }
+        moshi (token_starts_line(source, tokens, i, plan)) {
+            moshi (closes(k)) {
+                line_indent = close_stack[top];
+            } sore {
+                kaku base = inner_stack[top];
+                moshi (is_continuation(delim_stack[top], prev_kind, k)) {
+                    line_indent = base + 1;
+                } sore {
+                    line_indent = base;
+                }
+            }
+        }
+        moshi (i == target) { kaesu line_indent; }
+        moshi (opens(k)) {
+            top = top + 1;
+            close_stack[top] = line_indent;
+            inner_stack[top] = line_indent + 1;
+            delim_stack[top] = k;
+        } sore {
+            moshi (closes(k) && top > 0) { top = top - 1; }
+        }
+        i = i + 1;
+    }
+    kaesu line_indent;
+}
+
+waza utf8_rune_count(source: []uint8, first: int64, end: int64) -> int64 {
+    kaku count = 0;
+    kaku i = first;
+    aida (i < end) {
+        kaku b = source[i];
+        moshi (b < uint8(128) || b >= uint8(192)) { count = count + 1; }
+        i = i + 1;
+    }
+    kaesu count;
+}
+
+waza mark_long_list_wraps(
+    source: []uint8,
+    tokens: []lexer.Token,
+    kinds: []int64,
+    matches: []int64,
+    plan: LayoutPlan,
+    indent_width: int64
+) -> unit {
+    kaku n = len(kinds);
+    kaku open_idx = 0;
+    aida (open_idx < n) {
+        kaku k = kinds[open_idx];
+        moshi (k != 24 && k != 28) { open_idx = open_idx + 1; tsuzuku; }
+        kaku close_idx = matches[open_idx];
+        moshi (close_idx <= open_idx + 1) { open_idx = open_idx + 1; tsuzuku; }
+        kaku single_line = hai;
+        kaku commas: []int64 = [];
+        kaku rel_depth = 0;
+        kaku idx = open_idx + 1;
+        aida (idx <= close_idx) {
+            kaku prev_end = tokens[idx - 1].end.offset;
+            kaku cur_start = tokens[idx].start.offset;
+            moshi (plan.force_newline[idx] || gap_has_newline(source, prev_end, cur_start) ||
+                gap_has_comment(source, prev_end, cur_start)) {
+                single_line = iie;
+                nukeru;
+            }
+            moshi (idx < close_idx) {
+                kaku kt = kinds[idx];
+                moshi (opens(kt)) {
+                    rel_depth = rel_depth + 1;
+                } sore {
+                    moshi (closes(kt) && rel_depth > 0) {
+                        rel_depth = rel_depth - 1;
+                    } sore {
+                        moshi (kt == 22 && rel_depth == 0) { array.push(commas, idx); }
+                    }
+                }
+            }
+            idx = idx + 1;
+        }
+        moshi (!single_line || len(commas) == 0) { open_idx = open_idx + 1; tsuzuku; }
+        kaku line_start = open_idx;
+        aida (line_start > 0 && !token_starts_line(source, tokens, line_start, plan)) {
+            line_start = line_start - 1;
+        }
+        kaku line_end = close_idx;
+        aida (line_end + 1 < n && kinds[line_end + 1] != 1 && !token_starts_line(source, tokens, line_end + 1, plan)) {
+            line_end = line_end + 1;
+        }
+        kaku width = compute_line_indent(source, tokens, kinds, line_start, plan) * indent_width;
+        idx = line_start;
+        aida (idx <= line_end) {
+            moshi (idx > line_start) {
+                kaku before = -1;
+                moshi (idx >= 2) { before = kinds[idx - 2]; }
+                kaku spaced = gap_has_horizontal(source, tokens[idx - 1].end.offset, tokens[idx].start.offset);
+                width = width + spacing_width(idx, kinds[idx], kinds[idx - 1], before, spaced, plan.generic_angles, plan.colon_pad);
+            }
+            width = width + utf8_rune_count(source, tokens[idx].start.offset, tokens[idx].end.offset);
+            idx = idx + 1;
+        }
+        moshi (width <= 100) { open_idx = open_idx + 1; tsuzuku; }
+        plan.force_newline[open_idx + 1] = hai;
+        kaku c = 0;
+        aida (c < len(commas)) {
+            kaku c_idx = commas[c];
+            moshi (c_idx + 1 < close_idx) { plan.force_newline[c_idx + 1] = hai; }
+            c = c + 1;
+        }
+        plan.force_newline[close_idx] = hai;
+        open_idx = open_idx + 1;
+    }
+}
+
+waza analyze_tokens(source: []uint8, tokens: []lexer.Token, kinds: []int64, indent_width: int64) -> LayoutPlan {
+    kaku n = len(kinds);
+    kaku plan = LayoutPlan {
+        generic_angles: array.make[bool](n, iie),
+        force_newline:  array.make[bool](n, iie),
+        force_blank:    array.make[bool](n, iie),
+        colon_pad:      array.make[int64](n, 0)
+    };
+    kaku matches = match_delimiters(kinds);
+    mark_generic_angles(source, tokens, kinds, plan.generic_angles);
+    mark_structs(source, tokens, kinds, matches, plan);
+    mark_top_level_blanks(kinds, plan);
+    mark_long_list_wraps(source, tokens, kinds, matches, plan, indent_width);
+    kaesu plan;
+}
+
+kata Gap {
+    lines:            int64;
+    spaces:           int64;
+    comment:          bool;
+    own_line_applied: bool;
+}
+
+waza emit_gap(
+    out: Output,
+    source: []uint8,
+    first: int64,
+    end: int64,
+    depth: int64,
+    force_blank: bool
+) -> Gap {
     kaku at = first;
     kaku lines = 0;
     kaku blanks = 0;
     kaku comment = iie;
+    kaku own_line_applied = iie;
     aida (at < end) {
         kaku value = source[at];
         moshi (value == uint8(10)) {
@@ -129,6 +613,10 @@ waza emit_gap(out: Output, source: []uint8, first: int64, end: int64, depth: int
                 pad(out, blanks);
             }
         } sore {
+            moshi (force_blank && !own_line_applied && bytes.buffer_len(out.buffer) > 0 && lines > 0) {
+                moshi (lines < 2) { lines = 2; }
+                own_line_applied = hai;
+            }
             breaks(out, lines);
             indent(out, depth);
         }
@@ -137,32 +625,85 @@ waza emit_gap(out: Output, source: []uint8, first: int64, end: int64, depth: int
         blanks = 0;
         comment = hai;
     }
-    kaesu Gap { lines: lines, spaces: blanks, comment: comment };
+    kaesu Gap {
+        lines:            lines,
+        spaces:           blanks,
+        comment:          comment,
+        own_line_applied: own_line_applied
+    };
 }
 
 waza render(source: []uint8, tokens: []lexer.Token, style: Style) -> []uint8 {
-    kaku out = Output { buffer: bytes.buffer_with_capacity(len(source)), line: [iie], style: style };
+    kaku n = len(tokens);
+    kaku kinds = array.make[int64](n, 0);
+    kaku i = 0;
+    aida (i < n) {
+        kinds[i] = lexer.token_kind_code(tokens[i].kind);
+        i = i + 1;
+    }
+    kaku indent_width = len(style.indent);
+    moshi (indent_width == 1 && style.indent[0] == uint8(9)) { indent_width = 4; }
+    kaku plan = analyze_tokens(source, tokens, kinds, indent_width);
+    kaku out = Output {
+        buffer: bytes.buffer_with_capacity(len(source)),
+        line:   [iie],
+        style:  style
+    };
+    kaku close_stack = array.make[int64](n + 2, 0);
+    kaku inner_stack = array.make[int64](n + 2, 0);
+    kaku delim_stack = array.make[int64](n + 2, -1);
+    kaku top = 0;
+    kaku line_indent = 0;
     kaku at = 0;
     kaku offset = 0;
-    kaku depth = 0;
     kaku previous = -1;
     kaku before = -1;
-    aida (at < len(tokens)) {
+    aida (at < n) {
         kaku token = tokens[at];
-        kaku kind = lexer.token_kind_code(token.kind);
-        kaku gap = emit_gap(out, source, offset, token.start.offset, depth);
+        kaku kind = kinds[at];
+        kaku comment_level = inner_stack[top];
+        moshi (is_continuation(delim_stack[top], previous, kind)) {
+            comment_level = comment_level + 1;
+        }
+        kaku gap = emit_gap(out, source, offset, token.start.offset, comment_level, plan.force_blank[at]);
         moshi (kind == 1) { nukeru; }
-        breaks(out, gap.lines);
+        kaku need_lines = gap.lines;
+        moshi (plan.force_blank[at] && !gap.own_line_applied && bytes.buffer_len(out.buffer) > 0 && need_lines < 2) {
+            need_lines = 2;
+        }
+        moshi (plan.force_newline[at] && bytes.buffer_len(out.buffer) > 0 && need_lines < 1) {
+            need_lines = 1;
+        }
+        breaks(out, need_lines);
         moshi (!out.line[0]) {
-            kaku level = depth;
-            moshi (closes(kind) && level > 0) { level = level - 1; }
+            kaku level = inner_stack[top];
+            moshi (closes(kind)) {
+                level = close_stack[top];
+            } sore {
+                moshi (is_continuation(delim_stack[top], previous, kind)) {
+                    level = level + 1;
+                }
+            }
+            moshi (level < 0) { level = 0; }
+            line_indent = level;
             indent(out, level);
         } sore {
-            moshi (gap.comment || space(kind, previous, before, gap.spaces > 0)) { pad(out, 1); }
+            moshi (gap.comment) {
+                pad(out, 1);
+            } sore {
+                kaku sp = spacing_width(at, kind, previous, before, gap.spaces > 0, plan.generic_angles, plan.colon_pad);
+                moshi (sp > 0) { pad(out, sp); }
+            }
         }
         copy(out, source, token.start.offset, token.end.offset);
-        moshi (opens(kind)) { depth = depth + 1; }
-        moshi (closes(kind) && depth > 0) { depth = depth - 1; }
+        moshi (opens(kind)) {
+            top = top + 1;
+            close_stack[top] = line_indent;
+            inner_stack[top] = line_indent + 1;
+            delim_stack[top] = kind;
+        } sore {
+            moshi (closes(kind) && top > 0) { top = top - 1; }
+        }
         before = previous;
         previous = kind;
         offset = token.end.offset;
@@ -201,13 +742,25 @@ koukai waza source(data: []uint8) -> Result {
     kaesu format_source(data, [uint8(32), uint8(32), uint8(32), uint8(32)], iie, hai, hai);
 }
 
-koukai waza document(data: []uint8, tab_size: int64, insert_spaces: bool, insert_final: bool, trim_final: bool) -> Result {
+koukai waza document(
+    data: []uint8,
+    tab_size: int64,
+    insert_spaces: bool,
+    insert_final: bool,
+    trim_final: bool
+) -> Result {
     kaku padding = [uint8(9)];
     moshi (insert_spaces) { padding = array.make[uint8](tab_size, uint8(32)); }
     kaesu format_source(data, padding, hai, insert_final, trim_final);
 }
 
-waza format_source(data: []uint8, padding: []uint8, preserve_eof: bool, insert_final: bool, trim_final: bool) -> Result {
+waza format_source(
+    data: []uint8,
+    padding: []uint8,
+    preserve_eof: bool,
+    insert_final: bool,
+    trim_final: bool
+) -> Result {
     kaku bom = len(data) >= 3 && data[0] == uint8(239) && data[1] == uint8(187) && data[2] == uint8(191);
     kaku start = 0;
     moshi (bom) { start = 3; }
@@ -217,7 +770,10 @@ waza format_source(data: []uint8, padding: []uint8, preserve_eof: bool, insert_f
     aida (at < len(data)) {
         moshi (data[at] == uint8(13)) {
             moshi (at + 1 >= len(data) || data[at + 1] != uint8(10)) {
-                kaesu Result { data: [], error: "bare carriage return in source" };
+                kaesu Result {
+                    data:  [],
+                    error: "bare carriage return in source"
+                };
             }
             crlf = hai;
         }
@@ -228,7 +784,10 @@ waza format_source(data: []uint8, padding: []uint8, preserve_eof: bool, insert_f
     kaku parsed = parser.parse(original);
     moshi (len(parsed.errors) > 0) {
         kaku line = convert.format_int(parsed.errors[0].position.line);
-        kaesu Result { data: [], error: string.concat("source does not parse at line ", line) };
+        kaesu Result {
+            data:  [],
+            error: string.concat("source does not parse at line ", line)
+        };
     }
     kaku final_lines = 0;
     moshi (preserve_eof) {
@@ -243,16 +802,31 @@ waza format_source(data: []uint8, padding: []uint8, preserve_eof: bool, insert_f
     kaku nonblank = iie;
     moshi (text != mu) { nonblank = string.trim_space(text) != ""; }
     moshi (insert_final && final_lines == 0 && (preserve_eof || nonblank)) { final_lines = 1; }
-    kaku style = Style { indent: padding, crlf: crlf, final_lines: final_lines };
+    kaku style = Style {
+        indent:      padding,
+        crlf:        crlf,
+        final_lines: final_lines
+    };
     kaku formatted = render(original, parsed.tokens, style);
     kaku checked = parser.parse(formatted);
     moshi (len(checked.errors) > 0 || !same_tokens(original, parsed.tokens, formatted, checked.tokens) ||
         !bytes.equal(formatted, render(formatted, checked.tokens, style))) {
-        kaesu Result { data: [], error: "internal formatter error: token preservation or idempotency check failed" };
+        kaesu Result {
+            data:  [],
+            error: "internal formatter error: token preservation or idempotency check failed"
+        };
     }
-    moshi (!bom) { kaesu Result { data: formatted, error: "" }; }
+    moshi (!bom) {
+        kaesu Result {
+            data:  formatted,
+            error: ""
+        };
+    }
     kaku out = bytes.buffer_with_capacity(len(data));
     bytes.write(out, [uint8(239), uint8(187), uint8(191)]);
     bytes.write(out, formatted);
-    kaesu Result { data: bytes.buffer_bytes(out), error: "" };
+    kaesu Result {
+        data:  bytes.buffer_bytes(out),
+        error: ""
+    };
 }

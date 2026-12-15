@@ -1,8 +1,8 @@
 yobu "kiso/encoding/mttd";
 // Darwin/AArch64 implementation of the portable managed-mutator protocol.
-// The internal bridge has two joinable worker slots and a shared process key.
+// The internal bridge has joinable worker slots and a shared process key.
 // Each slot owns native context/opaque locks/bootstrap root/snapshot storage.
-// The bridge owns one context per concurrently live worker (plus the main thread's): `worker_slots` of them, 8800 bytes each. A start with
+// The bridge owns one context per concurrently live worker (plus the main thread's): `worker_slots` of them, each with the stride below. A start with
 // every slot in use is a runtime error (never a silent wait); the public thread API will turn that into an explicit error value.
 koukai teisu worker_slots=128;
 koukai teisu word_blocks=16384;
@@ -26,16 +26,15 @@ teisu wr_snapshot=9000;
 teisu wr_snapshot_capacity=4000;
 // Diagnostic counters of an observed build (label worker_observe, mio build --observe), kept in the TAIL of each thread context. Layout audit: the
 // snapshot header and entries end at wr_snapshot+16+8*wr_snapshot_capacity = 41016 (gc_snapshot_root refuses an entry past the capacity) and the stride
-// is 41600, so bytes 41016..41599 of every context are referenced by no routine; contexts are zero-initialized global data that nothing clears or
-// reuses as a whole, so a slot's counters accumulate over the threads that used it. 3 kinds x 11 words + 1 word = 272 bytes from wr_obs. A normal
-// build never reads or writes these bytes and its image is byte-identical to one built before this code existed.
+// is 41600. Contexts are zero-initialized and never cleared as a whole, so a slot's counters accumulate over successive workers.
+// The three timing records and retention counter occupy 272 bytes from wr_obs.
 //   kind 0 = gc_heap_enter (epoch acquisition), 1 = gc_mutator_poll (release / park), 2 = gc_block_leave (return from a blocking native)
 //   per kind: 9 buckets of elapsed nanoseconds [<1us, <4us, <16us, <64us, <256us, <1ms, <4ms, <16ms, >=16ms], then the sum and the maximum in ns.
 teisu wr_obs=41032;
 teisu wr_obs_kind=88;
 teisu wr_obs_retained=264;
 // Allocation lock (docs/darwin-thread-heap-exclusion-design.md section 11). The lock word lives in the zero-initialized tail of the main thread's
-// context (context 0, nothing else uses bytes 41304..41599). Observed builds also count, per thread context: allocations served by the lock fast path,
+// context (context 0 at 41440, with the five stress words immediately following it). Observed builds also count, per thread context: allocations served by the lock fast path,
 // allocations that took the Epoch path, and attempts that exhausted the contention budget.
 // The last two counters track blocked wait rounds and requests that entered the wait path at least once.
 teisu wr_alloc_lock=41440;
@@ -44,7 +43,11 @@ teisu wr_alloc_spin=256;
 teisu wr_alloc_wait_rounds=64;
 teisu wr_alloc_wait_us=1000;
 teisu wr_alloc_locked=1;
-teisu wr_alloc_waiting=2;
+// Lock bit 0 is ownership. Bits 1..63 count registered kernel waiters.
+teisu wr_alloc_waiter=2;
+// Darwin XNU sys/ulock.h. The 64-bit compare-and-wait operation is also
+// the wake operation. Omitting ULF_WAKE_ALL (0x100) wakes one waiter.
+teisu wr_ul_compare_and_wait64=5;
 // Darwin raw UNIX syscall errno values (carry set on error).
 teisu wr_ulock_enoent=2;
 teisu wr_ulock_eintr=4;
@@ -56,6 +59,24 @@ teisu wr_wait_test_arm=41512;       // per-thread test command
 teisu wr_wait_test_phase=41520;    // main context, test only
 teisu wr_wait_test_ctx=41528;      // main context, test only
 teisu wr_wait_test_gc_count=41536;
+// End-exclusive layout: snapshot 41016, timing counters 41304, allocation
+// counters 41424 (main lock starts at 41440), lock stress 41488, wait 41544,
+// flight-recorder ring and actor 41560. TLAB uses the final five words and
+// three gaps between records. A null cursor means no reservation.
+teisu wr_obs_tlab_fast=41016;
+teisu wr_tlab_start=41024;
+teisu wr_obs_tlab_refills=41424;
+teisu wr_tlab=41560;
+teisu wr_tlab_cursor=0;
+teisu wr_tlab_limit=8;
+teisu wr_tlab_young_head=16;
+teisu wr_tlab_young_tail=24;
+teisu wr_tlab_objects=32;
+teisu wr_tlab_bytes=32768;
+waza wr_tlab_enabled(c:arm64.Assembler) -> bool {
+    kaesu alloc_lock_enabled(c) && !wr_wait_test(c);
+}
+
 waza wr_wait_test(c:arm64.Assembler) -> bool {kaesu arm64.assembler_label_word(c,"worker_alloc_wait_test")>=0;}
 waza wr_wait_owner_test(c:arm64.Assembler) -> bool {kaesu arm64.assembler_label_word(c,"worker_alloc_wait_owner_test")>=0;}
 waza wr_wait_error_test(c:arm64.Assembler) -> bool {kaesu arm64.assembler_label_word(c,"worker_alloc_wait_error_test")>=0;}
@@ -168,14 +189,14 @@ waza wr_current(c:arm64.Assembler,p:[]macho.AddressPatch,first:int64) -> unit {
     emit(c,arm64.ldr_x(10,0,gc.thread_registered));arm64.assembler_cbz_x(c,10,"runtime_error");
     emit(c,arm64.add_imm_x(9,0,gc.thread_shadow,iie));emit(c,arm64.stlr_x(24,9));wr_imports(c,p,first);
 }
-// x9 = allocation lock. SWPL xzr,x10,[x9] is available on Darwin ARM64
-// (FEAT_LSE). Clear the word and take its old value in one release operation.
-// A waiter can change held -> waiting even while its mutator is parked.
+// x9 = allocation lock. Publish the completed allocation by clearing the
+// ownership bit in one release RMW. The waiter count carries across owners.
 waza wr_alloc_unlock(c:arm64.Assembler) -> unit {
-    emit(c,arm64.swpl_x(31,10,9));
-    emit(c,arm64.cmp_imm_x(10,wr_alloc_waiting,iie));
+    emit(c,arm64.movn_x(11,0,0));
+    emit(c,arm64.ldaddl_x(11,10,9));
+    emit(c,arm64.cmp_imm_x(10,wr_alloc_locked,iie));
     kaku done=block_label("runtime_alloc_unlock_",len(c.words));
-    arm64.assembler_b_cond(c,1,done);
+    arm64.assembler_b_cond(c,0,done);
     arm64.assembler_bl(c,"runtime_alloc_wake");
     arm64.assembler_label(c,done);
 }
@@ -256,6 +277,10 @@ waza emit_worker_observation_dump(c:arm64.Assembler,p:[]macho.AddressPatch,first
         wr_obs_total(c,p,first,wr_obs_wait_preflight,iie);wr_obs_print(c,"alloc_wait_preflight_free");
         moshi(wr_wait_park_test(c)){wr_obs_total(c,p,first,wr_wait_test_phase,iie);wr_obs_print(c,"alloc_wait_test_phase");}
     }
+    moshi(wr_tlab_enabled(c)){
+        wr_obs_total(c,p,first,wr_obs_tlab_fast,iie);wr_obs_print(c,"tlab_alloc_fast");
+        wr_obs_total(c,p,first,wr_obs_tlab_refills,iie);wr_obs_print(c,"tlab_refill");
+    }
     moshi(wr_lock_stress(c)){wr_obs_total(c,p,first,wr_obs_alloc+24,iie);wr_obs_print(c,"alloc_lock_forced_fail");wr_obs_total(c,p,first,wr_obs_alloc+32,iie);wr_obs_print(c,"alloc_lock_invariant_checked");}
     kaku names=["heap_enter","poll","block_leave"];kaku k=0;
     aida(k<3){
@@ -305,6 +330,157 @@ waza emit_wait_gc_test(c:arm64.Assembler,p:[]macho.AddressPatch,first:int64) -> 
     arm64.assembler_label(c,"runtime_alloc_test_stopped_done");
     attached_restore(c);
 }
+waza emit_worker_tlab(c:arm64.Assembler,p:[]macho.AddressPatch,first:int64) -> unit {
+    // x0 = context, x1 = requested payload bytes, x2 = packed object kind.
+    // Only the running mutator can reach here. No calls that can safepoint.
+    arm64.assembler_label(c,"runtime_tlab_bump");
+    wr_addr(c,9,0,wr_tlab);
+    emit(c,arm64.ldr_x(10,9,wr_tlab_cursor));
+    arm64.assembler_cbz_x(c,10,"runtime_tlab_miss");
+    emit(c,arm64.ldr_x(11,9,wr_tlab_limit));
+    emit(c,arm64.add_imm_x(12,1,31,iie));
+    emit(c,arm64.movn_x(13,15,0));
+    emit(c,arm64.and_x(12,12,13));
+    emit(c,arm64.add_x(13,10,12));
+    emit(c,arm64.cmp_x(13,11));
+    arm64.assembler_b_cond(c,8,"runtime_tlab_miss");
+    // A free block needs 32 bytes (including its link). Absorb a final
+    // alignment word into this block, like the ordinary allocator does.
+    emit(c,arm64.sub_x(14,11,13));
+    emit(c,arm64.cmp_imm_x(14,16,iie));
+    arm64.assembler_b_cond(c,1,"runtime_tlab_span");
+    move_x(c,13,11);
+    emit(c,arm64.add_imm_x(12,12,16,iie));
+    arm64.assembler_label(c,"runtime_tlab_span");
+    emit(c,arm64.sub_imm_x(12,12,16,iie));
+    emit(c,arm64.stp_x(2,12,10,0));
+    emit(c,arm64.str_x(13,9,wr_tlab_cursor));
+    // All TLAB spans are in the ordinary arena. Its side base is fixed for
+    // the life of this heap, including across pressure-goal changes.
+    emit(c,arm64.add_imm_x(11,23,3072,iie));
+    emit(c,arm64.sub_x(12,10,11));
+    emit(c,arm64.ldr_x(11,23,8));
+    emit(c,arm64.add_x(12,12,11));
+    emit(c,arm64.ldr_x(13,9,wr_tlab_young_head));
+    emit(c,arm64.stp_x(13,31,12,0));
+    emit(c,arm64.str_x(10,9,wr_tlab_young_head));
+    arm64.assembler_cbnz_x(c,13,"runtime_tlab_linked");
+    emit(c,arm64.str_x(12,9,wr_tlab_young_tail)); // address of last node's side link
+    arm64.assembler_label(c,"runtime_tlab_linked");
+    emit(c,arm64.add_imm_x(0,10,16,iie));
+    wr_increment(c,9,wr_tlab_objects);
+    trace_event(c,mttd.alloc,1,-1,2);
+    emit(c,arm64.ret());
+    arm64.assembler_label(c,"runtime_tlab_miss");
+    emit(c,arm64.movz_x(0,0,0));
+    emit(c,arm64.ret());
+
+    // Flush under the allocation lock (refill) or a stopped epoch (GC/exit).
+    // Young links hold object headers. The cached tail is its side-link
+    // address, so splice time is independent of the number of objects.
+    arm64.assembler_label(c,"runtime_tlab_flush");
+    wr_addr(c,9,0,wr_tlab);
+    emit(c,arm64.ldr_x(10,9,wr_tlab_cursor));
+    arm64.assembler_cbz_x(c,10,"runtime_tlab_flush_done");
+    emit(c,arm64.ldp_x(11,12,9,wr_tlab_young_head));
+    emit(c,arm64.ldr_x(13,23,gen_YoungHead));
+    emit(c,arm64.str_x(13,12,0));
+    emit(c,arm64.str_x(11,23,gen_YoungHead));
+    wr_addr(c,13,0,wr_tlab_start);
+    emit(c,arm64.ldr_x(12,13,0));
+    emit(c,arm64.str_x(31,13,0));
+    emit(c,arm64.ldr_x(16,9,wr_tlab_objects));
+    emit(c,arm64.sub_x(12,10,12));
+    emit(c,arm64.ldr_x(14,23,gen_YoungBytes));
+    emit(c,arm64.add_x(14,14,12));
+    emit(c,arm64.str_x(14,23,gen_YoungBytes));
+    emit(c,arm64.ldp_x(14,15,23,288));
+    emit(c,arm64.add_x(14,14,16));
+    emit(c,arm64.add_x(15,15,12));
+    emit(c,arm64.stp_x(14,15,23,288));
+    emit(c,arm64.ldr_x(11,9,wr_tlab_limit));
+    emit(c,arm64.sub_x(11,11,10));
+    emit(c,arm64.stp_x(31,31,9,wr_tlab_cursor));
+    emit(c,arm64.stp_x(31,31,9,wr_tlab_young_head));
+    emit(c,arm64.str_x(31,9,wr_tlab_objects));
+    arm64.assembler_cbz_x(c,11,"runtime_tlab_flush_done");
+    emit(c,arm64.ldr_x(12,23,304));
+    emit(c,arm64.sub_x(12,12,11));
+    emit(c,arm64.str_x(12,23,304));
+    emit(c,arm64.sub_imm_x(13,11,16,iie));
+    emit(c,arm64.stp_x(31,13,10,0));
+    emit_free_class(c,11,12,13);
+    emit_free_head(c,12,13);
+    emit(c,arm64.ldr_x(14,13,0));
+    emit(c,arm64.str_x(14,10,16));
+    emit(c,arm64.str_x(10,13,0));
+    arm64.assembler_label(c,"runtime_tlab_flush_done");
+    emit(c,arm64.ret());
+
+    // All contexts are stable storage, including claimed-but-not-yet-entered
+    // slots. An inactive slot has no reservation, so its flush is a no-op.
+    arm64.assembler_label(c,"runtime_tlab_flush_all");
+    emit(c,arm64.stp_pre_x(19,30,31,-16));
+    emit(c,arm64.stp_pre_x(20,21,31,-16));
+    wr_ctx(c,p,first,19,0);
+    wr_num(c,20,worker_slots+1);
+    wr_num(c,21,wr_stride);
+    arm64.assembler_label(c,"runtime_tlab_flush_next");
+    move_x(c,0,19);
+    arm64.assembler_bl(c,"runtime_tlab_flush");
+    emit(c,arm64.add_x(19,19,21));
+    emit(c,arm64.sub_imm_x(20,20,1,iie));
+    arm64.assembler_cbnz_x(c,20,"runtime_tlab_flush_next");
+    emit(c,arm64.ldp_post_x(20,21,31,16));
+    emit(c,arm64.ldp_post_x(19,30,31,16));
+    emit(c,arm64.ret());
+
+    arm64.assembler_label(c,"runtime_tlab_refill");
+    emit(c,arm64.sub_imm_x(31,31,32,iie));
+    emit(c,arm64.stp_x(0,1,31,0));
+    emit(c,arm64.stp_x(2,30,31,16));
+    arm64.assembler_bl(c,"runtime_tlab_flush");
+    wr_num(c,0,wr_tlab_bytes-16);
+    emit(c,arm64.movz_x(1,0,0));
+    arm64.assembler_bl(c,"runtime_alloc_reserve");
+    arm64.assembler_cbz_x(c,0,"runtime_tlab_refill_done");
+    emit(c,arm64.ldr_x(9,31,0));
+    wr_addr(c,9,9,wr_tlab);
+    emit(c,arm64.sub_imm_x(10,0,16,iie));
+    emit(c,arm64.ldr_x(11,10,8));
+    emit(c,arm64.add_x(11,0,11));
+    emit(c,arm64.stp_x(10,11,9,wr_tlab_cursor));
+    emit(c,arm64.ldr_x(9,31,0));
+    wr_addr(c,9,9,wr_tlab_start);
+    emit(c,arm64.str_x(10,9,0));
+    moshi(wr_observed(c)){
+        emit(c,arm64.ldr_x(9,31,0));
+        wr_addr(c,9,9,wr_obs_tlab_refills);wr_increment(c,9,0);
+    }
+    emit(c,arm64.ldp_x(0,1,31,0));
+    emit(c,arm64.ldr_x(2,31,16));
+    arm64.assembler_bl(c,"runtime_tlab_bump");
+    arm64.assembler_label(c,"runtime_tlab_refill_done");
+    emit(c,arm64.ldr_x(30,31,24));
+    emit(c,arm64.add_imm_x(31,31,32,iie));
+    emit(c,arm64.ret());
+
+    // Flush while still registered. Release ownership before thread_leave
+    // or any native cleanup, including in the main process exit path.
+    attached_save(c,"attached_tlab_retire");
+    wr_current(c,p,first);
+    wr_addr(c,9,0,wr_tlab);
+    emit(c,arm64.ldr_x(9,9,wr_tlab_cursor));
+    arm64.assembler_cbz_x(c,9,"attached_tlab_retire_done");
+    emit(c,arm64.str_x(0,31,8));
+    move_x(c,1,24);wr_call(c,"gc_heap_enter");
+    emit(c,arm64.ldr_x(0,31,8));
+    arm64.assembler_bl(c,"runtime_tlab_flush");
+    emit(c,arm64.ldr_x(0,31,8));
+    wr_imports(c,p,first);move_x(c,1,24);wr_call(c,"gc_mutator_poll");
+    arm64.assembler_label(c,"attached_tlab_retire_done");
+    attached_restore(c);
+}
 waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int64,queue_slots:int64) -> string {
     attached_save(c,"attached_roots_init");wr_ctx(c,p,first,0,0);wr_imports(c,p,first);
     emit(c,arm64.str_x(7,0,gc.thread_imports));wr_num(c,9,3);emit(c,arm64.str_x(9,0,gc.thread_version));
@@ -338,6 +514,7 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
     arm64.assembler_label(c,"attached_retain_not_owner");moshi(wr_observed(c)){wr_obs_begin(c,p,first);wr_current(c,p,first);}wr_increment(c,0,480);move_x(c,1,24);wr_call(c,"gc_mutator_poll");wr_obs_end(c,p,first,1);
     arm64.assembler_label(c,"attached_retain_done");attached_restore(c);
     moshi(wr_observed(c)){emit_worker_observation_dump(c,p,first);}
+    moshi(wr_tlab_enabled(c)){emit_worker_tlab(c,p,first);}
     // The legacy allocator may collect, so it sees a coordinator-owned complete
     // snapshot. Keep the epoch stopped until the next solved opcode poll.
     attached_save(c,"runtime_alloc");
@@ -350,7 +527,24 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
     moshi(alloc_lock_enabled(c)){
         emit(c,arm64.cmp_imm_x(0,wr_alloc_small,iie));
         arm64.assembler_b_cond(c,8,"runtime_alloc_slow");
-        emit(c,arm64.str_x(31,31,8)); // wait rounds already attempted (saved frame padding)
+        moshi(wr_tlab_enabled(c)){
+            wr_current(c,p,first);
+            emit(c,arm64.str_x(0,31,8));
+            emit(c,arm64.ldp_x(1,2,31,144));
+            arm64.assembler_bl(c,"runtime_tlab_bump");
+            arm64.assembler_cbz_x(c,0,"runtime_alloc_tlab_missed");
+            emit(c,arm64.str_x(0,31,144));
+            moshi(wr_observed(c)){
+                emit(c,arm64.ldr_x(9,31,8));
+                wr_addr(c,9,9,wr_obs_tlab_fast);wr_increment(c,9,0);
+            }
+            attached_restore(c);
+            arm64.assembler_label(c,"runtime_alloc_tlab_missed");
+            emit(c,arm64.ldp_x(0,1,31,144));
+        }
+        // Saved frame padding holds the wait rounds above bit 0, which
+        // records whether this allocation has a registered waiter.
+        emit(c,arm64.str_x(31,31,8));
         moshi(wr_wait_park_test(c)){
             wr_current(c,p,first);
             wr_addr(c,9,0,wr_wait_test_arm);
@@ -368,10 +562,15 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
         }
         arm64.assembler_label(c,"runtime_alloc_retry_lock");
         wr_ctx(c,p,first,9,0);wr_num(c,10,wr_alloc_lock);emit(c,arm64.add_x(9,9,10));
-        wr_num(c,11,wr_alloc_spin);emit(c,arm64.movz_x(13,wr_alloc_locked,0));
+        emit(c,arm64.ldr_x(15,31,8));emit(c,arm64.lsl_x(15,15,63));emit(c,arm64.lsr_x(15,15,62));
+        wr_num(c,11,wr_alloc_spin);
         arm64.assembler_label(c,"runtime_alloc_spin");
-        emit(c,arm64.ldar_x(12,9));arm64.assembler_cbnz_x(c,12,"runtime_alloc_busy");
-        emit(c,arm64.ldxr_x(12,9,hai));arm64.assembler_cbnz_x(c,12,"runtime_alloc_clear_exclusive");
+        emit(c,arm64.ldar_x(12,9));emit(c,arm64.lsl_x(13,12,63));arm64.assembler_cbnz_x(c,13,"runtime_alloc_busy");
+        emit(c,arm64.ldxr_x(12,9,hai));emit(c,arm64.lsl_x(13,12,63));arm64.assembler_cbnz_x(c,13,"runtime_alloc_clear_exclusive");
+        // An awakened contender retains its registration until it acquires
+        // the lock or abandons the attempt. Acquire and drop it together.
+        emit(c,arm64.add_imm_x(13,12,wr_alloc_locked,iie));
+        emit(c,arm64.sub_x(13,13,15));
         emit(c,arm64.stxr_x(14,13,9,hai));arm64.assembler_cbz_x(c,14,"runtime_alloc_locked");
         moshi(wr_observed(c)){arm64.assembler_bl(c,"runtime_alloc_obs_exclusive");}
         arm64.assembler_b(c,"runtime_alloc_busy");
@@ -387,29 +586,37 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
             emit(c,arm64.ldr_x(11,31,8));
         }
         arm64.assembler_label(c,"runtime_alloc_wait_budget");
-        emit(c,arm64.cmp_imm_x(11,wr_alloc_wait_rounds,iie));arm64.assembler_b_cond(c,2,"runtime_alloc_give_up");
-        emit(c,arm64.add_imm_x(11,11,1,iie));emit(c,arm64.str_x(11,31,8));
+        emit(c,arm64.cmp_imm_x(11,wr_alloc_wait_rounds*2,iie));arm64.assembler_b_cond(c,2,"runtime_alloc_give_up");
+        emit(c,arm64.add_imm_x(11,11,2,iie));emit(c,arm64.str_x(11,31,8));
         wr_alloc_observe(c,p,first,40);
         arm64.assembler_bl(c,"attached_alloc_enter");
-        arm64.assembler_cbz_x(c,0,"runtime_alloc_slow");
+        arm64.assembler_cbz_x(c,0,"runtime_alloc_abandon");
         emit(c,arm64.cmp_imm_x(0,2,iie));arm64.assembler_b_cond(c,0,"runtime_alloc_retry_reload");
         moshi(wr_wait_park_test(c)){
             wr_current(c,p,first);
             wr_main_word(c,p,first,9,wr_wait_test_ctx);emit(c,arm64.ldar_x(10,9));emit(c,arm64.cmp_x(0,10));
             arm64.assembler_b_cond(c,0,"runtime_alloc_test_parked");
         }
-        // The parked waiter may advertise interest but never acquires here.
-        // A release between the transition and the syscall is caught by the
-        // kernel's compare, or by the wake of a newer holder advertising 2.
-        wr_ctx(c,p,first,9,0);wr_num(c,10,wr_alloc_lock);emit(c,arm64.add_x(9,9,10));
-        emit(c,arm64.ldxr_x(12,9,hai));arm64.assembler_cbz_x(c,12,"runtime_alloc_wait_clear");
-        emit(c,arm64.movz_x(13,wr_alloc_waiting,0));
-        emit(c,arm64.cmp_x(12,13));arm64.assembler_b_cond(c,0,"runtime_alloc_wait_already_marked");
-        emit(c,arm64.stxr_x(14,13,9,hai));arm64.assembler_cbnz_x(c,14,"runtime_alloc_wait_leave");
+        // Register only against an owned lock, while marked blocked for GC.
+        // If unlock wins before the syscall, the kernel compare rejects the
+        // old value. Even if a new owner reproduces it, it owes another wake.
+        wr_main_word(c,p,first,9,wr_alloc_lock);
+        emit(c,arm64.ldr_x(11,31,8));emit(c,arm64.lsl_x(10,11,63));
+        arm64.assembler_cbnz_x(c,10,"runtime_alloc_wait_registered");
+        arm64.assembler_label(c,"runtime_alloc_wait_register");
+        emit(c,arm64.ldxr_x(12,9,hai));
+        moshi(!wr_wait_error_test(c)){
+            emit(c,arm64.lsl_x(13,12,63));arm64.assembler_cbz_x(c,13,"runtime_alloc_wait_clear");
+        }
+        emit(c,arm64.add_imm_x(13,12,wr_alloc_waiter,iie));
+        emit(c,arm64.stxr_x(14,13,9,hai));arm64.assembler_cbnz_x(c,14,"runtime_alloc_wait_register");
+        emit(c,arm64.add_imm_x(11,11,1,iie));emit(c,arm64.str_x(11,31,8));
         arm64.assembler_b(c,"runtime_alloc_wait_syscall");
-        arm64.assembler_label(c,"runtime_alloc_wait_already_marked");emit(c,arm64.clrex());
+        arm64.assembler_label(c,"runtime_alloc_wait_registered");
+        emit(c,arm64.ldar_x(13,9));emit(c,arm64.lsl_x(10,13,63));
+        arm64.assembler_cbz_x(c,10,"runtime_alloc_wait_leave");
         arm64.assembler_label(c,"runtime_alloc_wait_syscall");
-        wr_num(c,0,5);move_x(c,1,9);move_x(c,2,13);wr_num(c,3,wr_alloc_wait_us);wr_num(c,16,515);
+        wr_num(c,0,wr_ul_compare_and_wait64);move_x(c,1,9);move_x(c,2,13);wr_num(c,3,wr_alloc_wait_us);wr_num(c,16,515);
         moshi(wr_wait_error_test(c)){
             // Supply a rejected operation to force real kernel EINVAL.
             wr_num(c,0,255);
@@ -424,18 +631,13 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
         wr_alloc_observe(c,p,first,88);
         arm64.assembler_bl(c,"runtime_alloc_disable_wait");
         arm64.assembler_bl(c,"attached_native_leave");
-        arm64.assembler_b(c,"runtime_alloc_slow");
+        arm64.assembler_b(c,"runtime_alloc_abandon");
         arm64.assembler_label(c,"runtime_alloc_wait_timeout");
         wr_alloc_observe(c,p,first,72);arm64.assembler_b(c,"runtime_alloc_wait_leave");
         arm64.assembler_label(c,"runtime_alloc_wait_interrupted");
         wr_alloc_observe(c,p,first,80);arm64.assembler_b(c,"runtime_alloc_wait_leave");
         arm64.assembler_label(c,"runtime_alloc_wait_clear");
         emit(c,arm64.clrex());
-        moshi(wr_wait_error_test(c)){
-            // Cold-path error control also exercises the actual syscall on
-            // a free word. EINVAL precedes the kernel value comparison.
-            emit(c,arm64.movz_x(13,wr_alloc_waiting,0));arm64.assembler_b(c,"runtime_alloc_wait_syscall");
-        }
         arm64.assembler_label(c,"runtime_alloc_wait_leave");
         arm64.assembler_bl(c,"attached_native_leave");
         arm64.assembler_label(c,"runtime_alloc_retry_reload");
@@ -443,6 +645,10 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
         arm64.assembler_b(c,"runtime_alloc_retry_lock");
         arm64.assembler_label(c,"runtime_alloc_give_up");
         wr_alloc_observe(c,p,first,16);
+        arm64.assembler_label(c,"runtime_alloc_abandon");
+        emit(c,arm64.ldr_x(11,31,8));emit(c,arm64.lsl_x(11,11,63));
+        arm64.assembler_cbz_x(c,11,"runtime_alloc_slow");
+        arm64.assembler_bl(c,"runtime_alloc_wait_unregister");
         arm64.assembler_b(c,"runtime_alloc_slow");
         arm64.assembler_label(c,"runtime_alloc_locked");
         trace_event(c, mttd.lock_acquire, 31, 31, 31);
@@ -474,7 +680,11 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
             }
             emit(c,arm64.ldr_x(0,31,144));emit(c,arm64.ldr_x(1,31,152));
         }
-        arm64.assembler_bl(c,"runtime_alloc_try");
+        moshi(wr_tlab_enabled(c)){
+            wr_current(c,p,first);
+            emit(c,arm64.ldp_x(1,2,31,144));
+            arm64.assembler_bl(c,"runtime_tlab_refill");
+        } sore {arm64.assembler_bl(c,"runtime_alloc_try");}
         moshi(wr_lock_stress(c)){
             // Invariants 1 and 2 again before the release; x0 (the result) is untouched (x9-x13 only).
             wr_ctx(c,p,first,11,0);wr_num(c,12,wr_alloc_lock);emit(c,arm64.add_x(11,11,12));
@@ -526,11 +736,22 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
     emit(c,arm64.ldr_x(9,31,16));wr_addr(c,24,9,wr_snapshot);emit(c,arm64.ldr_x(0,31,176));emit(c,arm64.ldr_x(1,31,184));arm64.assembler_bl(c,"runtime_alloc_legacy");
     emit(c,arm64.str_x(0,31,176));emit(c,arm64.ldr_x(24,31,0));emit(c,arm64.add_imm_x(31,31,32,iie));attached_restore(c);
     moshi(alloc_lock_enabled(c)){
+        arm64.assembler_label(c,"runtime_alloc_wait_unregister");
+        wr_main_word(c,p,first,9,wr_alloc_lock);
+        emit(c,arm64.movn_x(11,wr_alloc_waiter-1,0));
+        emit(c,arm64.ldaddl_x(11,10,9));
+        // An exiting waiter can be the only runnable contender. If the lock
+        // is free, pass the wake to a remaining waiter. If owned, that owner
+        // will see the remaining count at unlock.
+        emit(c,arm64.lsl_x(11,10,63));arm64.assembler_cbnz_x(c,11,"runtime_alloc_wait_unregistered");
+        emit(c,arm64.cmp_imm_x(10,wr_alloc_waiter,iie));
+        arm64.assembler_b_cond(c,0,"runtime_alloc_wait_unregistered");
+        arm64.assembler_b(c,"runtime_alloc_wake");
+        arm64.assembler_label(c,"runtime_alloc_wait_unregistered");
+        emit(c,arm64.ret());
         arm64.assembler_label(c,"runtime_alloc_wake");
         emit(c,arm64.sub_imm_x(31,31,16,iie));emit(c,arm64.str_x(0,31,0));emit(c,arm64.str_x(30,31,8));
-        // Wake all: clearing the waiter state removes the obligation from
-        // later unlocks, so every waiter on the old state needs a wake.
-        wr_num(c,0,261);move_x(c,1,9);emit(c,arm64.movz_x(2,0,0));wr_num(c,16,516);emit(c,arm64.svc(128));
+        wr_num(c,0,wr_ul_compare_and_wait64);move_x(c,1,9);emit(c,arm64.movz_x(2,0,0));wr_num(c,16,516);emit(c,arm64.svc(128));
         arm64.assembler_b_cond(c,2,"runtime_alloc_wake_errno");
         wr_alloc_observe(c,p,first,96);arm64.assembler_b(c,"runtime_alloc_wake_done");
         arm64.assembler_label(c,"runtime_alloc_wake_errno");
@@ -559,7 +780,7 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
             // check. Avoid entering the blocked protocol when retry can
             // already make progress. This still consumes a retry round.
             wr_main_word(c,p,first,9,wr_alloc_lock);
-            emit(c,arm64.ldar_x(10,9));arm64.assembler_cbz_x(c,10,"attached_alloc_enter_retry");
+            emit(c,arm64.ldar_x(10,9));emit(c,arm64.lsl_x(10,10,63));arm64.assembler_cbz_x(c,10,"attached_alloc_enter_retry");
         }
         wr_increment(c,0,8648);move_x(c,1,24);wr_call(c,"gc_block_enter");
         emit(c,arm64.movz_x(0,1,0));emit(c,arm64.str_x(0,31,144));attached_restore(c);
@@ -588,6 +809,7 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
     emit(c,arm64.ldr_x(9,26,gc.thread_user));emit(c,arm64.ldr_x(25,9,40));emit(c,arm64.ldr_x(16,9,32));emit(c,arm64.blr_x(16));
     // an entry that returns nothing leaves garbage in x0: publish 0 for it, the returned integer otherwise
     emit(c,arm64.ldr_x(9,26,gc.thread_user));emit(c,arm64.ldr_x(10,9,24));arm64.assembler_cbnz_x(c,10,"worker_result_keep");emit(c,arm64.movz_x(0,0,0));arm64.assembler_label(c,"worker_result_keep");emit(c,arm64.str_x(0,26,wr_result));
+    moshi(wr_tlab_enabled(c)){arm64.assembler_bl(c,"attached_tlab_retire");}
     move_x(c,0,26);move_x(c,1,24);emit(c,arm64.ldr_x(7,26,gc.thread_imports));wr_call(c,"gc_mutator_poll");
     moshi(arm64.assembler_label_word(c,"nativefs_cleanup")>=0){arm64.assembler_bl(c,"nativefs_cleanup");}
     emit(c,arm64.ldr_x(7,26,gc.thread_imports));arm64.assembler_bl(c,"attached_platform_now");emit(c,arm64.str_x(0,26,8664));
