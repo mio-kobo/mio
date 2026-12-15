@@ -33,7 +33,42 @@ func TestGolden(t *testing.T) {
 		{
 			"unary minus and generics keep their meaning",
 			"kata Pair<T> { first: T; second: T; }\nkaku a = -1;\nkaku b = 3-1;\nkaku c: []int64 = [];\nkaku d = first[int64]([42,99]);\n",
-			"kata Pair<T> { first: T; second: T; }\nkaku a = -1;\nkaku b = 3 - 1;\nkaku c: []int64 = [];\nkaku d = first[int64]([42, 99]);\n",
+			"kata Pair<T> {\n    first:  T;\n    second: T;\n}\n\nkaku a = -1;\nkaku b = 3 - 1;\nkaku c: []int64 = [];\nkaku d = first[int64]([42, 99]);\n",
+		},
+		{
+			"empty braces tighten to {}",
+			"waza empty() -> unit { }\nkata Empty { }\n",
+			"waza empty() -> unit {}\n\nkata Empty {}\n",
+		},
+		{
+			"comparison angles get spaces while generics stay tight",
+			"kata Box<T> { value: T; }\nwaza cmp<T>(a: int64, b: int64, box: Box<T>) -> bool {\nkaesu a<b && b>0;\n}\n",
+			"kata Box<T> { value: T; }\n\nwaza cmp<T>(a: int64, b: int64, box: Box<T>) -> bool {\n    kaesu a < b && b > 0;\n}\n",
+		},
+		{
+			"multi-field struct def and literal expand with go-style alignment",
+			"kata Single { value: int64; }\nkata FormatOptions { check: bool; diff: bool; organize: bool; }\nwaza make() -> FormatOptions {\nkaesu FormatOptions { check: hai, diff: iie, organize: hai };\n}\n",
+			"kata Single { value: int64; }\n\nkata FormatOptions {\n    check:    bool;\n    diff:     bool;\n    organize: bool;\n}\n\nwaza make() -> FormatOptions {\n    kaesu FormatOptions {\n        check:    hai,\n        diff:     iie,\n        organize: hai\n    };\n}\n",
+		},
+		{
+			"struct alignment resets across blank lines and own-line comments",
+			"kata Config {\nid: int64;\nport: int64;\n\n// timeouts\nconnect_timeout_ms: int64;\nread_ms: int64;\n}\n",
+			"kata Config {\n    id:   int64;\n    port: int64;\n\n    // timeouts\n    connect_timeout_ms: int64;\n    read_ms:            int64;\n}\n",
+		},
+		{
+			"top-level declarations keep blank line before doc comments",
+			"kata A { x: int64; }\n// doc for B\nkata B { y: int64; }\nsentaku S { One; }\n",
+			"kata A { x: int64; }\n\n// doc for B\nkata B { y: int64; }\n\nsentaku S { One; }\n",
+		},
+		{
+			"continuation lines get +4 indent",
+			"waza binary(kind: int64) -> bool {\nkaesu kind == 1 || kind == 2 ||\nkind == 3 ||\nkind == 4;\n}\n",
+			"waza binary(kind: int64) -> bool {\n    kaesu kind == 1 || kind == 2 ||\n        kind == 3 ||\n        kind == 4;\n}\n",
+		},
+		{
+			"long parameter list wraps at 100 columns",
+			"koukai waza document(data: []uint8, tab_size: int64, insert_spaces: bool, insert_final: bool, trim_final: bool) -> int64 { kaesu 0; }\n",
+			"koukai waza document(\n    data: []uint8,\n    tab_size: int64,\n    insert_spaces: bool,\n    insert_final: bool,\n    trim_final: bool\n) -> int64 { kaesu 0; }\n",
 		},
 		{
 			"missing final newline and trailing blank lines",
@@ -102,7 +137,7 @@ func TestRepositorySources(t *testing.T) {
 		if walkErr != nil {
 			return nil
 		}
-		if entry.IsDir() && (entry.Name() == ".git" || entry.Name() == "node_modules") {
+		if entry.IsDir() && (entry.Name() == ".git" || entry.Name() == "node_modules" || entry.Name() == "build") {
 			return filepath.SkipDir
 		}
 		if entry.IsDir() || !strings.HasSuffix(path, ".mio") {

@@ -209,6 +209,47 @@ static void interrupt_wait(void)
     puts("H EINTR and EINVAL");
 }
 
+static void *counted_contend(void *opaque)
+{
+    struct contender *c = opaque;
+    uint64_t expected = atomic_fetch_add_explicit(&lock_word, 2, memory_order_acq_rel) + 2;
+    atomic_store_explicit(&c->stage, 3, memory_order_release);
+    c->status = ulock(515, 5, expected, c->timeout);
+    if (c->status != 0) {
+        return NULL;
+    }
+
+    // The previous owner released before waking this thread. Acquire and
+    // drop our registration in one transition, leaving the others counted.
+    uint64_t before = atomic_load_explicit(&lock_word, memory_order_acquire);
+    CHECK((before & 1) == 0 && before >= 2);
+    CHECK(atomic_compare_exchange_strong_explicit(&lock_word, &before, before - 1,
+            memory_order_acquire, memory_order_relaxed));
+    before = atomic_fetch_sub_explicit(&lock_word, 1, memory_order_release);
+    if (before > 1) {
+        CHECK(ulock(516, 5, 0, 0) == 0);
+    }
+    return NULL;
+}
+
+static void wake_one_across_owners(void)
+{
+    struct contender c[4] = {0};
+    atomic_store_explicit(&lock_word, held, memory_order_relaxed);
+    for (unsigned i = 0; i < 4; ++i) {
+        c[i].timeout = 2000000;
+        CHECK(pthread_create(&c[i].thread, NULL, counted_contend, &c[i]) == 0);
+        wait_in_kernel(&c[i]);
+    }
+    CHECK(atomic_fetch_sub_explicit(&lock_word, 1, memory_order_release) == 9);
+    CHECK(ulock(516, 5, 0, 0) == 0);
+    for (unsigned i = 0; i < 4; ++i) {
+        join(&c[i], 0);
+    }
+    CHECK(atomic_load_explicit(&lock_word, memory_order_acquire) == free_word);
+    puts("I wake-one passed across four owners");
+}
+
 int main(void)
 {
     release_before_wait(false);
@@ -216,5 +257,6 @@ int main(void)
     wake_all();
     timeout_over_change();
     interrupt_wait();
+    wake_one_across_owners();
     return 0;
 }
