@@ -74,9 +74,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     outputs:
-      checkpoint_artifact: ${{ format('native-primary-bootstrap-{0}-{1}', github.run_id, github.run_attempt) }}
+      checkpoint_artifact: ${{ format('native-primary-bootstrap-{0}', github.run_id) }}
       stage_a_ready: ${{ steps.native.outputs.stage_a_ready }}
-      stage_a_artifact: ${{ format('native-stage-a-{0}-{1}', github.run_id, github.run_attempt) }}
+      stage_a_artifact: ${{ format('native-stage-a-{0}', github.run_id) }}
       darwin_arm64: ${{ steps.native.outputs.darwin_arm64 }}
       windows_amd64: ${{ steps.native.outputs.windows_amd64 }}
       darwin_amd64: ${{ steps.native.outputs.darwin_amd64 }}
@@ -110,14 +110,16 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() && steps.native.outputs.stage_a_ready == 'true' }}
         with:
-          name: native-stage-a-${{ github.run_id }}-${{ github.run_attempt }}
+          name: native-stage-a-${{ github.run_id }}
+          overwrite: true
           path: build/native/linux-amd64/stage-a/
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-primary-bootstrap-${{ github.run_id }}-${{ github.run_attempt }}
+          name: native-primary-bootstrap-${{ github.run_id }}
+          overwrite: true
           path: |
             build/native/linux-amd64/bootstrap-report.json
             build/native/linux-amd64/report.json
@@ -169,7 +171,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-report-linux-amd64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: native-report-linux-amd64-${{ github.run_id }}
+          overwrite: true
           path: |
             build/native/linux-amd64/report.json
             build/native/linux-amd64/logs/
@@ -183,7 +186,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-compilers-linux-amd64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: native-compilers-linux-amd64-${{ github.run_id }}
+          overwrite: true
           path: |
             build/native/linux-amd64/work/compiler-*
             build/native/linux-amd64/work/mio-*
@@ -229,7 +233,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-report-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: native-report-${{ matrix.target }}-${{ github.run_id }}
+          overwrite: true
           path: |
             build/native/${{ matrix.target }}/report.json
             build/native/${{ matrix.target }}/logs/
@@ -283,6 +288,7 @@ jobs:
       - name: Generate five DLLs, inspect PE, compile C host and execute Windows loader tests
         run: python tests/windows-dll/run.py --mio build/windows-dll/mio.exe --output build/windows-dll/results
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         if: always()
         with:
           name: windows-amd64-dll-results-${{ github.run_id }}-${{ github.run_attempt }}
@@ -355,7 +361,7 @@ jobs:
         run: python3 scripts/ci/verify_source_provenance.py
       - uses: actions/download-artifact@v4
         with:
-          name: native-compilers-linux-amd64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: native-compilers-linux-amd64-${{ github.run_id }}
           path: build/compat-compilers
       - name: Build the cross-distribution binaries on the host (ubuntu-24.04)
         run: |
@@ -371,6 +377,7 @@ jobs:
           docker run --rm --platform linux/amd64 -v "$PWD:/w" -w /w "$IMAGE" sh -c \
             "sh tests/linux-compat/setup.sh && python3 tests/linux-compat/run.py --mio build/compat-compilers/mio-B --prebuilt build/compat-prebuilt --output build/compat/$label"
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         if: always()
         with:
           name: linux-compat-${{ strategy.job-index }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -445,13 +452,8 @@ jobs:
       - uses: actions/download-artifact@v4
         if: steps.plan.outputs.report_targets != ''
         with:
-          pattern: native-report-*-${{ github.run_id }}-*
-          path: build/native-report-artifacts
-      - name: Select the newest report for each platform across attempts
-        if: steps.plan.outputs.report_targets != ''
-        run: >-
-          python3 scripts/ci/native_platforms.py select-reports --reports build/native-report-artifacts
-          --output build/native-reports --run-id "$GITHUB_RUN_ID"
+          pattern: native-report-*-${{ github.run_id }}
+          path: build/native-reports
       - name: Combine the required platform reports
         if: steps.plan.outputs.report_targets != ''
         env:
@@ -485,6 +487,7 @@ jobs:
           python3 scripts/ci/bunko_matrix.py --check --reports build/native-reports --output build/native-summary
           --require-pass --platforms "$REPORT_TARGETS"
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         if: always() && steps.plan.outputs.report_targets != ''
         with:
           name: native-summary-${{ github.run_id }}-${{ github.run_attempt }}
