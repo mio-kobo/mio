@@ -4,6 +4,7 @@ yobu "kiso/path";
 yobu "kiso/convert";
 yobu "kiso/encoding/json";
 yobu "selfhost/resourcegen";
+yobu "selfhost/tester";
 
 waza fatal(message: string) -> unit {fs.write_all("/dev/stderr",string.to_bytes(string.concat("native-ci: ",string.concat(message,"\n"))));os.exit(1);}
 waza require(ok: bool, message: string) -> unit {moshi(!ok){fatal(message);}}
@@ -95,6 +96,31 @@ waza install_image(archive: []uint8, prefix: string, expected: string) -> unit {
  child(path.join(prefix,"mio"),[path.join(prefix,"mio"),"version"],"installed-version");
 }
 waza metadata(root: string, seed_hash: string, image_hash: string, archive_hash: string, core_hash: string, component_hash: string, revision: string, version: string, resource_hash: string) -> string {kaku out=string.new_builder();string.write_string(out,"{\n  \"schema_version\": 1,\n  \"status\": \"NATIVE_CANDIDATE\",\n  \"artifact_version\": ");string.write_string(out,json.quote(string.concat(version,"-dev")));string.write_string(out,",\n  \"platform\": \"darwin-arm64\",\n  \"source_date_epoch\": 0,\n  \"managed_capacity\": 1073741824,\n  \"implementation\": \"Mio Native AOT\",\n  \"signature\": \"Mio local ad-hoc\",\n  \"publication\": \"NOT_RUN\",\n  \"hosted_ci\": \"NOT_RUN\",\n  \"legacy_M19_race\": \"historical state preserved; no waiver\",\n  \"bootstrap_generations_executed_in_this_ci_run\": 5,\n  \"candidate_b_c_d_fixed_point\": true,\n  \"resource_sha256\": ");string.write_string(out,json.quote(resource_hash));string.write_string(out,",\n  \"core_manifest_sha256\": ");string.write_string(out,json.quote(core_hash));string.write_string(out,",\n  \"ci_component_manifest_sha256\": ");string.write_string(out,json.quote(component_hash));string.write_string(out,",\n  \"trusted_seed_sha256\": ");string.write_string(out,json.quote(seed_hash));string.write_string(out,",\n  \"candidate_sha256\": ");string.write_string(out,json.quote(image_hash));string.write_string(out,",\n  \"archive_sha256\": ");string.write_string(out,json.quote(archive_hash));string.write_string(out,",\n  \"source_revision\": ");string.write_string(out,json.quote(revision));string.write_string(out,",\n  \"source_root\": ");string.write_string(out,json.quote(root));string.write_string(out,"\n}\n");kaesu string.builder_string(out);}
+waza standard_library_tests(mio: string, bunko: string) -> unit {
+    kaku packages = tester.discover("bunko/kiso/...");
+    require(packages.error == "", packages.error);
+    kaku at = 0;
+    aida (at < len(packages.paths)) {
+        kaku package = packages.paths[at];
+        kaku label = string.concat("native-tests-", package);
+        // The production runner is Darwin and the sandbox denies network access.
+        // These packages have their own platform-native checks.
+        moshi (package == "bunko/kiso/ffi/linux") {
+            progress(label, "SKIP_LINUX_ONLY");
+        }
+        sore {
+            moshi (package == "bunko/kiso/net/tcp" || package == "bunko/kiso/net/tcp_async" ||
+                   package == "bunko/kiso/reactor" || package == "bunko/kiso/reactor/threaded") {
+                progress(label, "SKIP_SANDBOX_NETWORK");
+            }
+            sore {
+                child(mio, [mio, "test", package, "--bunko-root", bunko, "--format=json", "--lang=en-US"], label);
+            }
+        }
+        at = at + 1;
+    }
+}
+
 waza ci(root: string, seed: string, output: string, revision: string) -> unit {
     require(absolute_existing(".") == root, "run native CI from its source root");
     kaku version = string.trim_space(string_of(read_file(path.join(root, "VERSION"))));
@@ -149,7 +175,11 @@ waza ci(root: string, seed: string, output: string, revision: string) -> unit {
         at = at + 1;
     }
     progress("complete-self-bootstrap-fixed-point", "PASS");
- child(mio,[mio,"test","selfhost/...","--bunko-root",path.join(root,"bunko"),"--format=json","--lang=en-US"],"native-selfhost-tests");child(mio,[mio,"test","bunko/kiso/...","--bunko-root",path.join(root,"bunko"),"--format=json","--lang=en-US"],"native-standard-library-tests");child(mio,[mio,"test","tools/native-ci/driver","--bunko-root",path.join(root,"bunko"),"--format=json","--lang=en-US"],"native-archive-tests");
+    child(mio, [mio, "test", "selfhost/...", "--bunko-root", bunko, "--format=json", "--lang=en-US"],
+          "native-selfhost-tests");
+    standard_library_tests(mio, bunko);
+    child(mio, [mio, "test", "tools/native-ci/driver", "--bunko-root", bunko, "--format=json", "--lang=en-US"],
+          "native-archive-tests");
  runtime_audit(root,mio,output);kaku archive_hash=package_image(image,read_file(path.join(root,"LICENSE")),output,version);progress("native-package","PASS");kaku prefix=path.join(output,"install");install_image(read_file(path.join(output,artifact_name(version))),prefix,digest(image));kaku installed=path.join(prefix,"mio");kaku smoke=path.join(output,"smoke.mio");write_text(smoke,"yobu \"kiso/array\";yobu \"kiso/math\";kaku values=array.make[int64](3,7);chant(math.max(values[2],9));\n");kaku app=path.join(output,"smoke.native");child(installed,[installed,"build",smoke,"-o",app],"installed-embedded-source-build");child(app,[app],"standalone-native-application");require(core_manifest(root)==core && component_manifest(root)==components,"source changed during native CI");write_text(path.join(output,"release-provenance.json"),metadata(root,seed_hash,digest(image),archive_hash,digest(string.to_bytes(core)),digest(string.to_bytes(components)),revision,version,resource_hash));write_text(path.join(output,"PASS"),"PURE_MIO_NATIVE_CI_LOCAL=PASS\n");progress("native-ci","PASS");
 }
 koukai waza main() -> unit {

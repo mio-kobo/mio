@@ -41,9 +41,13 @@ def source_audit():
             require(not imported.startswith(("scripts/ci", "tools/native-ci", "tests/")), "Core imports development code: " + str(path))
     names = bunko_sources(ROOT / "bunko")
     require(names, "no Bunko sources selected for embedding")
+    packages = {Path(name).parent.as_posix() for name in names}
     for name in names:
         require(name.startswith("kiso/") and name.endswith(".mio") and not name.endswith("_test.mio"),
                 "unexpected embedded source: " + name)
+        source = (ROOT / "bunko" / name).read_text(encoding="utf-8")
+        for imported in re.findall(r'^\s*yobu\s+"(kiso/[^"]+)"', source, re.MULTILINE):
+            require(imported in packages, f"{name} imports {imported}, which Full does not embed")
     return dict(source_policy="PASS", package_allowlist=sorted(ALLOWED),
                 release_dependencies="existing trusted native seed and macOS system facilities only",
                 actual_native_release_build="NOT_RUN", actual_archive="NOT_RUN")

@@ -195,6 +195,7 @@ class DistributionTests(unittest.TestCase):
         shutil.copytree(source / 'bunko/kiso', root / 'bunko/kiso', dirs_exist_ok=True)
         fixture = root / 'bunko/kiso/math/escape_fixture.mio'
         fixture.write_bytes('引用 "\\\\\t\r\n'.encode('utf-8'))
+        (root / 'bunko/kiso/aot/internal.mio').write_text('source\n', encoding='utf-8')
         prepare(root, 'a' * 40)
         text = (root / RESOURCE_DATA).read_text(encoding='utf-8')
         self.assertIn('waza data_available() -> bool { kaesu hai; }', text)

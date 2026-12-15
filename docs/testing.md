@@ -333,5 +333,7 @@ trusted job, so the stable workflow produces no signed release asset set. The
 separate pure Mio candidate workflow in `release.yml` runs on a self-hosted macOS ARM64 runner.
 It generates Full inputs in its isolated output directory and verifies complete
 B/C/D compiler bytes before packaging the version from `VERSION`.
+Linux FFI and network-dependent Bunko packages run in platform-native CI, where
+those tests can use the required host ABI or loopback sockets.
 The distribution workflow resolves its release version and archive branch from
 the dispatch tag; see [the version-independent release process](distribution/README.md).

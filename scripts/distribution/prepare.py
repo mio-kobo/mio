@@ -61,6 +61,8 @@ def bunko_sources(root):
         relative = base.relative_to(root).as_posix()
         dirs[:] = [name for name in dirs if '.' not in name and not (base / name).is_symlink()
                    and (relative != 'kiso/aot' or name in EMBEDDED_AOT_PACKAGES)]
+        if relative == 'kiso/aot':
+            continue
         for name in files:
             source = base / name
             if (name.endswith('.mio') and not name.endswith('_test.mio')
