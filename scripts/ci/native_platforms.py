@@ -477,7 +477,42 @@ def linux_ffi_embedded(report, full, core, work):
                  "" if ok else "Core resolved kiso/ffi/linux without a Bunko tree" if code == 0 else brief(err or out))
 
 
-def smoke(report, cli, target, work, label_prefix=""):
+def executable_format(image, target):
+    data = Path(image).read_bytes()
+    if target.startswith("linux"):
+        machine = {"linux-amd64": 62, "linux-arm64": 183}[target]
+        return data[:6] == b"\x7fELF\x02\x01" and int.from_bytes(data[18:20], "little") == machine
+    if target.startswith("darwin"):
+        cpu = {"darwin-amd64": 0x01000007, "darwin-arm64": 0x0100000C}[target]
+        return (data[:4] == b"\xcf\xfa\xed\xfe" and int.from_bytes(data[4:8], "little") == cpu
+                and int.from_bytes(data[12:16], "little") == 2)
+    machine = {"windows-amd64": 0x8664, "windows-arm64": 0xAA64}[target]
+    pe = int.from_bytes(data[0x3C:0x40], "little")
+    return (data[:2] == b"MZ" and pe >= 0x40 and data[pe:pe + 4] == b"PE\0\0"
+            and int.from_bytes(data[pe + 4:pe + 6], "little") == machine
+            and data[pe + 24:pe + 26] == b"\x0b\x02")
+
+
+def check_executable_format(report, label, image, target):
+    ok = executable_format(image, target)
+    return report.check(label, "PASS" if ok else "FAIL", "host",
+                        "" if ok else "unexpected executable format or architecture for " + target)
+
+
+def secondary_smoke(report, cli, target, work):
+    report.check("comprehensive-native-suite", "NOT_RUN", "native",
+                 "secondary PR smoke: full bootstrap, platform suites and differential run in Full and release qualification",
+                 required=False)
+    if check_executable_format(report, "cli-image-format", cli, target):
+        smoke(report, cli, target, work, inspect_image=True)
+        native_mio_test(report, cli, skips_allowed=False, target=target,
+                        packages=("bunko/kiso/fs", TCP_PACKAGE))
+        os_process_protocol(report, cli, work)
+        thread_checks(report, cli, target, work / "threads")
+    return finish(report)
+
+
+def smoke(report, cli, target, work, label_prefix="", inspect_image=False):
     Path(work).mkdir(parents=True, exist_ok=True)
     code, out, err, _ = run(report, label_prefix + "cli-version", [cli, "--version"])
     report.check(label_prefix + "cli-version", "PASS" if code == 0 and out.startswith("mio ") else "FAIL", "native",
@@ -490,6 +525,8 @@ def smoke(report, cli, target, work, label_prefix=""):
     ok, reason, _ = cli_build(report, label_prefix + "hello-build", cli, str(project / "main.mio"), target, image)
     if not ok:
         return report.check(label_prefix + "cli-hello", "FAIL", "native", "build " + reason)
+    if inspect_image and not check_executable_format(report, label_prefix + "hello-image-format", image, target):
+        return False
     code, out, err, _ = run(report, label_prefix + "hello-run", [image], cwd=work)
     want = "hello from the native Mio CLI\n5050\n"
     ok = code == 0 and out == want
@@ -648,6 +685,14 @@ def mio_test_protocol(report, cli, work):
                  "" if ok and ok2 else "unexpected result: %s | %s" % (brief(text), brief(out2 + err2)))
 
 
+    command = [sys.executable, ROOT / "tests/testrunner/parallel.py", "--mio", cli, "--bunko-root", ROOT / "bunko"]
+    if platform.system() != "Windows" and not report.exec_prefix:
+        command.append("--require-overlap")
+    code, out, err, seconds = run(report, "mio-test-parallel", command)
+    report.check("mio-test-parallel", "PASS" if code == 0 else "FAIL", "native", brief(err or out),
+                 seconds=round(seconds, 1))
+
+
 def test_packages():
     found = set()
     for top in ("bunko", "selfhost"):
@@ -661,22 +706,164 @@ def count(pattern, text):
     return int(match.group(1)) if match else 0
 
 
-def native_mio_test(report, cli, skips_allowed, target=""):
+def native_test_jobs():
+    raw = os.environ.get("MIO_TEST_JOBS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return max(1, min(os.cpu_count() or 1, 4))
+
+
+def batch_test_targets(all_packages, eligible_packages):
+    """Partition eligible_packages into maximal recursive `<dir>/...` targets whose discovered
+    packages are all eligible, falling back to single packages when a subtree contains an
+    ineligible TARGET_ONLY_PACKAGES entry or only one eligible package."""
+    eligible_set = set(eligible_packages)
+    all_sorted = sorted(all_packages)
+    batches = []
+
+    def visit(prefix, candidates):
+        eligible = [p for p in candidates if p in eligible_set]
+        if not eligible:
+            return
+        if len(eligible) == len(candidates) and len(eligible) >= 2:
+            batches.append((prefix + "/...", eligible))
+            return
+        if prefix in eligible_set:
+            batches.append((prefix, [prefix]))
+        children = {}
+        head = prefix + "/"
+        for pkg in candidates:
+            if not pkg.startswith(head):
+                continue
+            rest = pkg[len(head):]
+            child = head + rest.split("/", 1)[0]
+            children.setdefault(child, []).append(pkg)
+        for child in sorted(children):
+            visit(child, children[child])
+
+    roots = {}
+    for pkg in all_sorted:
+        top = pkg.split("/", 1)[0]
+        roots.setdefault(top, []).append(pkg)
+    for top in sorted(roots):
+        visit(top, roots[top])
+    return batches
+
+
+def _json_package_failure_reason(entry, code, fallback):
+    pkg_error = entry.get("error")
+    if isinstance(pkg_error, dict) and (pkg_error.get("code") or pkg_error.get("message")):
+        return "exit %s: %s %s" % (code, pkg_error.get("code", ""), pkg_error.get("message", ""))
+    parts = []
+    for test in entry.get("tests") or ():
+        if test.get("status") not in ("failed", "compile_failed"):
+            continue
+        name = test.get("name", "<test>")
+        err = test.get("error")
+        failures = test.get("failures") or ()
+        if isinstance(err, dict) and (err.get("code") or err.get("message")):
+            parts.append("%s: %s %s" % (name, err.get("code", ""), err.get("message", "")))
+        elif failures and isinstance(failures[0], dict):
+            parts.append("%s: %s" % (name, failures[0].get("message") or failures[0].get("code", "")))
+        else:
+            parts.append("%s: %s" % (name, test.get("status")))
+    if parts:
+        return "exit %s: %s" % (code, brief("; ".join(parts)))
+    return "exit %s: %s" % (code, brief(fallback))
+
+
+def _record_mio_test_result(report, package, status, allow_skip, reason, seconds, passed, failed, skipped, failures):
+    report.check("mio-test " + package, "PASS" if status == "PASS" else "FAIL" if status == "FAIL" else
+                 ("SKIP" if allow_skip else "FAIL"), "native", reason,
+                 required=status != "SKIP" or not allow_skip, seconds=round(seconds, 1),
+                 passed=passed, failed=failed, skipped=skipped)
+    if status == "SKIP" and allow_skip and passed > 0:
+        report.check("mio-test " + package + " (non-skipped)", "PASS", "native", "", passed=passed)
+    if status == "FAIL" or (status == "SKIP" and not allow_skip):
+        failures.append(package)
+
+
+def native_mio_test(report, cli, skips_allowed, target="", packages=None):
     """Every package with *_test.mio. A skipped test is never a pass: skips are reported separately (SKIP, with the
     test's own reason). Where every test must run (darwin-arm64, the primary target) a skip is a required failure."""
     failures = []
-    for package in test_packages():
-        label = "mio-test-" + package.replace("/", "_")
+    explicit = packages is not None
+    all_packages = list(packages) if explicit else test_packages()
+    eligible = []
+    for package in all_packages:
         only = TARGET_ONLY_PACKAGES.get(package)
         if only and target and target not in only:
             report.check("mio-test " + package, "NOT_RUN", "native",
                          "no native backend for this package on %s yet (runs on %s)" % (target, ", ".join(only)), required=False)
             continue
-        allow_skip = skips_allowed and package != TCP_PACKAGE
+        eligible.append(package)
+
+    jobs = native_test_jobs()
+    batches = [(pkg, [pkg]) for pkg in eligible] if explicit or jobs <= 1 else batch_test_targets(all_packages, eligible)
+
+    for target_arg, batch_packages in batches:
         if time.monotonic() - STARTED > BUDGET_SECONDS:
-            report.check("mio-test " + package, "NOT_RUN", "native", "platform time budget (%ds) exhausted" % BUDGET_SECONDS)
-            failures.append(package)
+            for package in batch_packages:
+                report.check("mio-test " + package, "NOT_RUN", "native",
+                             "platform time budget (%ds) exhausted" % BUDGET_SECONDS)
+                failures.append(package)
             continue
+
+        if target_arg.endswith("/..."):
+            label = "mio-test-batch-" + target_arg[:-4].replace("/", "_")
+            command = [cli, "test", target_arg, f"-j={jobs}", "--format=json", "--lang", "en-US",
+                       "--bunko-root", str(ROOT / "bunko")]
+            code, out, err, seconds = run(report, label, command, timeout=max(900, 120 * len(batch_packages)))
+            payload = None
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict) and isinstance(parsed.get("packages"), list):
+                    payload = parsed
+            except ValueError:
+                payload = None
+            if payload is None or code not in (0, 1):
+                detail = "exit %s: %s" % (code, brief(err or out))
+                for package in batch_packages:
+                    _record_mio_test_result(report, package, "FAIL", skips_allowed and package != TCP_PACKAGE,
+                                            detail, seconds / max(1, len(batch_packages)), 0, 0, 0, failures)
+                continue
+            by_path = {}
+            for entry in payload["packages"]:
+                if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                    key = entry["path"].replace("\\", "/").lstrip("./")
+                    by_path[key] = entry
+            for package in batch_packages:
+                allow_skip = skips_allowed and package != TCP_PACKAGE
+                entry = by_path.get(package)
+                if entry is None:
+                    _record_mio_test_result(report, package, "FAIL", allow_skip,
+                                            "package missing from batched mio test JSON output (exit %s): %s" % (code, brief(err or out)),
+                                            0.0, 0, 0, 0, failures)
+                    continue
+                tests = entry.get("tests") or []
+                passed = sum(1 for t in tests if t.get("status") == "passed")
+                skipped = sum(1 for t in tests if t.get("status") == "skipped")
+                failed = sum(1 for t in tests if t.get("status") in ("failed", "compile_failed"))
+                reasons = sorted({t.get("skip_reason", "").strip() for t in tests
+                                  if t.get("status") == "skipped" and t.get("skip_reason")})
+                pkg_ms = sum(t.get("duration_ms", 0) for t in tests if isinstance(t.get("duration_ms"), (int, float)))
+                pkg_seconds = pkg_ms / 1000.0
+                pkg_status = entry.get("status", "")
+                ok = pkg_status == "passed" and failed == 0 and (passed > 0 or skipped > 0)
+                status = "PASS" if ok and passed > 0 and skipped == 0 else "FAIL" if not ok else "SKIP"
+                reason = ("" if status == "PASS" else
+                          _json_package_failure_reason(entry, code, err or out) if status == "FAIL" else
+                          "%d skipped: %s" % (skipped, "; ".join(reasons)[:300]))
+                _record_mio_test_result(report, package, status, allow_skip, reason,
+                                        pkg_seconds, passed, failed, skipped, failures)
+            continue
+
+        package = batch_packages[0]
+        label = "mio-test-" + package.replace("/", "_")
+        allow_skip = skips_allowed and package != TCP_PACKAGE
         # This check parses the human-readable summary, so pin its language.
         command = [cli, "test", package, "--lang", "en-US"]
         if package == "bunko/kiso/thread":
@@ -691,16 +878,11 @@ def native_mio_test(report, cli, skips_allowed, target=""):
         complete = "Tests complete:" in text
         ok = code == 0 and complete and failed == 0 and (passed > 0 or skipped > 0)  # nothing executed is a failure
         status = "PASS" if ok and passed > 0 and skipped == 0 else "FAIL" if not ok else "SKIP"
-        report.check("mio-test " + package, "PASS" if status == "PASS" else "FAIL" if status == "FAIL" else
-                     ("SKIP" if allow_skip else "FAIL"), "native",
-                     "" if status == "PASS" else ("exit %s: %s" % (code, brief(text)) if status == "FAIL" else
-                                                  "%d skipped: %s" % (skipped, "; ".join(reasons)[:300])),
-                     required=status != "SKIP" or not allow_skip, seconds=round(seconds, 1),
-                     passed=passed, failed=failed, skipped=skipped)
-        if status == "SKIP" and allow_skip and passed > 0:
-            report.check("mio-test " + package + " (non-skipped)", "PASS", "native", "", passed=passed)
-        if status == "FAIL" or (status == "SKIP" and not allow_skip):
-            failures.append(package)
+        reason = ("" if status == "PASS" else
+                  ("exit %s: %s" % (code, brief(text)) if status == "FAIL" else
+                   "%d skipped: %s" % (skipped, "; ".join(reasons)[:300])))
+        _record_mio_test_result(report, package, status, allow_skip, reason,
+                                seconds, passed, failed, skipped, failures)
     return not failures
 
 
@@ -822,9 +1004,10 @@ def darwin_thread_programs(report, cli, work):
              "gc_stress", "gc_lifecycle", "channel_races", "channel_lifecycle", "invalid_handles", "concurrent_join", "creation_limit", "lifecycle_cycles",
              "shutdown_active", "epoch_retention", "heap_invariants", "alloc_lock", "alloc_lock_stress", "alloc_lock_wait"]
     stress = ["basic", "nested", "channel_basic", "channel_close", "channel_forward", "concurrent_join", "epoch_retention", "heap_invariants", "alloc_lock_stress"]
-    darwin_cases = {"channel_exhaustion": b"channel exhaustion: ok\n"}
-    names.extend(("channel_exhaustion", "channel_concurrent_alloc"))
-    stress.append("channel_concurrent_alloc")
+    darwin_cases = {"channel_exhaustion": b"channel exhaustion: ok\n",
+                    "array_bulk_safepoint": b"1230159\n200010000\n"}
+    names.extend(("channel_exhaustion", "channel_concurrent_alloc", "array_bulk_safepoint"))
+    stress.extend(("channel_concurrent_alloc", "array_bulk_safepoint"))
     expected = {**module.PROGRAMS, **darwin_cases}
     Path(work).mkdir(parents=True, exist_ok=True)
     failures, passed = [], []
@@ -1366,7 +1549,7 @@ def darwin_thread_repro(report, cli, work):
 
 def darwin_thread_lockstress(report, cli, work):
     """Closes the gap that --gc-stress compiles the allocation lock out (docs/darwin-thread-heap-exclusion-design.md section 12). Test-only image
-    (MIO_ALLOC_LOCK_STRESS=1 with --observe): the real lock fast path and, on every fourth locked attempt, a forced try-failure that falls back to a
+    (MIO_ALLOC_LOCK_STRESS=1 with --observe): TLAB allocations and locked refills, with a forced try-failure every fourth locked attempt. It falls back to a
     real collection, with in-lock checks (no stopped world, epoch counter unchanged) that abort the image. Runs repeatedly; PASS needs the exact
     output AND counters proving that BOTH the lock path (alloc_lock_fast, alloc_lock_invariant_checked) and collections/fallback (alloc_epoch_path,
     alloc_lock_forced_fail, gc_count) really ran in every run. The `violate` image polls inside the locked region on purpose and must trip the checks
@@ -1392,10 +1575,12 @@ def darwin_thread_lockstress(report, cli, work):
     for repeat in range(6):
         code, out, err, seconds = run_sampled(report, "darwin-thread-lockstress-run-%d" % repeat, [image], timeout=240, sample_after=60)
         c = counters(err or "")
-        need = ("alloc_lock_fast", "alloc_epoch_path", "alloc_lock_forced_fail", "alloc_lock_invariant_checked", "gc_count")
+        need = ("tlab_alloc_fast", "tlab_refill", "alloc_lock_fast", "alloc_epoch_path",
+                "alloc_lock_forced_fail", "alloc_lock_invariant_checked", "gc_count")
         missing = [k for k in need if not c.get(k)]
-        lines.append("run%d exit=%s %.1fs fast=%s epoch_path=%s forced=%s checked=%s gc=%s epochs=%s gave_up=%s" % (
-            repeat, code, seconds or 0, c.get("alloc_lock_fast"), c.get("alloc_epoch_path"), c.get("alloc_lock_forced_fail"),
+        lines.append("run%d exit=%s %.1fs tlab_fast=%s refill=%s fast=%s epoch_path=%s forced=%s checked=%s gc=%s epochs=%s gave_up=%s" % (
+            repeat, code, seconds or 0, c.get("tlab_alloc_fast"), c.get("tlab_refill"),
+            c.get("alloc_lock_fast"), c.get("alloc_epoch_path"), c.get("alloc_lock_forced_fail"),
             c.get("alloc_lock_invariant_checked"), c.get("gc_count"), c.get("epochs_entered"), c.get("alloc_lock_gave_up")))
         if code != 0 or out != expected:
             failures.append("run %d: exit %s stdout %r stderr %s" % (repeat, code, out[:80], brief(err, 120)))
@@ -1561,22 +1746,15 @@ def flight_recorder_check(report, cli, suite=""):
     report.check(name, "PASS" if code == 0 else "FAIL", "native", brief(err or out), seconds=round(seconds, 1))
 
 
-def linux(args, target="linux-amd64"):
+def build_linux_cli(report, refvm, work, target, smoke_only):
     profile = LINUX_PROFILES[target]
-    report = Report(target, args.output)
-    report.run_examples = args.run_examples
-    if not verify_host(report):
-        return finish(report)
-    work = report.output / "work"
-    work.mkdir(exist_ok=True)
-    refvm = Path(args.refvm).resolve()
     # Stage A: Go reference frontend -> Mochi; pure-Mio lowerlinux running in the Go VM -> ELF. Explicitly go-hosted.
     mochi = work / (profile["tag"] + ".mochi")
     code, out, err, seconds = run(report, "stage-a-mochi", [refvm, ROOT / "bunko", "mochi", ROOT / (profile["compiler"] + "/main.mio"), mochi])
     if not report.check("stage-a-frontend", "PASS" if code == 0 else "FAIL", "go-hosted",
                         "" if code == 0 else brief(err), seconds=round(seconds, 1),
                         note="Go reference frontend compiles %s to Mochi" % profile["compiler"]):
-        return finish(report)
+        return None
     lowering = work / "stage-a-lowering"
     lowering.mkdir(exist_ok=True)
     suffix = EXE.get(target, "")
@@ -1587,25 +1765,28 @@ def linux(args, target="linux-amd64"):
     ok = code == 0 and (profile["aot"] + ": ok") in out and compiler_a.is_file()
     if not report.check("stage-a-lowering", "PASS" if ok else "FAIL", "go-hosted", "" if ok else "exit %s: %s" % (code, brief(err or out)),
                         seconds=round(seconds, 1), note="pure-Mio %s lowering executed by the Go reference VM; not a trusted seed" % target):
-        return finish(report)
+        return None
     os.chmod(compiler_a, 0o755)
     report.hashes["compiler-A"] = sha256(compiler_a)
     # Native compiler fixed point
     paths = {"A": compiler_a}
-    for previous, name in (("A", "B"), ("B", "C"), ("C", "D")):
+    stages = () if smoke_only else (("A", "B"), ("B", "C"), ("C", "D"))
+    for previous, name in stages:
         output = work / ("compiler-" + name + suffix)
         code, out, err, seconds = run(report, "compiler-" + name, [paths[previous]], stdin=("%s\n%s\n" % (profile["compiler"], output)).encode())
         ok = code == 0 and out == profile["tag"] + ": ok\n" and output.is_file()
         if not report.check("compiler-stage-" + name, "PASS" if ok else "FAIL", "native", "" if ok else "exit %s: %s" % (code, brief(err or out)),
                             seconds=round(seconds, 1), built_by=previous):
-            return finish(report)
+            return None
         os.chmod(output, 0o755)
         paths[name] = output
         report.hashes["compiler-" + name] = sha256(output)
-    same = report.hashes["compiler-B"] == report.hashes["compiler-C"] == report.hashes["compiler-D"]
-    report.check("compiler-fixed-point", "PASS" if same else "FAIL", "native", "" if same else "B, C and D differ")
-    if not same:
-        return finish(report)
+    if not smoke_only:
+        same = report.hashes["compiler-B"] == report.hashes["compiler-C"] == report.hashes["compiler-D"]
+        if not report.check("compiler-fixed-point", "PASS" if same else "FAIL", "native",
+                            "" if same else "B, C and D differ"):
+            return None
+    compiler_stage = "A" if smoke_only else "B"
     # CLI: compiler B builds selfhost/cli (CLI A); then the CLI builds itself A -> B -> C -> D
     cli_a = work / ("mio-A" + suffix)
     if target in ("linux-arm64", "windows-arm64"):
@@ -1617,32 +1798,95 @@ def linux(args, target="linux-amd64"):
         shutil.copytree(ROOT / "bunko", source / "bunko")
         (source / "selfhost/resources/bunko_data.mio").write_bytes(EMPTY.encode("utf-8"))
         core_bootstrap = work / ("mio-bootstrap-core" + suffix)
-        code, out, err, seconds = run(report, "cli-core-bootstrap", [paths["B"]],
+        code, out, err, seconds = run(report, "cli-core-bootstrap", [paths[compiler_stage]],
                                       stdin=("selfhost/cli\n%s\n" % core_bootstrap).encode(), cwd=source)
         ok = code == 0 and out == profile["tag"] + ": ok\n" and core_bootstrap.is_file()
         if not report.check("cli-core-bootstrap", "PASS" if ok else "FAIL", "native",
-                            "" if ok else "exit %s: %s" % (code, brief(err or out)), built_by="compiler-B"):
-            return finish(report)
+                            "" if ok else "exit %s: %s" % (code, brief(err or out)), built_by="compiler-" + compiler_stage):
+            return None
         os.chmod(core_bootstrap, 0o755)
         report.hashes["cli-core-bootstrap"] = sha256(core_bootstrap)
         ok, reason, seconds = cli_build(report, "cli-A", core_bootstrap, "selfhost/cli", target, cli_a)
         built_by = "native-core-bootstrap"
     else:
-        code, out, err, seconds = run(report, "cli-A", [paths["B"]], stdin=("selfhost/cli\n%s\n" % cli_a).encode())
+        code, out, err, seconds = run(report, "cli-A", [paths[compiler_stage]], stdin=("selfhost/cli\n%s\n" % cli_a).encode())
         ok = code == 0 and out == profile["tag"] + ": ok\n" and cli_a.is_file()
         reason = "exit %s: %s" % (code, brief(err or out))
-        built_by = "compiler-B"
+        built_by = "compiler-" + compiler_stage
     if not report.check("cli-stage-A", "PASS" if ok else "FAIL", "native", "" if ok else reason, built_by=built_by):
-        return finish(report)
+        return None
     os.chmod(cli_a, 0o755)
     report.hashes["cli-A"] = sha256(cli_a)
-    cli = cli_chain(report, cli_a, target, work, checks=True)
-    if cli is None:
+    return cli_a if smoke_only else cli_chain(report, cli_a, target, work, checks=True)
+
+
+def resume_primary(report, work):
+    data = json.loads((report.output / "bootstrap-report.json").read_text())
+    observed = report.data
+    if (data["target"] != report.target or data["suite"] != observed["suite"]
+            or data["source_sha"] != observed["source_sha"] or not observed["source_sha"]
+            or data["run"]["id"] != observed["run"]["id"]
+            or data.get("profile") != "bootstrap" or data["status"] != "PASS"
+            or data["failed_required"] or any(row["required"] and row["status"] != "PASS" for row in data["checks"])):
+        raise ValueError("checkpoint is not a passing bootstrap from this source and run")
+    for name in ("A", "B", "C", "D"):
+        for path, key in ((work / ("mio-" + name), "cli-" + name),
+                          (work / ("compiler-" + name), "compiler-" + name)):
+            if sha256(path) != data["hashes"][key]:
+                raise ValueError("checkpoint hash mismatch: " + path.name)
+            path.chmod(0o755)
+    report.checks.extend(item for item in data["checks"] if item["name"] != "runner-os-arch")
+    report.hashes.update(data["hashes"])
+    report.data["bootstrap_run"] = data["run"]
+    report.check("bootstrap-evidence", "PASS", "host", "verified source, run and compiler hashes")
+    return work / "mio-B"
+
+
+def linux(args, target="linux-amd64"):
+    report = Report(target, args.output)
+    report.run_examples = args.run_examples
+    if not verify_host(report):
         return finish(report)
+    work = report.output / "work"
+    work.mkdir(exist_ok=True)
+    refvm = Path(args.refvm).resolve()
+    report.data["profile"] = args.profile
+    if getattr(args, "stage_a", ""):
+        cli, done = start_from_stage_a(report, target, work, args.stage_a, args.expect_sha256, args.profile == "smoke")
+        if done is not None:
+            return done
+        if cli is None:
+            return finish(report)
+        check_cross_equals_native(report)
+    elif args.resume_primary:
+        try:
+            cli = resume_primary(report, work)
+        except (OSError, ValueError, KeyError) as error:
+            report.check("bootstrap-evidence", "FAIL", "host", str(error))
+            return finish(report)
+    else:
+        cli = build_linux_cli(report, refvm, work, target, args.profile == "smoke")
+        if cli is None:
+            return finish(report)
+        if args.profile == "smoke":
+            return secondary_smoke(report, cli, target, work)
+    if args.prepare_primary:
+        report.data["profile"] = "bootstrap"
+        if args.cross_targets:
+            cross_stage_a(report, cli, work, args.cross_targets)
+        report.save()
+        shutil.copyfile(report.output / "report.json", report.output / "bootstrap-report.json")
+        return 0 if report.data["status"] == "PASS" else 1
     core = core_chain(report, cli, target, work, checks=True)
     if core is None:
         return finish(report)
     embedded_checks(report, cli, core, target, work)
+    if args.profile == "package":
+        report.check("comprehensive-native-suite", "NOT_RUN", "native",
+                     "package profile preserves fixed-point and embedded Bunko evidence; native runtime tests are in Native / required",
+                     required=False)
+        cross_stage_a(report, cli, work)
+        return finish(report)
     if target == "linux-amd64":
         linux_ffi_embedded(report, cli, core, work)
         for suite in ("header", "geometry", "reader", "records", "classes", "class-bounds", "producer", "class-checks", "checks", "inspect", "inspect-v2", "listing-v2", "options"):
@@ -1683,11 +1927,20 @@ def linux(args, target="linux-amd64"):
     report.check("linux-thread-witness", "PASS" if code == 0 and executed else "FAIL", "native",
                  "" if code == 0 and executed else "exit %s: %s" % (code, brief(err or out)), seconds=round(seconds, 1),
                  note="OS threads only (not managed by the collector): 4 clone threads, futex join, per-thread TLS, exact contended counter, release/acquire, 20 runs")
+    if not args.resume_primary:
+        cross_stage_a(report, cli, work)
+    return finish(report, cli)
+
+
+CROSS_TARGETS = ("darwin-arm64", "windows-amd64", "darwin-amd64", "linux-arm64", "windows-arm64")
+
+
+def cross_stage_a(report, cli, work, targets=CROSS_TARGETS):
     # Stage A of the other targets, cross-built by two native generations that must agree
     seeds = report.output / "stage-a"
     seeds.mkdir(exist_ok=True)
     manifest = {}
-    for target in ("darwin-arm64", "windows-amd64"):
+    for target in targets:
         name = "mio-%s%s" % (target, EXE.get(target, ""))
         first, second = seeds / name, work / ("again-" + name)
         ok1, reason1, _ = cli_build(report, "cross-" + target, cli, "selfhost/cli", target, first)
@@ -1698,34 +1951,28 @@ def linux(args, target="linux-amd64"):
             manifest[target] = dict(file=name, sha256=sha256(first), built_by="linux-amd64 cli-B", source_sha=report.data["source_sha"])
             report.hashes["stage-a-" + target] = manifest[target]["sha256"]
     (seeds / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    windows_echo = work / "cross-tcp-echo-server.exe"
-    ok, reason, seconds = cli_build(report, "windows-tcp-cross-build", cli, ECHO_SERVER, "windows-amd64", windows_echo)
-    report.check("windows-tcp-cross-build", "PASS" if ok else "FAIL", "cross-build", "" if ok else reason,
-                 seconds=round(seconds, 1))
-    if ok:
-        windows_tcp_pe(report, windows_echo, "windows-tcp-cross-pe")
-    else:
-        report.check("windows-tcp-cross-pe", "NOT_RUN", "pe-static", "cross build failed")
+    if "windows-amd64" in targets:
+        windows_echo = work / "cross-tcp-echo-server.exe"
+        ok, reason, seconds = cli_build(report, "windows-tcp-cross-build", cli, ECHO_SERVER, "windows-amd64", windows_echo)
+        report.check("windows-tcp-cross-build", "PASS" if ok else "FAIL", "cross-build", "" if ok else reason,
+                     seconds=round(seconds, 1))
+        if ok:
+            windows_tcp_pe(report, windows_echo, "windows-tcp-cross-pe")
+        else:
+            report.check("windows-tcp-cross-pe", "NOT_RUN", "pe-static", "cross build failed")
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
-            if not report.data["failed_required"] and len(manifest) == 2:
+            if not report.data["failed_required"] and set(manifest) == set(targets):
                 stream.write("stage_a_ready=true\n")
             for target, item in manifest.items():
                 stream.write("%s=%s\n" % (target.replace("-", "_"), item["sha256"]))
-    return finish(report, cli)
 
 
 # ---------------------------------------------------------------------------------------------------- darwin / windows
 
-def follower(args, target):
-    report = Report(target, args.output)
-    report.run_examples = args.run_examples
-    if not verify_host(report):
-        return finish(report)
-    work = report.output / "work"
-    work.mkdir(exist_ok=True)
-    stage_a = Path(args.stage_a).resolve()
-    expected = args.expect_sha256
+def start_from_stage_a(report, target, work, stage_a_arg, expected, smoke_only):
+    """Verify a Linux cross-built Stage A CLI and run B->C->D fixed points on the target host."""
+    stage_a = Path(stage_a_arg).resolve()
     manifest_sha = ""
     try:
         manifest_sha = json.loads((stage_a.parent / "manifest.json").read_text())[target]["sha256"]
@@ -1736,22 +1983,47 @@ def follower(args, target):
     if not report.check("stage-a-sha256", "PASS" if ok else "FAIL", "host",
                         "" if ok else "downloaded %s, job output %s, manifest %s" % (actual or "missing", expected, manifest_sha or "missing"),
                         sha256=actual, provenance="cross-built by the native linux-amd64 CLI of this run (go-hosted root)"):
-        return finish(report)
+        return None, finish(report)
     report.hashes["cli-A"] = actual
     first = work / stage_a.name
     shutil.copyfile(stage_a, first)
     if not is_windows(target):
         os.chmod(first, 0o755)
+    if smoke_only:
+        return None, secondary_smoke(report, first, target, work)
     # A quick signal that Stage A works on this host before the long self-builds.
     smoke(report, first, target, work / "smoke-A", label_prefix="stage-a-")
-    cli = cli_chain(report, first, target, work, checks=True)
+    return cli_chain(report, first, target, work, checks=True), None
+
+
+def check_cross_equals_native(report):
+    """Require the Linux cross-built Stage A (A) to be byte-identical to this host's native build (B)."""
+    same = report.hashes["cli-A"] == report.hashes["cli-B"]
+    report.check("cross-equals-native", "PASS" if same else "FAIL", "native",
+                 "" if same else "the Linux cross build (A) differs from this host's native build (B)")
+
+
+def follower(args, target):
+    report = Report(target, args.output)
+    report.data["profile"] = args.profile
+    report.run_examples = args.run_examples
+    if not verify_host(report):
+        return finish(report)
+    work = report.output / "work"
+    work.mkdir(exist_ok=True)
+    cli, done = start_from_stage_a(report, target, work, args.stage_a, args.expect_sha256, args.profile == "smoke")
+    if done is not None:
+        return done
     if cli is not None:
         core = core_chain(report, cli, target, work, checks=True)
         if core is not None:
             embedded_checks(report, cli, core, target, work)
-        same = report.hashes["cli-A"] == report.hashes["cli-B"]
-        report.check("cross-equals-native", "PASS" if same else "FAIL", "native",
-                     "" if same else "the Linux cross build (A) differs from this host's native build (B)")
+        check_cross_equals_native(report)
+        if args.profile == "package":
+            report.check("comprehensive-native-suite", "NOT_RUN", "native",
+                         "package profile preserves fixed-point and embedded Bunko evidence; native runtime tests are in Native / required",
+                         required=False)
+            return finish(report)
         smoke(report, cli, target, work)
         if target == "darwin-arm64":
             for suite in ("core", "publication", "writer", "seal", "handoff", "gc", "threads", "header", "geometry", "reader", "records", "classes", "class-bounds", "producer", "class-checks", "checks", "inspect", "inspect-v2", "listing-v2", "build", "options"):
@@ -1941,6 +2213,7 @@ def summary(args):
             continue
         if data.get("suite") == "native-platforms":
             found[data.get("target")] = path
+    expected_profiles = dict(item.split("=", 1) for item in getattr(args, "expect_profile", ()))
     for target in (args.targets.split(",") if args.targets else ("linux-amd64", "darwin-arm64", "windows-amd64")):
         path = found.get(target)
         if path is None:
@@ -1956,12 +2229,15 @@ def summary(args):
                                    % (data.get("source_sha"), expected_source))
         if expected_run and data.get("run", {}).get("id") != expected_run:
             evidence_errors.append("report does not belong to workflow run %s" % expected_run)
+        expected_profile = expected_profiles.get(target)
+        if expected_profile and data.get("profile", "full") != expected_profile:
+            evidence_errors.append("report profile %r does not match %r" % (data.get("profile"), expected_profile))
         if not any(item["required"] for item in data["checks"]):
             evidence_errors.append("report contains no required checks")
         if evidence_errors:
             data["checks"].append(dict(name="report-evidence", status="FAIL", engine="host",
                                        required=True, reason=". ".join(evidence_errors)))
-        if args.run_examples:
+        if (args.run_examples or target in getattr(args, "expect_examples", ())) and expected_profile not in ("smoke", "package"):
             checks = {item["name"]: item for item in data["checks"]}
             excluded = examples_native.exclusions(target)
             names = {"inventory", examples_native.PE_EXECUTION} | examples_native.PROGRAMS.keys() | examples_native.TESTS.keys()
@@ -1996,6 +2272,8 @@ def summary(args):
         "linux-arm64": "NATIVE_LINUX_ARM64_JOB_RESULT",
         "darwin-amd64": "NATIVE_DARWIN_AMD64_JOB_RESULT",
         "windows-arm64": "NATIVE_WINDOWS_ARM64_JOB_RESULT",
+        "bootstrap": "NATIVE_BOOTSTRAP_JOB_RESULT",
+        "linux-compat": "NATIVE_LINUX_COMPAT_JOB_RESULT",
     }
     jobs = {name: os.environ[variable] for name, variable in job_variables.items() if variable in os.environ}
     if any(result != "success" for result in jobs.values()):
@@ -2005,6 +2283,9 @@ def summary(args):
             "NOT_RUN. Native execution, builds and static PE checks are recorded separately.", "",
             "| target | required gate | required checks | optional checks | seed |", "|---|---|---|---|---|", *rows, "",
             "| target | verification engine | recorded outcomes |", "|---|---|---|", *engine_rows, ""]
+    if expected_profiles:
+        text.extend(["Coverage requested: " + ", ".join(
+            f"{target} ({profile})" for target, profile in expected_profiles.items()), ""])
     text.extend(f"- Native {name} job: {result}" for name, result in jobs.items() if result != "success")
     for target, data in combined.items():
         for item in data.get("checks", []):
@@ -2028,15 +2309,31 @@ def main():
         p = sub.add_parser(name)
         p.add_argument("--refvm", required=True)
         p.add_argument("--output", required=True)
+        p.add_argument("--profile", choices=("full", "package") if name == "linux" else ("full", "smoke"),
+                       default="full")
+        if name == "linux":
+            phase = p.add_mutually_exclusive_group()
+            phase.add_argument("--prepare-primary", action="store_true")
+            phase.add_argument("--resume-primary", action="store_true")
+            p.add_argument("--cross-targets", default=",".join(CROSS_TARGETS),
+                           help="comma-separated Stage A follower targets for --prepare-primary; empty disables cross builds")
+        else:
+            p.set_defaults(prepare_primary=False, resume_primary=False)
+            p.add_argument("--stage-a", default="", help="optional cross-built Stage A CLI from Linux bootstrap")
+            p.add_argument("--expect-sha256", default="", help="expected SHA-256 of --stage-a")
     for name in ("darwin", "windows"):
         p = sub.add_parser(name)
         p.add_argument("--stage-a", required=True)
         p.add_argument("--expect-sha256", required=True)
         p.add_argument("--output", required=True)
+        p.add_argument("--profile", choices=("full", "package") if name == "darwin" else ("full", "package", "smoke"),
+                       default="full")
     p = sub.add_parser("summary")
     p.add_argument("--reports", required=True)
     p.add_argument("--output", required=True)
     p.add_argument("--targets", default="", help="comma-separated targets that must all have a report (default: the three release targets)")
+    p.add_argument("--expect-examples", action="append", default=[], choices=TARGETS.values())
+    p.add_argument("--expect-profile", action="append", default=[], metavar="TARGET=PROFILE")
     p = sub.add_parser("select-reports")
     p.add_argument("--reports", required=True)
     p.add_argument("--output", required=True)
@@ -2044,14 +2341,18 @@ def main():
     for command in sub.choices.values():
         command.add_argument("--run-examples", action="store_true")
     args = parser.parse_args()
+    if getattr(args, "profile", "full") != "full" and (
+            args.run_examples or getattr(args, "prepare_primary", False) or getattr(args, "resume_primary", False)):
+        parser.error("examples and primary bootstrap phases require the full profile")
     if args.command == "linux":
+        args.cross_targets = args.cross_targets.split(",") if args.cross_targets else []
+        if set(args.cross_targets) - set(CROSS_TARGETS):
+            parser.error("--cross-targets must name supported primary followers")
         return linux(args)
-    if args.command == "linux-arm64":
-        return linux(args, "linux-arm64")
-    if args.command == "darwin-amd64":
-        return linux(args, "darwin-amd64")
-    if args.command == "windows-arm64":
-        return linux(args, "windows-arm64")
+    if args.command in ("linux-arm64", "darwin-amd64", "windows-arm64"):
+        if bool(args.stage_a) != bool(args.expect_sha256):
+            parser.error("--stage-a and --expect-sha256 must be provided together")
+        return linux(args, TARGETS[args.command])
     if args.command == "summary":
         return summary(args)
     if args.command == "select-reports":

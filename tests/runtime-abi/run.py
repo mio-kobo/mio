@@ -18,12 +18,14 @@ build, execution and output comparison. Compile-error fixtures compare diagnosti
 Python only builds paths, starts processes and compares bytes; it generates no code.
 """
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
 import platform
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -79,6 +81,127 @@ def rejection_error(code, stderr, expected):
     return "" if actual == expected else "expected %s, got %s" % (expected, actual)
 
 
+def resolve_jobs():
+    default = max(1, min(os.cpu_count() or 1, 3))
+    raw = os.environ.get("MIO_RUNTIME_ABI_JOBS", "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        sys.exit("invalid MIO_RUNTIME_ABI_JOBS: %r" % raw)
+    if value < 1:
+        sys.exit("MIO_RUNTIME_ABI_JOBS must be >= 1, got %d" % value)
+    return value
+
+
+def run_case(task):
+    name = task["name"]
+    source = Path(task["source"])
+    output = Path(task["output"])
+    work_root = Path(task["work_root"])
+    mio = Path(task["mio"])
+    target = task["target"]
+    suite = task["suite"]
+    modes = task["modes"]
+    suffix = task["suffix"]
+    execute = task["execute"]
+    host = task["host"]
+    reference = task["reference"]
+    timeout = task["timeout"]
+    env = dict(os.environ, MIO_BUNKO=str(ROOT / "bunko"))
+    items = []
+
+    def add(mode, engine, status, reason="", **extra):
+        item = dict(case=name, mode=mode, engine=engine, target=target, status=status, reason=reason)
+        item.update(extra)
+        items.append(item)
+
+    if source.parent.name == "compile-errors":
+        try:
+            expected_diagnostic = json.loads(source.with_suffix(".diagnostic").read_text())
+        except (OSError, ValueError) as error:
+            add("-", "contract", "FAIL", "missing or invalid diagnostic fixture: %s" % error)
+            return items
+        for mode in modes:
+            image = output / ("%s-%s%s" % (name, mode, suffix))
+            argv = [mio, "build", source.relative_to(ROOT), "--target=" + target, "--format=json", "-o", image]
+            if mode == "gc-stress":
+                argv.append("--gc-stress")
+            code, out, err, _, timed_out = run(argv, timeout, cwd=ROOT, env=env)
+            (output / ("%s-%s.build.log" % (name, mode))).write_bytes(out + err)
+            why = "build timed out" if timed_out else rejection_error(code, err, expected_diagnostic)
+            if why:
+                add(mode, "native", "FAIL", why)
+            elif not execute:
+                add(mode, "native", "NOT_RUN", "cross-build rejected with the expected diagnostic")
+            else:
+                add(mode, "native", "PASS")
+        if reference:
+            argv = [reference, ROOT / "bunko", "check", source]
+            code, out, err, _, timed_out = run(argv, timeout, cwd=ROOT, env=env)
+            (output / ("%s-reference.stderr" % name)).write_bytes(out + err)
+            why = "reference check timed out" if timed_out else rejection_error(code, err, expected_diagnostic)
+            add("check", "reference", "FAIL" if why else "PASS", why)
+        return items
+
+    expected_path = source.with_suffix(".expected")
+    expected = expected_path.read_bytes() if expected_path.exists() else None
+    # contract cases must succeed and end with "<name>: ok"; differential cases may end in a runtime error, whose
+    # exit class (0 or nonzero, from the reference VM) is in <name>.exit
+    exit_path = source.with_suffix(".exit")
+    want_success = suite == "contract" or (exit_path.exists() and exit_path.read_text().strip() == "0")
+    if expected is None or (suite == "contract" and not expected.endswith((name + ": ok\n").encode())) or \
+            (suite != "contract" and not exit_path.exists()):
+        add("-", "contract", "FAIL", "missing expected transcript / exit class (contract cases must end with '%s: ok')" % name)
+        return items
+
+    with tempfile.TemporaryDirectory(prefix=name + "-", dir=work_root) as case_tmp:
+        case_env = dict(os.environ, TMPDIR=case_tmp, TEMP=case_tmp, TMP=case_tmp)
+        for mode in modes:
+            if mode == "gc-stress" and name in STRESS_EXCLUDED.get(suite, ()):
+                add(mode, "native", "NOT_APPLICABLE", "excluded from gc-stress: quadratic under per-allocation collection")
+                continue
+            image = output / ("%s-%s%s" % (name, mode, suffix))
+            argv = [str(mio), "build", str(source.relative_to(ROOT)), "--target=" + target, "-o", str(image)]
+            if mode == "gc-stress":
+                argv.append("--gc-stress")
+            code, out, err, seconds, timed_out = run(argv, timeout, cwd=ROOT, env=env)
+            (output / ("%s-%s.build.log" % (name, mode))).write_bytes(out + err)
+            if timed_out or code != 0 or not image.exists():
+                add(mode, "native", "FAIL", "build failed (exit %s): %s" % (code, err.decode(errors="replace").strip()[:300]),
+                    build_seconds=round(seconds, 3))
+                continue
+            built = dict(image_sha256=sha256(image), build_seconds=round(seconds, 3))
+            if not execute:
+                add(mode, "native", "NOT_RUN", "built only: %s images cannot run on %s" % (target, host), **built)
+                continue
+            code, out, err, seconds, timed_out = run([str(image)], timeout, cwd=case_tmp, env=case_env)
+            (output / ("%s-%s.stdout" % (name, mode))).write_bytes(out)
+            (output / ("%s-%s.stderr" % (name, mode))).write_bytes(err)
+            built.update(run_seconds=round(seconds, 3), exit_code=code)
+            if timed_out:
+                add(mode, "native", "FAIL", "timed out after %ss" % timeout, **built)
+            elif (code == 0) != want_success:
+                add(mode, "native", "FAIL", "exit %s (expected %s): %s" % (code, "0" if want_success else "nonzero",
+                    err.decode(errors="replace").strip()[:300]), **built)
+            elif out != expected:
+                add(mode, "native", "FAIL", "stdout differs from %s" % expected_path.name, **built)
+            else:
+                add(mode, "native", "PASS", **built)
+        if reference:
+            code, out, err, seconds, timed_out = run([reference, str(ROOT / "bunko"), "run", str(source)], timeout, cwd=ROOT, env=env)
+            (output / ("%s-reference.stdout" % name)).write_bytes(out)
+            (output / ("%s-reference.stderr" % name)).write_bytes(err)
+            if timed_out or (code == 0) != want_success:
+                add("vm", "reference", "FAIL", "reference VM exit %s: %s" % (code, err.decode(errors="replace").strip()[:300]))
+            elif out != expected:
+                add("vm", "reference", "FAIL", "reference VM stdout differs from %s" % expected_path.name)
+            else:
+                add("vm", "reference", "PASS", run_seconds=round(seconds, 3))
+    return items
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mio", required=True, help="native Mio CLI that builds the cases")
@@ -92,6 +215,10 @@ def main():
     parser.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args()
 
+    modes = [m for m in args.modes.split(",") if m]
+    for mode in modes:
+        if mode not in ("normal", "gc-stress"):
+            sys.exit("unknown mode " + mode)
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     mio = Path(args.mio).resolve()
@@ -110,100 +237,26 @@ def main():
     execute = not args.build_only
     if execute and host != args.target:
         sys.exit("host %s cannot execute %s images; use --build-only" % (host, args.target))
-    env = dict(os.environ, MIO_BUNKO=str(ROOT / "bunko"))
     suffix = ".exe" if args.target in ("windows-amd64", "windows-arm64") else ""
+    jobs = resolve_jobs()
     results = []
 
-    def record(name, mode, engine, status, reason="", **extra):
-        item = dict(case=name, mode=mode, engine=engine, target=args.target, status=status, reason=reason)
-        item.update(extra)
-        results.append(item)
-        print("%-8s %-18s %-10s %-9s %s" % (status, name, mode, engine, reason), flush=True)
-
-    for name in names:
-        source = sources[name]
-        if source.parent.name == "compile-errors":
-            try:
-                expected_diagnostic = json.loads(source.with_suffix(".diagnostic").read_text())
-            except (OSError, ValueError) as error:
-                record(name, "-", "contract", "FAIL", "missing or invalid diagnostic fixture: %s" % error)
-                continue
-            for mode in args.modes.split(","):
-                image = output / ("%s-%s%s" % (name, mode, suffix))
-                argv = [mio, "build", source.relative_to(ROOT), "--target=" + args.target, "--format=json", "-o", image]
-                if mode == "gc-stress":
-                    argv.append("--gc-stress")
-                elif mode != "normal":
-                    sys.exit("unknown mode " + mode)
-                code, out, err, _, timed_out = run(argv, args.timeout, cwd=ROOT, env=env)
-                (output / ("%s-%s.build.log" % (name, mode))).write_bytes(out + err)
-                why = "build timed out" if timed_out else rejection_error(code, err, expected_diagnostic)
-                if why:
-                    record(name, mode, "native", "FAIL", why)
-                elif not execute:
-                    record(name, mode, "native", "NOT_RUN", "cross-build rejected with the expected diagnostic")
-                else:
-                    record(name, mode, "native", "PASS")
-            if args.reference:
-                argv = [args.reference, ROOT / "bunko", "check", source]
-                code, out, err, _, timed_out = run(argv, args.timeout, cwd=ROOT, env=env)
-                (output / ("%s-reference.stderr" % name)).write_bytes(out + err)
-                why = "reference check timed out" if timed_out else rejection_error(code, err, expected_diagnostic)
-                record(name, "check", "reference", "FAIL" if why else "PASS", why)
-            continue
-        expected_path = source.with_suffix(".expected")
-        expected = expected_path.read_bytes() if expected_path.exists() else None
-        # contract cases must succeed and end with "<name>: ok"; differential cases may end in a runtime error, whose
-        # exit class (0 or nonzero, from the reference VM) is in <name>.exit
-        exit_path = source.with_suffix(".exit")
-        want_success = args.suite == "contract" or (exit_path.exists() and exit_path.read_text().strip() == "0")
-        if expected is None or (args.suite == "contract" and not expected.endswith((name + ": ok\n").encode())) or \
-                (args.suite != "contract" and not exit_path.exists()):
-            record(name, "-", "contract", "FAIL", "missing expected transcript / exit class (contract cases must end with '%s: ok')" % name)
-            continue
-        for mode in args.modes.split(","):
-            if mode == "gc-stress" and name in STRESS_EXCLUDED.get(args.suite, ()):
-                record(name, mode, "native", "NOT_APPLICABLE", "excluded from gc-stress: quadratic under per-allocation collection")
-                continue
-            image = output / ("%s-%s%s" % (name, mode, suffix))
-            argv = [str(mio), "build", str(source.relative_to(ROOT)), "--target=" + args.target, "-o", str(image)]
-            if mode == "gc-stress":
-                argv.append("--gc-stress")
-            elif mode != "normal":
-                sys.exit("unknown mode " + mode)
-            code, out, err, seconds, timed_out = run(argv, args.timeout, cwd=ROOT, env=env)
-            (output / ("%s-%s.build.log" % (name, mode))).write_bytes(out + err)
-            if timed_out or code != 0 or not image.exists():
-                record(name, mode, "native", "FAIL", "build failed (exit %s): %s" % (code, err.decode(errors="replace").strip()[:300]),
-                       build_seconds=round(seconds, 3))
-                continue
-            built = dict(image_sha256=sha256(image), build_seconds=round(seconds, 3))
-            if not execute:
-                record(name, mode, "native", "NOT_RUN", "built only: %s images cannot run on %s" % (args.target, host), **built)
-                continue
-            code, out, err, seconds, timed_out = run([str(image)], args.timeout, cwd=output)
-            (output / ("%s-%s.stdout" % (name, mode))).write_bytes(out)
-            (output / ("%s-%s.stderr" % (name, mode))).write_bytes(err)
-            built.update(run_seconds=round(seconds, 3), exit_code=code)
-            if timed_out:
-                record(name, mode, "native", "FAIL", "timed out after %ss" % args.timeout, **built)
-            elif (code == 0) != want_success:
-                record(name, mode, "native", "FAIL", "exit %s (expected %s): %s" % (code, "0" if want_success else "nonzero",
-                       err.decode(errors="replace").strip()[:300]), **built)
-            elif out != expected:
-                record(name, mode, "native", "FAIL", "stdout differs from %s" % expected_path.name, **built)
-            else:
-                record(name, mode, "native", "PASS", **built)
-        if args.reference:
-            code, out, err, seconds, timed_out = run([args.reference, str(ROOT / "bunko"), "run", str(source)], args.timeout, cwd=ROOT, env=env)
-            (output / ("%s-reference.stdout" % name)).write_bytes(out)
-            (output / ("%s-reference.stderr" % name)).write_bytes(err)
-            if timed_out or (code == 0) != want_success:
-                record(name, "vm", "reference", "FAIL", "reference VM exit %s: %s" % (code, err.decode(errors="replace").strip()[:300]))
-            elif out != expected:
-                record(name, "vm", "reference", "FAIL", "reference VM stdout differs from %s" % expected_path.name)
-            else:
-                record(name, "vm", "reference", "PASS", run_seconds=round(seconds, 3))
+    with tempfile.TemporaryDirectory(prefix="runtime-abi-work-") as work_root:
+        tasks = [
+            dict(name=name, source=str(sources[name]), output=str(output), work_root=work_root,
+                 mio=str(mio), target=args.target, suite=args.suite, modes=modes, suffix=suffix,
+                 execute=execute, host=host, reference=args.reference, timeout=args.timeout)
+            for name in names
+        ]
+        if jobs == 1 or len(tasks) <= 1:
+            case_batches = [run_case(task) for task in tasks]
+        else:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=min(jobs, len(tasks))) as pool:
+                case_batches = list(pool.map(run_case, tasks))
+        for batch in case_batches:
+            for item in batch:
+                results.append(item)
+                print("%-8s %-18s %-10s %-9s %s" % (item["status"], item["case"], item["mode"], item["engine"], item["reason"]), flush=True)
 
     summary = {}
     for item in results:
