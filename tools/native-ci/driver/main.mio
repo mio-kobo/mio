@@ -95,7 +95,7 @@ waza install_image(archive: []uint8, prefix: string, expected: string) -> unit {
  new_directory(prefix);at=0;aida(at<len(unpacked.files)){kaku file=unpacked.files[at];kaku target=path.join(prefix,file.name);require(!fs.exists(target),"refuse to overwrite installation");write_file(target,file.data);require(os.chmod(target,file.mode)==0,"installed file permissions");at=at+1;}
  child(path.join(prefix,"mio"),[path.join(prefix,"mio"),"version"],"installed-version");
 }
-waza metadata(root: string, seed_hash: string, image_hash: string, archive_hash: string, core_hash: string, component_hash: string, revision: string, version: string, resource_hash: string) -> string {kaku out=string.new_builder();string.write_string(out,"{\n  \"schema_version\": 1,\n  \"status\": \"NATIVE_CANDIDATE\",\n  \"artifact_version\": ");string.write_string(out,json.quote(string.concat(version,"-dev")));string.write_string(out,",\n  \"platform\": \"darwin-arm64\",\n  \"source_date_epoch\": 0,\n  \"managed_capacity\": 1073741824,\n  \"implementation\": \"Mio Native AOT\",\n  \"signature\": \"Mio local ad-hoc\",\n  \"publication\": \"NOT_RUN\",\n  \"hosted_ci\": \"NOT_RUN\",\n  \"legacy_M19_race\": \"historical state preserved; no waiver\",\n  \"bootstrap_generations_executed_in_this_ci_run\": 5,\n  \"candidate_b_c_d_fixed_point\": true,\n  \"resource_sha256\": ");string.write_string(out,json.quote(resource_hash));string.write_string(out,",\n  \"core_manifest_sha256\": ");string.write_string(out,json.quote(core_hash));string.write_string(out,",\n  \"ci_component_manifest_sha256\": ");string.write_string(out,json.quote(component_hash));string.write_string(out,",\n  \"trusted_seed_sha256\": ");string.write_string(out,json.quote(seed_hash));string.write_string(out,",\n  \"candidate_sha256\": ");string.write_string(out,json.quote(image_hash));string.write_string(out,",\n  \"archive_sha256\": ");string.write_string(out,json.quote(archive_hash));string.write_string(out,",\n  \"source_revision\": ");string.write_string(out,json.quote(revision));string.write_string(out,",\n  \"source_root\": ");string.write_string(out,json.quote(root));string.write_string(out,"\n}\n");kaesu string.builder_string(out);}
+waza metadata(root: string, seed_hash: string, image_hash: string, archive_hash: string, core_hash: string, component_hash: string, revision: string, version: string, resource_hash: string) -> string {kaku out=string.new_builder();string.write_string(out,"{\n  \"schema_version\": 1,\n  \"status\": \"NATIVE_CANDIDATE\",\n  \"artifact_version\": ");string.write_string(out,json.quote(string.concat(version,"-dev")));string.write_string(out,",\n  \"platform\": \"darwin-arm64\",\n  \"source_date_epoch\": 0,\n  \"managed_capacity\": 1073741824,\n  \"implementation\": \"Mio Native AOT\",\n  \"signature\": \"Mio local ad-hoc\",\n  \"publication\": \"NOT_RUN\",\n  \"hosted_ci\": \"NOT_RUN\",\n  \"legacy_M19_race\": \"historical state preserved; no waiver\",\n  \"bootstrap_generations_executed_in_this_ci_run\": 4,\n  \"candidate_b_c_d_fixed_point\": true,\n  \"resource_sha256\": ");string.write_string(out,json.quote(resource_hash));string.write_string(out,",\n  \"core_manifest_sha256\": ");string.write_string(out,json.quote(core_hash));string.write_string(out,",\n  \"ci_component_manifest_sha256\": ");string.write_string(out,json.quote(component_hash));string.write_string(out,",\n  \"trusted_seed_sha256\": ");string.write_string(out,json.quote(seed_hash));string.write_string(out,",\n  \"candidate_sha256\": ");string.write_string(out,json.quote(image_hash));string.write_string(out,",\n  \"archive_sha256\": ");string.write_string(out,json.quote(archive_hash));string.write_string(out,",\n  \"source_revision\": ");string.write_string(out,json.quote(revision));string.write_string(out,",\n  \"source_root\": ");string.write_string(out,json.quote(root));string.write_string(out,"\n}\n");kaesu string.builder_string(out);}
 waza standard_library_tests(mio: string, bunko: string) -> unit {
     kaku packages = tester.discover("bunko/kiso/...");
     require(packages.error == "", packages.error);
@@ -149,26 +149,25 @@ waza ci(root: string, seed: string, output: string, revision: string) -> unit {
     progress("source-manifest", "PASS");
 
     kaku bunko = path.join(root, "bunko");
-    kaku stage = path.join(output, "bootstrap-stage");
-    child(seed, [seed, "build", path.join(root, "selfhost/bootstrap-stage"), "--bunko-root", bunko, "-o", stage],
-          "native-bootstrap-stage");
-    kaku compiler = path.join(output, "mio-A");
-    child(stage, [stage, compiler, full, bunko], "native-source-rebuild-A");
-    kaku stages = ["B", "C", "D"];
-    kaku entry = path.join(full, "selfhost/cli");
-    kaku mio = path.join(output, "mio");
+    kaku compiler = seed;
+    kaku stage_source = path.join(root, "selfhost/bootstrap-stage");
+    kaku stages = ["A", "B", "C", "D"];
+    kaku mio = path.join(output, "mio-B");
     kaku image: []uint8 = [];
     kaku at = 0;
     aida (at < len(stages)) {
+        // The stage entry passes an explicit project root to the frontend.
+        // A CLI build from the release checkout would resolve selfhost imports there.
+        kaku stage = path.join(output, string.concat("bootstrap-stage-", stages[at]));
+        child(compiler, [compiler, "build", stage_source, "--bunko-root", bunko, "-o", stage],
+              string.concat("native-bootstrap-stage-", stages[at]));
         kaku candidate = path.join(output, string.concat("mio-", stages[at]));
-        child(compiler, [compiler, "build", entry, "--bunko-root", bunko, "-o", candidate],
-              string.concat("native-source-rebuild-", stages[at]));
-        moshi (at == 0) {
-            mio = candidate;
+        child(stage, [stage, candidate, full, bunko], string.concat("native-source-rebuild-", stages[at]));
+        moshi (at == 1) {
             image = read_file(mio);
             verify_no_foreign_runtime(image);
         }
-        sore {
+        moshi (at > 1) {
             require(bytes.equal(read_file(candidate), image), "complete Full rebuild differs from stage B");
         }
         compiler = candidate;
