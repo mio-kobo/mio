@@ -1,0 +1,37 @@
+name: Verify the Setup Mio action
+description: Check exact version installation, cache reuse and invalid-version rejection.
+inputs:
+  distribution:
+    description: Distribution to install and verify
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: setup
+      uses: ./.github/actions/setup-mio
+      with:
+        version: 2.1.2
+        distribution: ${{ inputs.distribution }}
+    - name: Installed binary is the requested version
+      shell: bash
+      run: |
+        mio version | tee version.txt
+        grep -q '2.1.2' version.txt
+        test "${{ steps.setup.outputs.version }}" = 2.1.2
+    - name: Second install hits the tool cache
+      id: again
+      uses: ./.github/actions/setup-mio
+      with:
+        version: 2.1.2
+        distribution: ${{ inputs.distribution }}
+    - shell: bash
+      run: test "${{ steps.again.outputs.cache-hit }}" = true
+    - name: Non-exact versions are rejected
+      id: bad
+      continue-on-error: true
+      uses: ./.github/actions/setup-mio
+      with:
+        version: latest
+    - name: Rejection was a failure
+      shell: bash
+      run: test "${{ steps.bad.outcome }}" = failure

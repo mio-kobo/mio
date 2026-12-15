@@ -7,6 +7,9 @@ checks in CI before any native artifact is accepted.
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+import sys
+import os
+import subprocess
 
 import yaml
 
@@ -37,13 +40,42 @@ def triggers(document):
 
 class WorkflowYamlTests(unittest.TestCase):
     def test_distribution_native_summary_receives_all_native_job_results(self):
-        summary = load('distribution-pr.yml')['jobs']['summary']
+        summary = load('distribution-candidates.yml')['jobs']['summary']
         step = next(step for step in summary['steps'] if 'native_platforms.py summary' in step.get('run', ''))
         self.assertEqual(step.get('env'), {
             'NATIVE_LINUX_JOB_RESULT': '${{ needs.linux.result }}',
             'NATIVE_DARWIN_ARM64_JOB_RESULT': '${{ needs.follower-darwin-arm64.result }}',
             'NATIVE_WINDOWS_AMD64_JOB_RESULT': '${{ needs.follower-windows-amd64.result }}',
+            'DISTRIBUTION_KIND': '${{ needs.scope.outputs.kind }}',
+            'SPLIT_APPLE': '${{ inputs.split_apple || false }}',
+            'QUALIFY_LINUX_ARM64': '${{ needs.qualify-linux-arm64.result }}',
+            'QUALIFY_DARWIN_AMD64': '${{ needs.qualify-darwin-amd64.result }}',
+            'QUALIFY_WINDOWS_ARM64': '${{ needs.qualify-windows-arm64.result }}',
         })
+
+    def test_secondary_chains_have_scoped_full_and_release_routes(self):
+        native = load('native-platforms.yml')['jobs']
+        full = load('ci-full.yml')
+        release = load('distribution-candidates.yml')['jobs']
+        self.assertIn('schedule', triggers(full))
+        self.assertNotIn('pull_request', triggers(full))
+        self.assertEqual(triggers(full)['schedule'], [{'cron': '19 19 * * 0'}])
+        self.assertEqual(full['jobs']['native']['if'], "github.event_name != 'merge_group'")
+        self.assertEqual(triggers(load('native.yml'))['workflow_dispatch']['inputs']['comprehensive']['type'], 'boolean')
+        self.assertTrue(full['jobs']['native']['with']['comprehensive'])
+        self.assertEqual(native['linux']['needs'], ['scope', 'bootstrap'])
+        self.assertEqual(native['follower']['needs'], ['scope', 'bootstrap'])
+        for target in ('linux-arm64', 'darwin-amd64', 'windows-arm64'):
+            with self.subTest(target=target):
+                secondary = native[target]
+                qualifier = release['qualify-' + target]
+                self.assertEqual(secondary['uses'], qualifier['uses'])
+                self.assertNotIn('smoke', secondary['with'])
+                self.assertIn(target, secondary['if'])
+                self.assertNotIn('smoke', qualifier['with'])
+                self.assertTrue(qualifier['with']['run_examples'])
+                self.assertIn('qualify-' + target, release['summary']['needs'])
+        self.assertIn('summary', release['required']['needs'])
 
     def test_every_workflow_is_valid_yaml_with_triggers_and_jobs(self):
         paths = sorted(WORKFLOWS.glob('*.yml'))
@@ -71,6 +103,105 @@ class WorkflowYamlTests(unittest.TestCase):
                 self.assertNotIn('pull_request_target', path.read_text(encoding='utf-8'))
 
 
+class MacOSQuotaTests(unittest.TestCase):
+    def test_consolidated_pr_macos_routes_and_runner_count(self):
+        sys.path.insert(0, str(ROOT / 'scripts/ci'))
+        try:
+            from path_scope import route
+        finally:
+            sys.path.pop(0)
+
+        quick = load('ci-pr.yml')['jobs']
+        apple = quick['apple']
+        self.assertEqual(apple['runs-on'], 'macos-15')
+        self.assertEqual(apple['env']['MIO_CI_JOBS'], '3')
+        self.assertEqual(apple['needs'], ['infrastructure', 'reference', 'native-platforms', 'distribution'])
+        self.assertIn("needs.reference.result == 'success'", apple['if'])
+        self.assertIn("needs.reference.result == 'skipped'", apple['if'])
+        self.assertEqual({step['id'] for step in apple['steps'] if 'id' in step},
+                         {'quality', 'supplementary', 'seed-native', 'fixtures', 'platform-native', 'packaging'})
+        self.assertEqual({job['name'] for job in quick.values() if job.get('name') in {
+            'Mio CI / required', 'Native / required', 'required', 'Mach-O C fixtures (C host)'}},
+            {'Mio CI / required', 'Native / required', 'required', 'Mach-O C fixtures (C host)'})
+        self.assertEqual(load('web.yml')['jobs']['gate']['name'], 'Web / linux-amd64 + Chromium')
+
+        for workflow in ('ci-full.yml', 'native.yml', 'distribution-pr.yml', 'native-ffi-fixtures.yml'):
+            self.assertNotIn('pull_request', triggers(load(workflow)))
+            self.assertIn('merge_group', triggers(load(workflow)))
+        for name in ('ci-pr.yml', 'web.yml', 'setup-mio-action.yml'):
+            self.assertIn('pull_request', triggers(load(name)))
+            self.assertIn('cancel-in-progress', load(name)['concurrency'])
+        setup = load('setup-mio-action.yml')['jobs']['setup']['strategy']['matrix']['os']
+        self.assertIn("""github.event_name == 'pull_request' && '["ubuntu-24.04","windows-2025"]'""", setup)
+
+        native = load('native-platforms.yml')['jobs']
+        distro = load('distribution-candidates.yml')['jobs']
+        self.assertTrue(quick['native-platforms']['with']['split_apple'])
+        self.assertTrue(quick['distribution']['with']['split_apple'])
+        self.assertIn('windows_followers', native['follower']['strategy']['matrix'])
+        for job in ('candidate-darwin', 'follower-darwin-arm64'):
+            self.assertIn('!inputs.split_apple', distro[job]['if'])
+        self.assertIn("github.event_name == 'workflow_dispatch'", distro['trusted-seed']['if'])
+        for name in ('ci-pr.yml', 'native-platforms.yml', 'distribution-candidates.yml'):
+            for job in load(name)['jobs'].values():
+                self.assertNotIn('write', job.get('permissions', {}).values())
+        intel = load('native-darwin-amd64.yml')['jobs']
+        self.assertEqual([job['runs-on'] for job in intel.values()], ['macos-15-intel'])
+
+        cases = (
+            ('docs/testing.md', [], (0, 0)),
+            ('selfhost/pipeline/dylib.mio', ['darwin-arm64'], (1, 0)),
+            ('selfhost/pipeline/shared_linux.mio', ['linux-amd64'], (0, 0)),
+            ('bunko/kiso/aot/lowerwin/lowerwin.mio', ['windows-amd64'], (0, 0)),
+            ('bunko/kiso/aot/lowerlinux/darwinabi.mio', ['darwin-amd64'], (0, 1)),
+            ('selfhost/cli/main.mio', ['darwin-arm64', 'linux-amd64'], (1, 0)),
+        )
+        for path, expected_targets, expected_runners in cases:
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file())
+                plan = route([path])
+                self.assertEqual(plan['targets'], expected_targets)
+                runners = (int('darwin-arm64' in plan['targets']), int('darwin-amd64' in plan['targets']))
+                self.assertEqual(runners, expected_runners)
+                self.assertLessEqual(sum(runners), 1)
+
+    def test_pr_gates_accept_scoped_success_and_reject_missing_apple_evidence(self):
+        jobs = load('ci-pr.yml')['jobs']
+        cases = (
+            ('docs', '[]', 'skipped', 'false', 'true'),
+            ('Linux', '["linux-amd64"]', 'success', 'false', 'false'),
+            ('Darwin', '["darwin-arm64"]', 'success', 'true', 'false'),
+            ('core', '["darwin-arm64","linux-amd64"]', 'success', 'true', 'false'),
+        )
+        with TemporaryDirectory() as work:
+            for name, targets, platforms, darwin, docs in cases:
+                with self.subTest(name=name):
+                    def run(job, **values):
+                        env = dict(os.environ, GITHUB_STEP_SUMMARY=str(Path(work) / 'summary'),
+                                   GITHUB_BASE_REF='Mio-2.2.0', PLAN='success', DOCS_ONLY=docs, **values)
+                        return subprocess.run(['bash', '-c', jobs[job]['steps'][0]['run']],
+                                              env=env, capture_output=True, text=True)
+                    result = 'success' if darwin == 'true' else 'skipped'
+                    args = dict(TARGETS=targets, PLATFORMS_RESULT=platforms, DARWIN_REQUIRED=darwin)
+                    self.assertEqual(run('native-gate', DARWIN_RESULT=result, **args).returncode, 0)
+                    self.assertEqual(run('ffi-gate', EXPECTED=darwin, FIXTURE_RESULT=result).returncode, 0)
+                    self.assertEqual(run('distribution-gate', EXPECTED='false', DIST_RESULT='skipped').returncode, 0)
+                    if darwin == 'true':
+                        self.assertNotEqual(run('native-gate', DARWIN_RESULT='skipped', **args).returncode, 0)
+                        self.assertNotEqual(run('ffi-gate', EXPECTED=darwin, FIXTURE_RESULT='skipped').returncode, 0)
+                        self.assertNotEqual(run('distribution-gate', EXPECTED='true', DIST_RESULT='success',
+                                                DARWIN_REQUIRED='true', DARWIN_RESULT='skipped').returncode, 0)
+
+    def test_seed_cache_mirrors_the_tracked_file_and_checks_the_pin(self):
+        apple = load('ci-pr.yml')['jobs']['apple']
+        index = next(i for i, step in enumerate(apple['steps']) if step.get('uses') == 'actions/cache@v4')
+        cache, verify = apple['steps'][index:index+2]
+        self.assertNotIn('restore-keys', cache['with'])
+        self.assertIn('runner.temp', cache['with']['path'])
+        self.assertIn('scripts/distribution/seed_evidence.py', cache['with']['key'])
+        self.assertLess(verify['run'].index('seed_source.py --check'), verify['run'].index('scripts/ci/run.sh'))
+
+
 class ArtifactRerunTests(unittest.TestCase):
     def setUp(self):
         work = TemporaryDirectory()
@@ -92,7 +223,7 @@ class ArtifactRerunTests(unittest.TestCase):
         self.assertEqual(attempt, 1)
         self.assertEqual((self.destination / "mio-B").read_text(encoding="utf-8"), "the successful producer")
         self.assertEqual(len(list(self.destination.iterdir())), 1)
-        jobs = load("distribution-pr.yml")["jobs"]
+        jobs = load("distribution-candidates.yml")["jobs"]
         for job_name, target in (("candidate-darwin", "darwin-arm64"), ("candidate-windows", "windows-amd64")):
             self.assertTrue(any(
                 step.get("uses") == "./.github/actions/download-run-artifact"
@@ -129,7 +260,7 @@ class VersionBranchEligibilityTests(unittest.TestCase):
         return pull_request.get('branches', []) if isinstance(pull_request, dict) else []
 
     def test_future_version_archive_branches_are_eligible_for_pull_requests(self):
-        for name in ('ci-pr.yml', 'native.yml', 'web.yml', 'distribution-pr.yml'):
+        for name in ('ci-pr.yml', 'web.yml'):
             with self.subTest(workflow=name):
                 filters = self.branch_filters(name)
                 self.assertIn('Mio-[0-9]*', filters)
@@ -137,7 +268,7 @@ class VersionBranchEligibilityTests(unittest.TestCase):
                 self.assertNotIn('Mio-2.1.1', filters)
 
     def test_release_scope_resolves_versions_in_one_place(self):
-        text = (WORKFLOWS / 'distribution-pr.yml').read_text(encoding='utf-8')
+        text = (WORKFLOWS / 'distribution-candidates.yml').read_text(encoding='utf-8')
         self.assertIn('import bootstrap, versions', text)
         self.assertIn('versions.verify_dispatch', text)
         self.assertIn('bootstrap.profile_for', text)
@@ -149,7 +280,7 @@ class VersionBranchEligibilityTests(unittest.TestCase):
 
     def test_release_scope_publishes_only_from_the_official_repository(self):
         document = load('distribution-pr.yml')
-        text = (WORKFLOWS / 'distribution-pr.yml').read_text(encoding='utf-8')
+        text = (WORKFLOWS / 'distribution-candidates.yml').read_text(encoding='utf-8')
         self.assertIn("github.repository == 'mio-kobo/mio'", text)
         self.assertEqual(document['permissions'], {'contents': 'read'})
         eligible = [job for job in document['jobs'].values()
@@ -192,7 +323,7 @@ class PackageManagerWorkflowTests(unittest.TestCase):
         self.assertNotIn('create-github-app-token', str(jobs['prepare']))
 
     def test_pr_workflows_do_not_receive_package_credentials(self):
-        for name in ('ci-pr.yml', 'native.yml', 'web.yml', 'distribution-pr.yml'):
+        for name in ('ci-pr.yml', 'web.yml'):
             with self.subTest(workflow=name):
                 document = load(name)
                 value = triggers(document)
