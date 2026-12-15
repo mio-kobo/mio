@@ -128,7 +128,7 @@ def route(paths, event="pull_request", comprehensive=False):
                         (event == "pull_request" and not paths))
     return dict(docs_only=docs_only, targets=targets, distribution=distribution, web=web, setup=setup,
                 windows_packaging=windows_packaging,
-                bootstrap=bool(followers or "linux-amd64" in selected), followers=followers)
+                bootstrap=bool(targets), followers=followers)
 
 
 def pr_paths(base, head, merge_group=False):
@@ -160,7 +160,7 @@ def main():
             print("followers=" + json.dumps({"include": result["followers"]}), file=stream)
             windows = [job for job in result["followers"] if job["target"] == "windows-amd64"]
             print("windows_followers=" + json.dumps({"include": windows}), file=stream)
-            print("cross_targets=" + ",".join(entry["target"] for entry in result["followers"]), file=stream)
+            print("cross_targets=" + ",".join(target for target in result["targets"] if target != "linux-amd64"), file=stream)
             print("targets_csv=" + ",".join(result["targets"]), file=stream)
 
 

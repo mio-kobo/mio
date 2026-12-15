@@ -26,6 +26,14 @@ on:
         description: Optional immutable commit SHA to check out and verify
         type: string
         default: ''
+      stage_a_artifact:
+        description: Optional artifact containing cross-built Stage A from Linux bootstrap
+        type: string
+        default: ''
+      stage_a_sha:
+        description: Expected SHA-256 of the cross-built Stage A image
+        type: string
+        default: ''
 permissions:
   contents: read
 defaults:
@@ -106,9 +114,15 @@ jobs:
           cache-dependency-path: go.mod
       - name: Build the reference VM host (go-hosted Stage A and VM oracle only)
         run: go build -o build/native/refvm.exe ./tests/windows-amd64/refvm
+      - uses: actions/download-artifact@v4
+        if: inputs.stage_a_artifact != ''
+        with:
+          name: ${{ inputs.stage_a_artifact }}
+          path: build/stage-a
       - name: ${{ inputs.smoke && 'Native CLI compatibility smoke' || 'Comprehensive native compiler, CLI and Runtime ABI verification' }}
         run: >-
           python scripts/ci/native_platforms.py windows-arm64 --refvm build/native/refvm.exe --output build/native/windows-arm64
+          ${{ inputs.stage_a_artifact != '' && format('--stage-a build/stage-a/mio-windows-arm64.exe --expect-sha256 {0}', inputs.stage_a_sha) || '' }}
           ${{ inputs.smoke && '--profile smoke' || '--profile full' }}
           ${{ !inputs.smoke && inputs.run_examples && '--run-examples' || '' }}
       - name: Diagnose a failing native stage (compiler-A building compiler-B)

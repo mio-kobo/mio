@@ -1851,7 +1851,14 @@ def linux(args, target="linux-amd64"):
     work.mkdir(exist_ok=True)
     refvm = Path(args.refvm).resolve()
     report.data["profile"] = args.profile
-    if args.resume_primary:
+    if getattr(args, "stage_a", ""):
+        cli, done = start_from_stage_a(report, target, work, args.stage_a, args.expect_sha256, args.profile == "smoke")
+        if done is not None:
+            return done
+        if cli is None:
+            return finish(report)
+        check_cross_equals_native(report)
+    elif args.resume_primary:
         try:
             cli = resume_primary(report, work)
         except (OSError, ValueError, KeyError) as error:
@@ -1861,8 +1868,8 @@ def linux(args, target="linux-amd64"):
         cli = build_linux_cli(report, refvm, work, target, args.profile == "smoke")
         if cli is None:
             return finish(report)
-    if args.profile == "smoke":
-        return secondary_smoke(report, cli, target, work)
+        if args.profile == "smoke":
+            return secondary_smoke(report, cli, target, work)
     if args.prepare_primary:
         report.data["profile"] = "bootstrap"
         if args.cross_targets:
@@ -1925,7 +1932,7 @@ def linux(args, target="linux-amd64"):
     return finish(report, cli)
 
 
-CROSS_TARGETS = ("darwin-arm64", "windows-amd64")
+CROSS_TARGETS = ("darwin-arm64", "windows-amd64", "darwin-amd64", "linux-arm64", "windows-arm64")
 
 
 def cross_stage_a(report, cli, work, targets=CROSS_TARGETS):
@@ -1963,16 +1970,9 @@ def cross_stage_a(report, cli, work, targets=CROSS_TARGETS):
 
 # ---------------------------------------------------------------------------------------------------- darwin / windows
 
-def follower(args, target):
-    report = Report(target, args.output)
-    report.data["profile"] = args.profile
-    report.run_examples = args.run_examples
-    if not verify_host(report):
-        return finish(report)
-    work = report.output / "work"
-    work.mkdir(exist_ok=True)
-    stage_a = Path(args.stage_a).resolve()
-    expected = args.expect_sha256
+def start_from_stage_a(report, target, work, stage_a_arg, expected, smoke_only):
+    """Verify a Linux cross-built Stage A CLI and run B->C->D fixed points on the target host."""
+    stage_a = Path(stage_a_arg).resolve()
     manifest_sha = ""
     try:
         manifest_sha = json.loads((stage_a.parent / "manifest.json").read_text())[target]["sha256"]
@@ -1983,24 +1983,42 @@ def follower(args, target):
     if not report.check("stage-a-sha256", "PASS" if ok else "FAIL", "host",
                         "" if ok else "downloaded %s, job output %s, manifest %s" % (actual or "missing", expected, manifest_sha or "missing"),
                         sha256=actual, provenance="cross-built by the native linux-amd64 CLI of this run (go-hosted root)"):
-        return finish(report)
+        return None, finish(report)
     report.hashes["cli-A"] = actual
     first = work / stage_a.name
     shutil.copyfile(stage_a, first)
     if not is_windows(target):
         os.chmod(first, 0o755)
-    if args.profile == "smoke":
-        return secondary_smoke(report, first, target, work)
+    if smoke_only:
+        return None, secondary_smoke(report, first, target, work)
     # A quick signal that Stage A works on this host before the long self-builds.
     smoke(report, first, target, work / "smoke-A", label_prefix="stage-a-")
-    cli = cli_chain(report, first, target, work, checks=True)
+    return cli_chain(report, first, target, work, checks=True), None
+
+
+def check_cross_equals_native(report):
+    """Require the Linux cross-built Stage A (A) to be byte-identical to this host's native build (B)."""
+    same = report.hashes["cli-A"] == report.hashes["cli-B"]
+    report.check("cross-equals-native", "PASS" if same else "FAIL", "native",
+                 "" if same else "the Linux cross build (A) differs from this host's native build (B)")
+
+
+def follower(args, target):
+    report = Report(target, args.output)
+    report.data["profile"] = args.profile
+    report.run_examples = args.run_examples
+    if not verify_host(report):
+        return finish(report)
+    work = report.output / "work"
+    work.mkdir(exist_ok=True)
+    cli, done = start_from_stage_a(report, target, work, args.stage_a, args.expect_sha256, args.profile == "smoke")
+    if done is not None:
+        return done
     if cli is not None:
         core = core_chain(report, cli, target, work, checks=True)
         if core is not None:
             embedded_checks(report, cli, core, target, work)
-        same = report.hashes["cli-A"] == report.hashes["cli-B"]
-        report.check("cross-equals-native", "PASS" if same else "FAIL", "native",
-                     "" if same else "the Linux cross build (A) differs from this host's native build (B)")
+        check_cross_equals_native(report)
         if args.profile == "package":
             report.check("comprehensive-native-suite", "NOT_RUN", "native",
                          "package profile preserves fixed-point and embedded Bunko evidence; native runtime tests are in Native / required",
@@ -2300,6 +2318,8 @@ def main():
                            help="comma-separated Stage A follower targets for --prepare-primary; empty disables cross builds")
         else:
             p.set_defaults(prepare_primary=False, resume_primary=False)
+            p.add_argument("--stage-a", default="", help="optional cross-built Stage A CLI from Linux bootstrap")
+            p.add_argument("--expect-sha256", default="", help="expected SHA-256 of --stage-a")
     for name in ("darwin", "windows"):
         p = sub.add_parser(name)
         p.add_argument("--stage-a", required=True)
@@ -2328,12 +2348,10 @@ def main():
         if set(args.cross_targets) - set(CROSS_TARGETS):
             parser.error("--cross-targets must name supported primary followers")
         return linux(args)
-    if args.command == "linux-arm64":
-        return linux(args, "linux-arm64")
-    if args.command == "darwin-amd64":
-        return linux(args, "darwin-amd64")
-    if args.command == "windows-arm64":
-        return linux(args, "windows-arm64")
+    if args.command in ("linux-arm64", "darwin-amd64", "windows-arm64"):
+        if bool(args.stage_a) != bool(args.expect_sha256):
+            parser.error("--stage-a and --expect-sha256 must be provided together")
+        return linux(args, TARGETS[args.command])
     if args.command == "summary":
         return summary(args)
     if args.command == "select-reports":

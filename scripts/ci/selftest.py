@@ -536,7 +536,7 @@ exit "$result"
                 self.assertEqual(tuple(route["targets"]), targets)
                 self.assertEqual(route["web"], web)
                 self.assertEqual(route["distribution"], distribution)
-                self.assertEqual(route["bootstrap"], bool(set(targets) & {"darwin-arm64", "linux-amd64", "windows-amd64"}))
+                self.assertEqual(route["bootstrap"], bool(targets))
                 self.assertEqual([job["target"] for job in route["followers"]],
                                  [target for target in targets if target in plan.path_scope.FOLLOWERS])
                 quick = plan.select(paths, modules, native_verification="deferred")
@@ -1514,6 +1514,113 @@ class SeedVerificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             missing = Path(directory) / "missing-seed"
             self.assertEqual(self.seed_source.main(["--check", "--path", str(missing)]), 2)
+
+
+class CrossStageAAndRuntimeABITests(unittest.TestCase):
+    def test_cross_targets_include_secondary_platforms_and_workflows_wire_stage_a(self):
+        native_platforms = load("ci_native_platforms", HERE / "native_platforms.py")
+        self.assertEqual(
+            native_platforms.CROSS_TARGETS,
+            ("darwin-arm64", "windows-amd64", "darwin-amd64", "linux-arm64", "windows-arm64"),
+        )
+        root = HERE.parents[1]
+        platforms_yml = (root / ".github/workflows/native-platforms.yml").read_text(encoding="utf-8")
+        for key in ("darwin_amd64", "linux_arm64", "windows_arm64"):
+            self.assertIn(f"{key}: ${{{{ steps.native.outputs.{key} }}}}", platforms_yml)
+            self.assertIn(f"stage_a_sha: ${{{{ needs.bootstrap.outputs.{key} }}}}", platforms_yml)
+        for wf in ("native-arm64.yml", "native-darwin-amd64.yml", "native-windows-arm64.yml"):
+            text = (root / ".github/workflows" / wf).read_text(encoding="utf-8")
+            self.assertIn("stage_a_artifact:", text)
+            self.assertIn("if: inputs.stage_a_artifact != ''", text)
+            self.assertIn("--stage-a build/stage-a/", text)
+        ci_full = (root / ".github/workflows/ci-full.yml").read_text(encoding="utf-8")
+        self.assertIn("go-bootstrap-reference full", ci_full)
+
+    def test_start_from_stage_a_and_cross_equals_native(self):
+        native_platforms = load("ci_native_platforms", HERE / "native_platforms.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seeds = root / "stage-a"
+            seeds.mkdir()
+            stage_a = seeds / "mio-linux-arm64"
+            stage_a.write_bytes(b"stage-a-binary")
+            digest = native_platforms.sha256(stage_a)
+            (seeds / "manifest.json").write_text(json.dumps({"linux-arm64": {"sha256": digest}}))
+            out = root / "out"
+            report = native_platforms.Report("linux-arm64", out)
+            work = out / "work"
+            work.mkdir()
+            fake_cli = work / "mio-B"
+            with patch.object(native_platforms, "smoke"), \
+                 patch.object(native_platforms, "cli_chain", return_value=fake_cli):
+                report.hashes["cli-B"] = digest
+                cli, done = native_platforms.start_from_stage_a(report, "linux-arm64", work, str(stage_a), digest, False)
+                self.assertIsNone(done)
+                self.assertEqual(cli, fake_cli)
+                native_platforms.check_cross_equals_native(report)
+            self.assertEqual([c["status"] for c in report.checks if c["name"] in ("stage-a-sha256", "cross-equals-native")],
+                             ["PASS", "PASS"])
+
+            bad_report = native_platforms.Report("linux-arm64", root / "bad-out")
+            (root / "bad-out/work").mkdir(parents=True)
+            cli, done = native_platforms.start_from_stage_a(bad_report, "linux-arm64", root / "bad-out/work", str(stage_a), "0" * 64, False)
+            self.assertIsNone(cli)
+            self.assertEqual(done, 1)
+
+    def test_runtime_abi_resolve_jobs_and_deterministic_parallel_order(self):
+        abi = load("runtime_abi_run", HERE.parents[1] / "tests/runtime-abi/run.py")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MIO_RUNTIME_ABI_JOBS", None)
+            with patch.object(abi.os, "cpu_count", return_value=8):
+                self.assertEqual(abi.resolve_jobs(), 3)
+            with patch.object(abi.os, "cpu_count", return_value=2):
+                self.assertEqual(abi.resolve_jobs(), 2)
+        with patch.dict(os.environ, {"MIO_RUNTIME_ABI_JOBS": "1"}):
+            self.assertEqual(abi.resolve_jobs(), 1)
+        with patch.dict(os.environ, {"MIO_RUNTIME_ABI_JOBS": "4"}):
+            self.assertEqual(abi.resolve_jobs(), 4)
+        for bad in ("0", "-1", "abc"):
+            with patch.dict(os.environ, {"MIO_RUNTIME_ABI_JOBS": bad}):
+                with self.assertRaises(SystemExit):
+                    abi.resolve_jobs()
+
+        # Verify parallel execution preserves deterministic case ordering and isolates cwd per case
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            fake_mio = tmp / "mio"
+            fake_mio.write_text("#!/bin/sh\nexit 0\n")
+            fake_mio.chmod(0o755)
+            out1 = tmp / "out-serial"
+            out2 = tmp / "out-parallel"
+
+            def fake_run(argv, timeout, cwd=None, env=None):
+                if len(argv) >= 2 and str(argv[1]) == "build":
+                    out_flag = argv.index("-o")
+                    target_path = Path(argv[out_flag + 1])
+                    target_path.write_text("#!/bin/sh\nexit 0\n")
+                    return 0, b"built\n", b"", 0.01, False
+                case_name = Path(argv[0]).name.rsplit("-", 1)[0]
+                expected = (HERE.parents[1] / "tests/runtime-abi/cases" / f"{case_name}.expected").read_bytes()
+                return 0, expected, b"", 0.01, False
+
+            cases = sorted(p.stem for p in (HERE.parents[1] / "tests/runtime-abi/cases").glob("*.mio"))[:4]
+            for jobs, out_dir in (("1", out1), ("2", out2)):
+                with patch.dict(os.environ, {"MIO_RUNTIME_ABI_JOBS": jobs}), \
+                     patch.object(abi, "host_target", return_value="linux-amd64"), \
+                     patch.object(abi, "run", side_effect=fake_run), \
+                     patch.object(sys, "argv", ["run.py", "--mio", str(fake_mio), "--target", "linux-amd64",
+                                                "--suite", "contract", "--modes", "normal",
+                                                "--cases", ",".join(cases), "--output", str(out_dir)]):
+                    # Force serial or thread/process-safe execution in unit test with patched run
+                    with patch.object(abi.concurrent.futures, "ProcessPoolExecutor", abi.concurrent.futures.ThreadPoolExecutor):
+                        rc = abi.main()
+                    self.assertEqual(rc, 0)
+            r1 = json.loads((out1 / "results.json").read_text())
+            r2 = json.loads((out2 / "results.json").read_text())
+            self.assertEqual([item["case"] for item in r1["results"]], cases)
+            self.assertEqual([item["case"] for item in r2["results"]], cases)
+            self.assertEqual(r1["summary"], {"PASS": len(cases)})
+            self.assertEqual(r2["summary"], {"PASS": len(cases)})
 
 
 if __name__ == "__main__":
