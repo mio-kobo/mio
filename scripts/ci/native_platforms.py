@@ -39,7 +39,7 @@ from verify_pe import verify_winsock
 
 sys.path.insert(0, str(ROOT / "scripts/distribution"))
 from seed_evidence import NATIVE_V21, seed_identity
-from prepare import EMPTY
+from prepare import CORE_ACCESSORS, FULL_ACCESSORS, RESOURCE_API, RESOURCE_DATA, embed_bunko
 
 NATIVE_V21_SHA256 = seed_identity(NATIVE_V21).sha256
 
@@ -243,13 +243,37 @@ def cli_build(report, label, cli, entry, target, output, extra=(), cwd=ROOT, env
     return ok, reason, seconds
 
 
+def full_source(report, work):
+    """Give native CI a disposable Full tree while keeping local builds Core."""
+    if "distribution_input" in report.data:
+        return ROOT
+    if not hasattr(report, "full_source"):
+        source = Path(tempfile.mkdtemp(prefix="full-source-", dir=work))
+        shutil.copytree(ROOT / "selfhost", source / "selfhost",
+                        ignore=shutil.ignore_patterns(RESOURCE_DATA.name))
+        shutil.copytree(ROOT / "bunko", source / "bunko")
+        embed_bunko(source)
+        report.full_source = source
+    return report.full_source
+
+
+def copy_core_selfhost(source):
+    shutil.copytree(ROOT / "selfhost", source / "selfhost",
+                    ignore=shutil.ignore_patterns(RESOURCE_DATA.name))
+    api = source / RESOURCE_API
+    text = api.read_text(encoding="utf-8")
+    if FULL_ACCESSORS in text:
+        api.write_bytes(text.replace(FULL_ACCESSORS, CORE_ACCESSORS).encode("utf-8"))
+
+
 def cli_chain(report, first, target, work, engine="native", checks=False, validate_image=None):
     """first builds selfhost/cli -> B, B -> C, C -> D for `target`; requires B == C == D. Returns the path of B."""
     suffix = EXE.get(target, "")
+    source = full_source(report, work)
     paths = {"A": Path(first)}
     for previous, name in (("A", "B"), ("B", "C"), ("C", "D")):
         output = work / ("mio-%s%s" % (name, suffix))
-        ok, reason, seconds = cli_build(report, "cli-" + name, paths[previous], "selfhost/cli", target, output)
+        ok, reason, seconds = cli_build(report, "cli-" + name, paths[previous], "selfhost/cli", target, output, cwd=source)
         if not report.check("cli-stage-" + name, "PASS" if ok else "FAIL", engine,
                             "" if ok else "%s could not build stage %s: %s" % (previous, name, reason),
                             seconds=round(seconds, 1), built_by=previous, detail=reason if ok else ""):
@@ -321,13 +345,12 @@ def cli_checks(report, cli, target, work):
 
 
 def core_chain(report, full_cli, target, work, checks=False):
-    """Build the Core variant from an empty embedded table with the verified Full compiler.
+    """Build the Core variant with the external Bunko facade with the verified Full compiler.
     The source copy is disposable; Core must remain byte-identical across its own stages."""
     source = work / "core-source"
     if source.exists():
         shutil.rmtree(source)
-    shutil.copytree(ROOT / "selfhost", source / "selfhost")
-    (source / "selfhost/resources/bunko_data.mio").write_bytes(EMPTY.encode("utf-8"))
+    copy_core_selfhost(source)
     suffix = EXE.get(target, "")
     paths = {"full": Path(full_cli)}
     for previous, name in (("full", "B"), ("B", "C"), ("C", "D")):
@@ -421,6 +444,11 @@ chant(len(tcp.ipv4(uint8(127),uint8(0),uint8(0),uint8(1),0).octets));
     shutil.copytree(ROOT / "bunko", core_root / "bunko")
     code, out, err, _ = run(report, "core-adjacent", [core_cli, "check", math_source], cwd=cwd, env={"MIO_BUNKO": None})
     report.check("core-adjacent", "PASS" if code == 0 else "FAIL", "native", "" if code == 0 else brief(err or out))
+    (core_root / "bunko").rename(core_cli.parent / "bunko")
+    code, out, err, _ = run(report, "core-executable-sibling", [core_cli, "check", math_source], cwd=cwd,
+                            env={"MIO_BUNKO": None})
+    report.check("core-executable-sibling", "PASS" if code == 0 else "FAIL", "native",
+                 "" if code == 0 else brief(err or out))
     # An invalid explicit root must beat the embedded table and valid adjacent tree.
     code, out, err, _ = run(report, "explicit-root-precedence", [full_cli, "check", math_source, "--bunko-root", cwd / "missing"],
                             cwd=cwd, env={"MIO_BUNKO": ROOT / "bunko"})
@@ -1789,14 +1817,14 @@ def build_linux_cli(report, refvm, work, target, smoke_only):
     compiler_stage = "A" if smoke_only else "B"
     # CLI: compiler B builds selfhost/cli (CLI A); then the CLI builds itself A -> B -> C -> D
     cli_a = work / ("mio-A" + suffix)
+    full = full_source(report, work)
     if target in ("linux-arm64", "windows-arm64"):
         # These AArch64 bootstrap compilers have a 1 GiB arena. Build Core
         # first so the typed native frontend handles the Full resource table.
         # Full self-build fixed points and every subsequent check still run.
         source = Path(tempfile.mkdtemp(prefix="bootstrap-core-source-", dir=work))
-        shutil.copytree(ROOT / "selfhost", source / "selfhost")
+        copy_core_selfhost(source)
         shutil.copytree(ROOT / "bunko", source / "bunko")
-        (source / "selfhost/resources/bunko_data.mio").write_bytes(EMPTY.encode("utf-8"))
         core_bootstrap = work / ("mio-bootstrap-core" + suffix)
         code, out, err, seconds = run(report, "cli-core-bootstrap", [paths[compiler_stage]],
                                       stdin=("selfhost/cli\n%s\n" % core_bootstrap).encode(), cwd=source)
@@ -1806,10 +1834,10 @@ def build_linux_cli(report, refvm, work, target, smoke_only):
             return None
         os.chmod(core_bootstrap, 0o755)
         report.hashes["cli-core-bootstrap"] = sha256(core_bootstrap)
-        ok, reason, seconds = cli_build(report, "cli-A", core_bootstrap, "selfhost/cli", target, cli_a)
+        ok, reason, seconds = cli_build(report, "cli-A", core_bootstrap, "selfhost/cli", target, cli_a, cwd=full)
         built_by = "native-core-bootstrap"
     else:
-        code, out, err, seconds = run(report, "cli-A", [paths[compiler_stage]], stdin=("selfhost/cli\n%s\n" % cli_a).encode())
+        code, out, err, seconds = run(report, "cli-A", [paths[compiler_stage]], stdin=("selfhost/cli\n%s\n" % cli_a).encode(), cwd=full)
         ok = code == 0 and out == profile["tag"] + ": ok\n" and cli_a.is_file()
         reason = "exit %s: %s" % (code, brief(err or out))
         built_by = "compiler-" + compiler_stage
@@ -1940,11 +1968,12 @@ def cross_stage_a(report, cli, work, targets=CROSS_TARGETS):
     seeds = report.output / "stage-a"
     seeds.mkdir(exist_ok=True)
     manifest = {}
+    source = full_source(report, work)
     for target in targets:
         name = "mio-%s%s" % (target, EXE.get(target, ""))
         first, second = seeds / name, work / ("again-" + name)
-        ok1, reason1, _ = cli_build(report, "cross-" + target, cli, "selfhost/cli", target, first)
-        ok2, reason2, _ = cli_build(report, "cross-again-" + target, work / "mio-C", "selfhost/cli", target, second)
+        ok1, reason1, _ = cli_build(report, "cross-" + target, cli, "selfhost/cli", target, first, cwd=source)
+        ok2, reason2, _ = cli_build(report, "cross-again-" + target, work / "mio-C", "selfhost/cli", target, second, cwd=source)
         ok = ok1 and ok2 and sha256(first) == sha256(second)
         reason = "" if ok else (reason1 if not ok1 else reason2 if not ok2 else "generations B and C cross-build different images")
         if report.check("cross-stage-a " + target, "PASS" if ok else "FAIL", "native", reason, sha256=sha256(first) if ok1 else ""):

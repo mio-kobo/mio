@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ from unittest.mock import patch
 import zipfile
 
 from package import digest, extract, gate, inventory, package
-from prepare import copy_committed_source, prepare, EMPTY
+from prepare import CORE_ACCESSORS, FULL_ACCESSORS, RESOURCE_API, RESOURCE_DATA, copy_committed_source, prepare
 
 
 class DistributionTests(unittest.TestCase):
@@ -27,8 +28,9 @@ class DistributionTests(unittest.TestCase):
         source = self.root / name
         (source / 'selfhost/resources').mkdir(parents=True)
         (source / 'selfhost/cli').mkdir(parents=True)
-        (source / 'selfhost/resources/bunko_data.mio').write_text(
-            '// generated\nwaza data_available() -> bool { kaesu hai; }\nwaza data_files() -> []File { kaesu []; }\n')
+        (source / RESOURCE_API).write_text(CORE_ACCESSORS + '\n', encoding='utf-8')
+        (source / 'bunko/kiso/math').mkdir(parents=True)
+        (source / 'bunko/kiso/math/integer.mio').write_text('source\n', encoding='utf-8')
         (source / 'selfhost/cli/main.mio').write_text('mio v2.1.1-dev (pure Mio Native AOT; maintenance candidate)')
         return source
 
@@ -56,7 +58,7 @@ class DistributionTests(unittest.TestCase):
 
     def test_stable_source_uses_canonical_bytes_even_in_a_crlf_checkout(self):
         source = self.source('source-checkout')
-        resource = source / 'selfhost/resources/bunko_data.mio'
+        resource = source / 'bunko/kiso/math/integer.mio'
         resource.write_bytes(b'committed line\n')
         subprocess.run(['git', 'init', '-q', str(source)], check=True)
         subprocess.run(['git', 'config', 'core.autocrlf', 'true'], cwd=source, check=True)
@@ -68,6 +70,14 @@ class DistributionTests(unittest.TestCase):
         destination = self.root / 'prepared-stable'
         copy_committed_source(source, revision, destination)
         self.assertEqual((destination / resource.relative_to(source)).read_bytes(), b'committed line\n')
+        result = prepare(destination, revision, stable_version='2.1.1')
+        data = (destination / RESOURCE_DATA).read_bytes()
+        self.assertIn(b'source: "committed line\\n"', data)
+        self.assertEqual(result['resource_sha256'], hashlib.sha256(data).hexdigest())
+        self.assertIn(FULL_ACCESSORS, (destination / RESOURCE_API).read_text())
+        self.assertIn(CORE_ACCESSORS, (source / RESOURCE_API).read_text())
+        self.assertFalse((source / RESOURCE_DATA).exists())
+        self.assertEqual(resource.read_bytes(), b'dirty checkout\r\n')
 
     def test_rc_dispatch_ref_is_bound_before_any_source_copy(self):
         for event, ref in (('pull_request', 'refs/tags/v2.1.0-rc.1'),
@@ -179,20 +189,27 @@ class DistributionTests(unittest.TestCase):
             t.addfile(info)
         with self.assertRaises(ValueError): extract(path, self.root / 'out')
 
-    def test_committed_embedded_bundle_is_complete_and_exact(self):
-        root = Path(__file__).resolve().parents[2]
-        text = (root / 'selfhost/resources/bunko_data.mio').read_text(encoding='utf-8')
+    def test_generated_embedded_bundle_is_complete_and_exact(self):
+        source = Path(__file__).resolve().parents[2]
+        root = self.source('real-bunko')
+        shutil.copytree(source / 'bunko/kiso', root / 'bunko/kiso', dirs_exist_ok=True)
+        fixture = root / 'bunko/kiso/math/escape_fixture.mio'
+        fixture.write_bytes('引用 "\\\\\t\r\n'.encode('utf-8'))
+        prepare(root, 'a' * 40)
+        text = (root / RESOURCE_DATA).read_text(encoding='utf-8')
         self.assertIn('waza data_available() -> bool { kaesu hai; }', text)
         pattern = re.compile(r'path: "((?:[^"\\]|\\.)*)", version: "([^"]*)", length: (\d+), '
                              r'sha256: "([0-9a-f]+)", source: "((?:[^"\\]|\\.)*)"')
         entries = {json.loads('"'+path+'"'): (version, int(length), sha, json.loads('"'+source+'"'))
                    for path, version, length, sha, source in pattern.findall(text)}
-        expected = sorted(str(path.relative_to(root / 'bunko')) for path in (root / 'bunko/kiso').rglob('*.mio')
+        expected = sorted(path.relative_to(root / 'bunko').as_posix() for path in (root / 'bunko/kiso').rglob('*.mio')
                           if not path.name.endswith('_test.mio')
-                          and not any('.' in part for part in path.relative_to(root / 'bunko').parts[:-1]))
-        self.assertEqual(sorted(entries), expected)
+                          and not any('.' in part for part in path.relative_to(root / 'bunko').parts[:-1])
+                          and (path.relative_to(root / 'bunko').parts[:2] != ('kiso', 'aot')
+                               or path.parent.name in {'arm64', 'cabi', 'elf', 'macho', 'x86_64'}))
+        self.assertEqual(list(entries), expected)
         for name in expected:
-            data = (root / 'bunko' / name).read_bytes()
+            data = (root / 'bunko' / name).read_bytes().replace(b'\r\n', b'\n')
             version, length, sha, source = entries[name]
             with self.subTest(name=name):
                 self.assertEqual(version, 'Bunko-v2.1.1')
@@ -205,11 +222,12 @@ class DistributionTests(unittest.TestCase):
         source = self.root / 'source'
         (source / 'selfhost/resources').mkdir(parents=True)
         (source / 'selfhost/cli').mkdir(parents=True)
-        (source / 'selfhost/resources/bunko_data.mio').write_text(
-            '// generated\nwaza data_available() -> bool { kaesu hai; }\nwaza data_files() -> []File { kaesu []; }\n')
+        (source / RESOURCE_API).write_text(CORE_ACCESSORS + '\n', encoding='utf-8')
+        (source / 'bunko/kiso/math').mkdir(parents=True)
+        (source / 'bunko/kiso/math/integer.mio').write_text('source\n', encoding='utf-8')
         (source / 'selfhost/cli/main.mio').write_text('mio v2.1.1-dev (pure Mio Native AOT; maintenance candidate)')
         (source / 'LICENSE').write_text('license')
-        for name in ('kiso/math/integer.mio', 'kiso/math/integer_test.mio', 'kiso/snap.before-patch/old.mio', 'kiso/math/test.sh'):
+        for name in ('kiso/math/integer.mio', 'kiso/math/integer_test.mio', 'kiso/.snapshot/old.mio', 'kiso/math/test.sh', 'kiso/aot/lower/lower.mio'):
             p = source / 'bunko' / name; p.parent.mkdir(parents=True, exist_ok=True); p.write_text('source')
         prepare(source, self.inputs['source_sha'])
         prepared = json.loads((source / 'distribution-input.json').read_text())

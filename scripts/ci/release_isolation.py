@@ -6,9 +6,13 @@ import json
 from pathlib import Path
 import re
 import struct
+import sys
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts/distribution"))
+from prepare import RESOURCE_DATA, bunko_sources
+
 ALLOWED = {"mio", "LICENSE", "README.txt"}
 
 
@@ -31,11 +35,15 @@ def source_audit():
     # Audit explicit imports and embedded resource paths, without matching documentation strings.
     sources = list((ROOT / "selfhost").rglob("*.mio")) + list((ROOT / "bunko").rglob("*.mio"))
     for path in sources:
+        if path == ROOT / RESOURCE_DATA:
+            continue
         for imported in re.findall(r'^\s*yobu\s+"([^"]+)"', path.read_text(encoding="utf-8"), re.MULTILINE):
             require(not imported.startswith(("scripts/ci", "tools/native-ci", "tests/")), "Core imports development code: " + str(path))
-    resources = (ROOT / "selfhost/resources/bunko_data.mio").read_text(encoding="utf-8")
-    for name in re.findall(r'\bpath:\s*"([^"]+)"', resources):
-        require(not name.endswith((".py", ".sh", ".go", ".json")) and not name.startswith(("scripts/", "tests/")), "test tool embedded in release resources: " + name)
+    names = bunko_sources(ROOT / "bunko")
+    require(names, "no Bunko sources selected for embedding")
+    for name in names:
+        require(name.startswith("kiso/") and name.endswith(".mio") and not name.endswith("_test.mio"),
+                "unexpected embedded source: " + name)
     return dict(source_policy="PASS", package_allowlist=sorted(ALLOWED),
                 release_dependencies="existing trusted native seed and macOS system facilities only",
                 actual_native_release_build="NOT_RUN", actual_archive="NOT_RUN")

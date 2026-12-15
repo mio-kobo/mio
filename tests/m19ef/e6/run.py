@@ -2,6 +2,9 @@
 """E6 native source bootstrap and GC regression driver; never auto-grants G6."""
 from pathlib import Path
 import os,sys,json,hashlib,shutil,subprocess,signal,time,re,fcntl
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts/distribution'))
+from prepare import RESOURCE_API, RESOURCE_DATA, bunko_sources, enable_embedded_bunko
+
 r=Path.cwd();out=(r/sys.argv[1]).resolve();assert out.is_relative_to(r/'build/m19ef-evidence');out.mkdir()
 lock=(r/'build/.m19ef-native-test.lock').open('a+');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
 seed=Path('/Volumes/Sector0/AppData/Mio/mio/build/gofree-native/mio');sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest();assert sha(seed)=='be555a5e51380a0151c3e4b17d57dd79120123ab170dae3103146d32ab5a0c79'
@@ -27,19 +30,21 @@ for evidence in ('E6-snapshot-known-20261031-01','E6-snapshot-unknown-20261031-0
  proof=r/'build/m19ef-evidence'/evidence
  result=json.loads((proof/'summary.json').read_text());assert result['status']=='PASS_DIRECTED_OWNED_SNAPSHOT_NOT_E6_ACCEPTANCE' and result['snapshot_reads']==4000
  inputs=json.loads((proof/'canonical-manifest.json').read_text());assert inputs['bunko/kiso/runtime/gc/observations.mio']==sha(r/'bunko/kiso/runtime/gc/observations.mio')
-backup=out/'pre-resource-bunko_data.mio';shutil.copyfile(r/'selfhost/resources/bunko_data.mio',backup)
+bundle=out/'bunko_data.mio'
 gen=out/'resource-generator';run('resource-generator-build',[seed,'build','selfhost/embed-bunko/main.mio','--bunko-root',r/'bunko','-o',gen]);run('resource-generator-signature',['codesign','--verify','--strict',gen])
-config=out/'resource-config';config.mkdir();(config/'input.config').write_text(str(r/'bunko'));(config/'output.config').write_text(str(r/'selfhost/resources/bunko_data.mio'));run('resource-refresh',[gen],cwd=config)
-text=(r/'selfhost/resources/bunko_data.mio').read_text();pattern=r'path: ("(?:[^"\\]|\\.)*"), version: "[^"\n]+", length: (\d+), sha256: "([0-9a-f]+)", source: ("(?:[^"\\]|\\.)*")'
+config=out/'resource-config';config.mkdir();(config/'input.config').write_text(str(r/'bunko'));(config/'output.config').write_text(str(bundle));run('resource-refresh',[gen],cwd=config)
+text=bundle.read_text();pattern=r'path: ("(?:[^"\\]|\\.)*"), version: "[^"\n]+", length: (\d+), sha256: "([0-9a-f]+)", source: ("(?:[^"\\]|\\.)*")'
 entries={}
 for path,n,h,body in re.findall(pattern,text):
- path=json.loads(path);payload=json.loads(body).encode();actual=(r/'bunko'/path).read_bytes();assert payload==actual and len(actual)==int(n) and hashlib.sha256(actual).hexdigest()==h;entries[path]=h
-expected={str(p.relative_to(r/'bunko')):sha(p) for p in (r/'bunko/kiso').rglob('*.mio') if not p.name.endswith('_test.mio')};assert entries==expected,(len(entries),len(expected));save(out/'embedded-resource-verification.json',dict(status='PASS_ALL_BYTES',count=len(entries),entries=entries,previous_bundle_sha256=sha(backup),current_bundle_sha256=sha(r/'selfhost/resources/bunko_data.mio')))
+ path=json.loads(path);payload=json.loads(body).encode();actual=(r/'bunko'/path).read_bytes().replace(b'\r\n',b'\n');assert payload==actual and len(actual)==int(n) and hashlib.sha256(actual).hexdigest()==h;entries[path]=h
+expected={name:hashlib.sha256((r/'bunko'/name).read_bytes().replace(b'\r\n',b'\n')).hexdigest() for name in bunko_sources(r/'bunko')};assert entries==expected,(len(entries),len(expected));save(out/'embedded-resource-verification.json',dict(status='PASS_ALL_BYTES',count=len(entries),entries=entries,current_bundle_sha256=sha(bundle)))
 snap=out/'source-snapshot';snap.mkdir();manifest={}
 for folder in ('bunko','selfhost','tests','specs','tools'):
  for p in sorted((r/folder).rglob('*')):
   if p.is_file() and p.suffix in ('.mio','.py','.md','.json','.sh','.txt','.fixture'):
    rel=p.relative_to(r);dest=snap/rel;dest.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(p,dest);manifest[str(rel)]=sha(p)
+shutil.copyfile(bundle,snap/RESOURCE_DATA);enable_embedded_bunko(snap)
+save(out/'generated-resource-manifest.json',{str(name):sha(snap/name) for name in (RESOURCE_API,RESOURCE_DATA)})
 save(out/'source-manifest.json',manifest);save(out/'plan.json',dict(status='FROZEN_E6_CANDIDATE',source_manifest_sha256=sha(out/'source-manifest.json'),signed_unsigned_fixed_point='B=C=D_REQUIRED',E5='PASS_SCOPED',E6='IN_PROGRESS',M19e='NOT_ACCEPTED'))
 compiler=seed;generations={}
 for gen in ('A','B','C','D'):

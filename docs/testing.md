@@ -330,7 +330,8 @@ The package-manager gate additionally checks every signed evidence file,
 inspects all six archives and reconciles each provenance record with the
 bootstrap seed and native reports. A missing seed is **NOT_RUN** and fails the
 trusted job, so the stable workflow produces no signed release asset set. The
-separate historical GF4 workflow in `release.yml` retains its self-hosted
-configuration and requires the legacy source tree with `VERSION` set to `2.0.0`.
+separate pure Mio candidate workflow in `release.yml` runs on a self-hosted macOS ARM64 runner.
+It generates Full inputs in its isolated output directory and verifies complete
+B/C/D compiler bytes before packaging the version from `VERSION`.
 The distribution workflow resolves its release version and archive branch from
 the dispatch tag; see [the version-independent release process](distribution/README.md).
