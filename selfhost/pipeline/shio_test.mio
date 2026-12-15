@@ -1,0 +1,40 @@
+yobu "kiso/convert";
+yobu "kiso/fs";
+yobu "kiso/os";
+yobu "kiso/path";
+yobu "kiso/string";
+yobu "kiso/testing";
+yobu "selfhost/shio";
+
+waza test_shio_rebuild_matches_full_image() -> unit {
+    kaku dir = path.join(temporary_root(), string.concat("mio-shio-test-", convert.format_int(os.pid())));
+    moshi (fs.create_dir(dir).error != mu) { testing.fail("Shio test directory"); kaesu; }
+    kaku source = path.join(dir, "main.mio");
+    kaku helper = path.join(dir, "helper.mio");
+    kaku cache = path.join(dir, "cache");
+    fs.write_all(source, string.to_bytes("chant(value());"));
+    fs.write_all(helper, string.to_bytes("waza value() -> int64 { kaesu 1; }"));
+    kaku full = build_signed_source(".", dir, "bunko");
+    kaku cold = build_shio_with_identity(".", dir, "bunko", "darwin-arm64", 1, cache, "test-compiler", iie, iie);
+    kaku warm = build_shio_with_identity(".", dir, "bunko", "darwin-arm64", 1, cache, "test-compiler", iie, hai);
+    testing.expect(full.error == "" && cold.error == "" && warm.error == "", "all builds succeeded");
+    testing.expect(shio.digest(full.bytes) == shio.digest(cold.bytes) &&
+        shio.digest(full.bytes) == shio.digest(warm.bytes), "incremental image is byte-identical");
+    kaku ledger_path = path.join(cache, ".shio_log");
+    kaku first = shio.read_ledger(ledger_path);
+    fs.write_all(helper, string.to_bytes("waza value() -> int64 { kaesu 2; }"));
+    kaku changed = build_shio_with_identity(".", dir, "bunko", "darwin-arm64", 1, cache, "test-compiler", iie, iie);
+    kaku rebuilt = build_signed_source(".", dir, "bunko");
+    kaku second = shio.read_ledger(ledger_path);
+    os.remove(source); os.remove(helper);
+    os.remove(path.join(cache, "frontend.mochi"));
+    os.remove(path.join(cache, "native"));
+    os.remove(path.join(cache, "interfaces.mioi"));
+    os.remove(ledger_path);
+    os.remove_dir(cache); os.remove_dir(dir);
+    moshi (first == mu) { testing.fail("missing first ledger"); kaesu; }
+    moshi (second == mu) { testing.fail("missing second ledger"); kaesu; }
+    testing.expect(shio.can_early_cutoff(first.entries[0], second.entries[0].interface_hash), "body edit preserved the interface");
+    testing.expect(changed.error == "" && rebuilt.error == "" && shio.digest(changed.bytes) == shio.digest(rebuilt.bytes), "edited image matches full rebuild");
+    testing.expect(shio.digest(changed.bytes) != shio.digest(warm.bytes), "body edit invalidated the artifact");
+}

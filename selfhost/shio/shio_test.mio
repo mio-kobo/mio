@@ -1,0 +1,76 @@
+yobu "kiso/fs";
+yobu "selfhost/parser";
+yobu "kiso/os";
+yobu "kiso/string";
+yobu "kiso/convert";
+yobu "kiso/testing";
+yobu "selfhost/ir";
+
+waza test_ledger_round_trip_and_invalidation() -> unit {
+    kaku first = BuildEntry { unit_id: 3, interface_hash: -42, body_hash: 71, est_ms: 6, device_tag: ir.DEVICE_CPU, pipeline_tag: "tag\n\"quoted\"" };
+    kaku second = BuildEntry { unit_id: -2, interface_hash: 17, body_hash: 11, est_ms: 1, device_tag: ir.DEVICE_GPU, pipeline_tag: "other" };
+    kaku ledger = new_ledger();
+    put_entry(ledger, first);
+    put_entry(ledger, second);
+    put_entry(ledger, first);
+    kaku dir = string.concat(".shio-test-", convert.format_int(os.pid()));
+    moshi (fs.create_dir(dir).error != mu) { testing.fail("test directory"); kaesu; }
+    kaku file = string.concat(dir, "/.shio_log");
+    kaku written = write_ledger(file, ledger);
+    kaku restored = read_ledger(file);
+    os.remove(file);
+    os.remove_dir(dir);
+    moshi (!written) { testing.fail("ledger round trip"); kaesu; }
+    moshi (restored == mu) { testing.fail("ledger decode"); kaesu; }
+    testing.expect(len(restored.entries) == 2 && restored.entries[0].unit_id == -2, "sorted unique entries");
+    kaku entry = find_entry(restored, 3);
+    moshi (entry == mu) { testing.fail("missing entry"); kaesu; }
+    testing.expect(entry.est_ms == 6 && entry.device_tag == ir.DEVICE_CPU, "stored estimate and device");
+    testing.expect(can_early_cutoff(entry, -42) && !can_early_cutoff(entry, 42), "interface cutoff");
+    testing.expect(is_cache_hit(entry, -42, 71, first.pipeline_tag), "identical inputs");
+    testing.expect(!is_cache_hit(entry, -42, 72, first.pipeline_tag), "body changes");
+    testing.expect(!is_cache_hit(entry, -42, 71, "v2.3.0"), "pipeline changes");
+    testing.expect(decode_ledger(string.to_bytes("[1,[1,2,3]]")) == mu, "reject truncated record");
+}
+
+waza test_critical_path_and_heap_order() -> unit {
+    kaku chunk = ir.FlatIRChunk { cgu_id: 0, opcodes: [], operands: [], constants: [], batchable: iie };
+    kaku tasks = [
+        CompileTask { stage: STAGE_FRONTEND, deps: [], est_ms: 4, chunk: chunk },
+        CompileTask { stage: STAGE_FRONTEND, deps: [], est_ms: 7, chunk: chunk },
+        CompileTask { stage: STAGE_CODEGEN, deps: [0], est_ms: 9, chunk: chunk },
+        CompileTask { stage: STAGE_LINK, deps: [1, 2], est_ms: 2, chunk: chunk }
+    ];
+    kaku plan = plan_tasks(tasks);
+    testing.expect(plan.error == "" && len(plan.layers) == 3, "three topological levels");
+    testing.expect(plan.crit_weight[0] == 15 && plan.crit_weight[1] == 9 && plan.crit_weight[2] == 11, "downstream estimates");
+    testing.expect(plan.layers[0][0] == 0 && plan.layers[0][1] == 1 && plan.layers[2][0] == 3, "critical path takes priority");
+    kaku heap = ready_heap([4, 9, 4, 7]);
+    push_ready(heap, 2); push_ready(heap, 3); push_ready(heap, 0); push_ready(heap, 1);
+    testing.expect(pop_ready(heap) == 1 && pop_ready(heap) == 3 && pop_ready(heap) == 0 && pop_ready(heap) == 2 && pop_ready(heap) == -1, "descending weight with deterministic ties");
+    testing.expect(plan_tasks([CompileTask { stage: STAGE_LINK, deps: [0], est_ms: 1, chunk: chunk }]).error != "", "reject cycle");
+}
+
+waza test_stage_quotas() -> unit {
+    kaku unix = compute_stage_quotas(9, iie);
+    kaku windows = compute_stage_quotas(9, hai);
+    testing.expect(workers_for_stage(unix, STAGE_FRONTEND) == 9 && workers_for_stage(unix, STAGE_CODEGEN) == 9, "parallel compilation");
+    testing.expect(workers_for_stage(unix, STAGE_LINK) == 4 && workers_for_stage(unix, STAGE_TEST) == 9, "Unix quotas");
+    testing.expect(workers_for_stage(windows, STAGE_LINK) == 4 && workers_for_stage(windows, STAGE_TEST) == 2, "Windows quotas");
+    kaku serial = compute_stage_quotas(0, hai);
+    testing.expect(workers_for_stage(serial, STAGE_LINK) == 1 && workers_for_stage(serial, STAGE_TEST) == 1, "minimum quota");
+}
+
+waza test_ast_transfer_and_body_only_interface() -> unit {
+    kaku before = string.to_bytes("koukai waza value() -> int64 { kaesu 1; }");
+    kaku after = string.to_bytes("koukai waza value() -> int64 { kaesu 2; }");
+    kaku different = string.to_bytes("koukai waza value() -> bool { kaesu hai; }");
+    kaku initial = parser.parse(before);
+    kaku restored = decode_ast(encode_ast(initial));
+    moshi (restored == mu) { testing.fail("AST was not transferred"); kaesu; }
+    testing.expect(digest(encode_ast(initial)) == digest(encode_ast(restored)), "AST wire round trip");
+    kaku a = summarize("unit.mio", before, initial);
+    kaku b = summarize("unit.mio", after, parser.parse(after));
+    kaku c = summarize("unit.mio", different, parser.parse(different));
+    testing.expect(a.body != b.body && a.iface == b.iface && a.iface != c.iface, "separate interface and body changes");
+}

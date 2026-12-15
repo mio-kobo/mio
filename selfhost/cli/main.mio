@@ -1,3 +1,4 @@
+yobu "selfhost/shio";
 yobu "selfhost/fmtcmd";
 yobu "kiso/os";
 yobu "selfhost/bunkopath";
@@ -232,6 +233,9 @@ waza report_recording_path(language: string, path: string) -> unit {
 
 waza run() -> unit {
     kaku arguments = os.arguments();
+    moshi (len(arguments) > 1 && arguments[1] == "__shio-parse-worker") {
+        os.exit(shio.parse_worker(arguments)); kaesu;
+    }
     moshi (len(arguments) > 1 && arguments[1] == "__test-worker") {
         os.exit(testrunner.worker(arguments));
         kaesu;
@@ -274,10 +278,23 @@ waza run() -> unit {
     kaku entry = ""; kaku host = pipeline.host_target(); kaku target = host; kaku output = "a.out"; kaku bunko = ""; kaku emit_mochi = iie; kaku gc_stress = iie; kaku observe = iie; kaku symbols = ""; kaku program_args: []string = []; kaku link_options: []string = []; kaku link_raw: []string = []; kaku shared = iie; kaku soname = ""; kaku linker = ""; kaku emit_object = iie; kaku entries: []string = []; kaku at = 2;
     kaku build_kind = "exe"; kaku export_sources: []string = []; kaku export_symbols: []string = [];
     kaku emit_dll = iie;
+    kaku jobs = 1;
+    kaku incremental = iie;
+    kaku shio_options = iie;
     kaku recording = iie;
     kaku record_path = "";
     aida (at < len(args)) {
         kaku option = args[at];
+        moshi (option == "--incremental") {
+            incremental = hai; shio_options = hai; at = at + 1; tsuzuku;
+        }
+        moshi (option == "-j") {
+            moshi (at + 1 >= len(args)) { fail("E_OPTIONS -j requires a positive worker count", 2); kaesu; }
+            kaku count = convert.parse_int(args[at + 1]);
+            moshi (count == mu) { fail("E_OPTIONS -j requires a positive worker count", 2); kaesu; }
+            moshi (count < 1) { fail("E_OPTIONS -j requires a positive worker count", 2); kaesu; }
+            jobs = count; shio_options = hai; at = at + 2; tsuzuku;
+        }
         moshi (option == "--emit=dll") {
             emit_dll = hai;
             at = at + 1;
@@ -396,6 +413,11 @@ waza run() -> unit {
         sore { array.push(entries, option); } } } } }
         at = at + 1;
     }
+    moshi (shio_options && (command != "build" || build_kind != "exe" || shared ||
+        emit_mochi || emit_object || emit_dll || recording || observe || symbols != "" || len(link_raw) != 0 ||
+        string.has_suffix(entry, ".mochi"))) {
+        fail("E_OPTIONS --incremental and -j require a source executable build", 2); kaesu;
+    }
     moshi (recording && (target != "darwin-arm64" || (command != "run" && command != "build") ||
         build_kind != "exe" || shared || emit_object || emit_mochi || emit_dll || symbols != "" ||
         len(link_raw) != 0 || linker != "" || soname != "" || len(export_sources) != 0)) {
@@ -459,7 +481,12 @@ waza run() -> unit {
     }
     kaku compiled = pipeline.NativeBuildResult { bytes: [], error: "" };
     kaku facade = "";
-    moshi (recording) {
+    moshi (incremental || jobs > 1) {
+        kaku cache = "";
+        moshi (incremental) { cache = string.concat(output, ".shio"); }
+        compiled = pipeline.build_shio_source(".", entry, bunko, target, jobs, cache, gc_stress, opts.verbose);
+    }
+    sore { moshi (recording) {
         compiled = pipeline.build_recorded_source(".", entry, bunko, gc_stress, observe, record_path, version_name(), language);
     } sore {
     moshi (emit_dll) {
@@ -507,6 +534,7 @@ waza run() -> unit {
         moshi (target == "windows-arm64") { compiled = pipeline.build_windows_arm64_mochi(input.data, gc_stress); } sore { moshi (target == "darwin-amd64") { compiled = pipeline.build_darwin_amd64_mochi(input.data, gc_stress); } sore { moshi (target == "linux-arm64") { compiled = pipeline.build_linux_arm64_mochi(input.data, gc_stress); } sore { moshi (target == "linux-amd64") { compiled = pipeline.build_linux_mochi_linked(input.data, gc_stress, link_options); } sore { moshi (target == "windows-amd64") { compiled = pipeline.build_windows_mochi(input.data); } sore { compiled = pipeline.build_signed_mochi(input.data); } } } } }
     }
     sore { moshi (target == "windows-arm64") { compiled = pipeline.build_windows_arm64_source(".", entry, bunko, gc_stress); } sore { moshi (target == "darwin-amd64") { compiled = pipeline.build_darwin_amd64_source(".", entry, bunko, gc_stress); } sore { moshi (target == "linux-arm64") { compiled = pipeline.build_linux_arm64_source(".", entry, bunko, gc_stress); } sore { moshi (target == "linux-amd64") { compiled = pipeline.build_linux_source_linked(".", entry, bunko, gc_stress, link_options); } sore { moshi (target == "windows-amd64") { compiled = pipeline.build_windows_source_with_options(".", entry, bunko, gc_stress); } sore { compiled = pipeline.build_signed_source_linked(".", entry, bunko, gc_stress, observe, symbols, link_options); } } } } } }
+    }
     }
     }
     }

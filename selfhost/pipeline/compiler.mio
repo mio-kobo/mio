@@ -1,4 +1,5 @@
 yobu "selfhost/frontend";
+yobu "selfhost/shio";
 yobu "selfhost/i18n";
 yobu "kiso/encoding/mochi";
 yobu "kiso/aot/lower";
@@ -305,4 +306,60 @@ koukai waza build_signed_test(data: []uint8) -> NativeBuildResult {
     // The reporting ABI is the only test-specific image change. Use the same
     // Darwin target selection as build, including its native thread launcher.
     kaesu build_signed_file(linked, iie, iie, "", []);
+}
+// The ordinary target emitters remain the source of native bytes.
+koukai waza build_shio_source(root: string, entry: string, bunko: string, target: string,
+    jobs: int64, cache_path: string, gc_stress: bool, verbose: bool) -> NativeBuildResult {
+    kaku directory = cache_path;
+    kaku identity = "";
+    moshi (directory != "") {
+        kaku image = os.executable_path();
+        moshi (image != mu) {
+            kaku executable = fs.read_all(image);
+            moshi (executable.error == mu) { identity = shio.digest(executable.data); }
+        }
+        moshi (identity == "") { directory = ""; }
+    }
+    kaesu build_shio_with_identity(root, entry, bunko, target, jobs, directory, identity, gc_stress, verbose);
+}
+
+waza build_shio_with_identity(root: string, entry: string, bunko: string, target: string, jobs: int64,
+    directory: string, identity: string, gc_stress: bool, verbose: bool) -> NativeBuildResult {
+    kaku context = string.concat(identity, target);
+    moshi (gc_stress) { context = string.concat(context, "-gc-stress"); }
+    kaku windows = string.has_prefix(host_target(), "windows-");
+    kaku quota = shio.compute_stage_quotas(jobs, windows);
+    kaku build = frontend.ShioBuild {
+        workers: shio.workers_for_stage(quota, shio.STAGE_FRONTEND), temporary_root: temporary_root(),
+        cache_path: directory, context: context, stamp: []
+    };
+    kaku allow_c = target == "darwin-arm64" || target == "linux-amd64";
+    kaku checked = frontend.compile_source_shio(root, entry, bunko, allow_c, build);
+    moshi (checked.error != "") { kaesu NativeBuildResult { bytes: [], error: checked.error }; }
+    kaku decoded = mochi.decode(checked.bytes);
+    kaku file = decoded.value;
+    moshi (decoded.error != mu) { kaesu NativeBuildResult { bytes: [], error: "E_IR frontend produced invalid Mochi" }; }
+    moshi (file == mu) { kaesu NativeBuildResult { bytes: [], error: "E_IR frontend returned no module" }; }
+    kaku reusable = len(build.stamp) > 0 && !has_c_declarations(file) && !mochi.has_win64_c(file);
+    moshi (reusable) {
+        kaku previous = shio.artifact_hit(directory, "native", build.stamp[0]);
+        moshi (len(previous) != 0) {
+            moshi (verbose) { chant("Shio: native cache hit"); }
+            kaesu NativeBuildResult { bytes: previous, error: "" };
+        }
+    }
+    kaku result = emit_shio_native(checked.bytes, file, target, gc_stress);
+    moshi (reusable && result.error == "") {
+        shio.store_artifact(directory, "native", build.stamp[0], result.bytes);
+    }
+    kaesu result;
+}
+
+waza emit_shio_native(data: []uint8, file: mochi.File, target: string, gc_stress: bool) -> NativeBuildResult {
+    moshi (target == "windows-arm64") { kaesu build_windows_arm64_file(file, gc_stress); }
+    moshi (target == "darwin-amd64") { kaesu build_darwin_amd64_file(file, gc_stress); }
+    moshi (target == "linux-arm64") { kaesu build_linux_arm64_file(file, gc_stress); }
+    moshi (target == "linux-amd64") { kaesu build_linux_mochi_linked(data, gc_stress, []); }
+    moshi (target == "windows-amd64") { kaesu build_windows_mochi_with_options(data, gc_stress); }
+    kaesu build_signed_file(file, gc_stress, iie, "", []);
 }
