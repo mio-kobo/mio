@@ -4,6 +4,7 @@ These tests parse the real workflow files; they do not execute GitHub Actions.
 The distribution and package-manager release workflows additionally run these
 checks in CI before any native artifact is accepted.
 """
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -120,9 +121,7 @@ class MacOSQuotaTests(unittest.TestCase):
         self.assertIn("needs.reference.result == 'skipped'", apple['if'])
         self.assertEqual({step['id'] for step in apple['steps'] if 'id' in step},
                          {'quality', 'supplementary', 'seed-native', 'fixtures', 'platform-native', 'packaging'})
-        self.assertEqual({job['name'] for job in quick.values() if job.get('name') in {
-            'Mio CI / required', 'Native / required', 'required', 'Mach-O C fixtures (C host)'}},
-            {'Mio CI / required', 'Native / required', 'required', 'Mach-O C fixtures (C host)'})
+        self.assertEqual(quick['gate']['name'], 'Mio CI / required')
         self.assertEqual(load('web.yml')['jobs']['gate']['name'], 'Web / linux-amd64 + Chromium')
 
         for workflow in ('ci-full.yml', 'native.yml', 'distribution-pr.yml', 'native-ffi-fixtures.yml'):
@@ -247,6 +246,35 @@ class MacOSQuotaTests(unittest.TestCase):
                         self.assertNotEqual(run('ffi-gate', EXPECTED=darwin, FIXTURE_RESULT='skipped').returncode, 0)
                         self.assertNotEqual(run('distribution-gate', EXPECTED='true', DIST_RESULT='success',
                                                 DARWIN_REQUIRED='true', DARWIN_RESULT='skipped').returncode, 0)
+
+    def test_pr_only_gates_cannot_report_required_contexts_in_the_merge_queue(self):
+        jobs = load('ci-pr.yml')['jobs']
+        for job, context in (('native-gate', 'Native / required'), ('distribution-gate', 'required'),
+                             ('ffi-gate', 'Mach-O C fixtures (C host)')):
+            with self.subTest(job=job):
+                self.assertIn("github.event_name == 'pull_request'", jobs[job]['if'])
+                self.assertIn(f"github.event_name == 'pull_request' && '{context}' || 'PR-only / {context}'",
+                              jobs[job]['name'])
+
+    def test_native_attestation_includes_only_images_with_verified_primary_hashes(self):
+        _, verify, attest = load('native.yml')['jobs']['attest']['steps']
+        for valid in (True, False):
+            with self.subTest(valid=valid), TemporaryDirectory() as work:
+                stage = Path(work) / 'stage-a'
+                stage.mkdir()
+                (stage / 'mio-darwin-arm64').write_bytes(b'darwin')
+                (stage / 'mio-windows-amd64.exe').write_bytes(b'windows')
+                (stage / 'mio-windows-arm64.exe').write_bytes(b'secondary')
+                env = dict(os.environ, DARWIN_SHA=sha256(b'darwin').hexdigest(),
+                           WINDOWS_SHA=sha256(b'windows' if valid else b'stale').hexdigest())
+                result = subprocess.run(['bash', '-c', verify['run']], cwd=work, env=env,
+                                        capture_output=True, text=True)
+                if valid:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    subjects = Path(work).glob(attest['with']['subject-path'])
+                    self.assertEqual({path.name for path in subjects}, {'mio-darwin-arm64', 'mio-windows-amd64.exe'})
+                else:
+                    self.assertNotEqual(result.returncode, 0)
 
     def test_seed_cache_mirrors_the_tracked_file_and_checks_the_pin(self):
         apple = load('ci-pr.yml')['jobs']['apple']
