@@ -13,6 +13,8 @@ import time
 import uuid
 import tempfile
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -60,7 +62,7 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def execute(argv, timeout, env=None):
+def execute(argv, timeout, env=None, stop=None):
     """Capture both streams and kill the entire process group on POSIX timeout."""
     started = time.monotonic()
     try:
@@ -96,9 +98,26 @@ def execute(argv, timeout, env=None):
         kill_tree()
         proc.communicate()
         raise SystemExit(128 + signum)
-    previous = signal.signal(signal.SIGTERM, interrupted)
+    # Only the main thread can install signal handlers. Worker processes share
+    # the dispatcher's cancellation event and terminate their own process groups.
+    previous = signal.signal(signal.SIGTERM, interrupted) if stop is None else None
     try:
-        out, err = proc.communicate(timeout=timeout)
+        if stop is None:
+            out, err = proc.communicate(timeout=timeout)
+        else:
+            deadline = started + timeout
+            while True:
+                if stop.is_set():
+                    kill_tree()
+                    out, err = proc.communicate()
+                    return 2, out, err, "NOT_RUN", "interrupted", round((time.monotonic() - started) * 1000)
+                remaining = deadline - time.monotonic()
+                try:
+                    out, err = proc.communicate(timeout=max(0, min(remaining, 0.25)))
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
         code = proc.returncode
         status = "PASS" if code == 0 else "FAIL"
     except subprocess.TimeoutExpired:
@@ -110,7 +129,8 @@ def execute(argv, timeout, env=None):
         proc.communicate()
         raise
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
     if status == "FAIL" and not reason:
         reason = "process exited with code " + str(code)
     return code, out, err, status, reason, round((time.monotonic() - started) * 1000)
@@ -264,8 +284,9 @@ def discover():
             for field in ("required_checks", "requires"):
                 if not isinstance(data.get(field, []), list) or not all(isinstance(v, str) and v for v in data.get(field, [])):
                     raise ValueError("invalid module " + field + ": " + name)
-            if not isinstance(data.get("standalone", False), bool):
-                raise ValueError("invalid standalone flag: " + name)
+            for field in ("standalone", "serial"):
+                if field in data and not isinstance(data[field], bool):
+                    raise ValueError(f"invalid {field} flag: {name}")
             if "module_timeout" in data and (isinstance(data["module_timeout"], bool) or
                     not isinstance(data["module_timeout"], (int, float)) or not 0 < data["module_timeout"] <= 21600):
                 raise ValueError("invalid module_timeout: " + name)
@@ -320,6 +341,77 @@ def inventory():
             for m in modules.values()]
 
 
+def run_module(task, target, suite, timeout, stop=None):
+    module, item, work, module_env, required = task
+    checks = Path(module_env["MIO_CI_CHECKS"])
+    engine = item["engine"]
+    args = ["bash", module["script"], target, suite], module.get("module_timeout", timeout), module_env
+    code, out, err, _, reason, duration = execute(*args) if stop is None else execute(*args, stop=stop)
+    (work / "module.log").write_bytes(out + err)
+    try:
+        records = [json.loads(line) for line in checks.read_text(encoding="utf-8").splitlines()] if checks.exists() else []
+        if any(not isinstance(r, dict) or r.get("status") not in ("PASS", "FAIL", "SKIP", "NOT_RUN") or not r.get("name") for r in records):
+            raise ValueError("invalid check record")
+    except (ValueError, TypeError) as error:
+        records = [dict(name="check-protocol", status="NOT_RUN", reason=str(error))]
+        code = 2
+    for name in required:
+        if not any(record["name"] == name for record in records):
+            records.append(dict(name=name, status="NOT_RUN", reason="required layer did not execute"))
+    if engine == "native" and not any(r.get("kind") == "mio" and r.get("layer") == "native" for r in records):
+        records.append(dict(name="native-protocol", status="NOT_RUN", reason="native module did not execute a Mio check"))
+    item.update(checks=records, duration_ms=duration, exit_code=code, artifacts=[str(work / "module.log")])
+    if code or any(c["status"] == "FAIL" for c in records):
+        item.update(status="FAIL" if any(c["status"] == "FAIL" for c in records) or code != 2 else "NOT_RUN", reason=reason)
+        return 2 if code == 2 else 1
+    elif not records or any(c["status"] != "PASS" for c in records):
+        item.update(status="NOT_RUN", reason="module did not complete required checks")
+        return 2
+    item["status"] = "PASS"
+    item.pop("reason", None)
+    return 0
+
+
+def run_modules(tasks, target, suite, timeout, jobs):
+    """Run audited modules concurrently, draining the pool at every serial barrier."""
+    result = 0
+    parallel = []
+
+    def announce(task, code):
+        nonlocal result
+        result = max(result, code)
+        print((task[2] / "module.log").read_text(encoding="utf-8", errors="replace"), end="", flush=True)
+
+    def drain():
+        if not parallel:
+            return
+        stop = threading.Event()
+        pool = ThreadPoolExecutor(max_workers=jobs)
+
+        def interrupted(signum, _frame):
+            stop.set()
+            raise SystemExit(128 + signum)
+
+        previous = signal.signal(signal.SIGTERM, interrupted)
+        try:
+            for task, code in zip(parallel, pool.map(lambda task: run_module(task, target, suite, timeout, stop), parallel)):
+                announce(task, code)
+        finally:
+            stop.set()
+            pool.shutdown(wait=True, cancel_futures=True)
+            signal.signal(signal.SIGTERM, previous)
+        parallel.clear()
+
+    for task in tasks:
+        if jobs == 1 or task[0].get("serial", True):
+            drain()
+            announce(task, run_module(task, target, suite, timeout))
+        else:
+            parallel.append(task)
+    drain()
+    return result
+
+
 def run(args):
     started = time.monotonic()
     directory = Path(os.environ.get("MIO_CI_RESULTS", ROOT / "build/ci-results")).expanduser().resolve() / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8])
@@ -340,8 +432,18 @@ def run(args):
             if revision.returncode == 0 and dirty.returncode == 0:
                 report["source_revision"] = revision.stdout.decode().strip()
                 report["source_worktree_dirty"] = bool(dirty.stdout.strip())
+        jobs_setting = os.environ.get("MIO_CI_JOBS", "1")
+        if args[:1] == ["--jobs"]:
+            if len(args) < 2:
+                raise ValueError("--jobs requires a positive integer")
+            jobs_setting, args = args[1], args[2:]
+            report.update(target=args[0] if args else "", module=args[1] if len(args) > 1 else "",
+                          suite=args[2] if len(args) > 2 else "")
+        jobs = int(jobs_setting)
+        if jobs < 1:
+            raise ValueError("--jobs requires a positive integer")
         if len(args) != 3:
-            raise ValueError("usage: bash scripts/ci/run.sh <linux-amd64|macos-arm64> <module[,module...]|all> <quick|full|all|module-suite>")
+            raise ValueError("usage: bash scripts/ci/run.sh [--jobs N] <linux-amd64|macos-arm64> <module[,module...]|all> <quick|full|all|module-suite>")
         target, selected, suite = args
         module_timeout = timeout_value("MIO_CI_MODULE_TIMEOUT", "7200")
         timeout_value("MIO_CI_CHECK_TIMEOUT", "2400")
@@ -375,6 +477,7 @@ def run(args):
         seed = Path(seed_env) if seed_env is not None else (ROOT / "bootstrap/seeds/native-v21" / ACTIVE_SEED.asset_name)
         seed_valid = None
         exit_code = 0
+        pending = []
         for module, item in zip(chosen, report["checks"]):
             if target not in module["targets"] or suite not in module["suites"]:
                 item.update(status="SKIP", reason=module.get("skip_reason", "not supported for this target/suite; see testing.md"))
@@ -386,7 +489,7 @@ def run(args):
             if module.get("covered_by") in report["selected_modules"] and delegated(module, modules, target, suite):
                 item.update(status="SKIP", reason="native tests delegated to recursive package check: " + module["covered_by"])
                 continue
-            work = directory / module["module"].replace("/", "-")
+            work = directory / module["module"].replace("/", "__")
             work.mkdir()
             checks = work / "checks.jsonl"
             module_env = dict(env, MIO_CI_MODULE_DIR=str(work), MIO_CI_CHECKS=str(checks))
@@ -448,31 +551,12 @@ def run(args):
                                 checks=[dict(name=name, status="NOT_RUN", reason="reference compiler unavailable") for name in required])
                     exit_code = max(exit_code, 1 if any(b["status"] == "FAIL" for b in reference_build.values()) else 2)
                     continue
-            code, out, err, status, reason, duration = execute(["bash", module["script"], target, suite], module.get("module_timeout", module_timeout), module_env)
-            (work / "module.log").write_bytes(out + err)
-            print((out + err).decode(errors="replace"), end="", flush=True)
-            try:
-                records = [json.loads(line) for line in checks.read_text(encoding="utf-8").splitlines()] if checks.exists() else []
-                if any(not isinstance(r, dict) or r.get("status") not in ("PASS", "FAIL", "SKIP", "NOT_RUN") or not r.get("name") for r in records):
-                    raise ValueError("invalid check record")
-            except (ValueError, TypeError) as error:
-                records = [dict(name="check-protocol", status="NOT_RUN", reason=str(error))]
-                code = 2
-            for name in required:
-                if not any(record["name"] == name for record in records):
-                    records.append(dict(name=name, status="NOT_RUN", reason="required layer did not execute"))
-            if engine == "native" and not any(r.get("kind") == "mio" and r.get("layer") == "native" for r in records):
-                records.append(dict(name="native-protocol", status="NOT_RUN", reason="native module did not execute a Mio check"))
-            item.update(checks=records, duration_ms=duration, exit_code=code, artifacts=[str(work / "module.log")])
-            if code or any(c["status"] == "FAIL" for c in records):
-                item.update(status="FAIL" if any(c["status"] == "FAIL" for c in records) or code != 2 else "NOT_RUN", reason=reason)
-                exit_code = max(exit_code, 2 if code == 2 else 1)
-            elif not records or any(c["status"] != "PASS" for c in records):
-                item.update(status="NOT_RUN", reason="module did not complete required checks")
-                exit_code = 2
-            else:
-                item["status"] = "PASS"
-                item.pop("reason", None)
+            if jobs > 1 and not module.get("serial", True):
+                temporary = work / "tmp"
+                temporary.mkdir()
+                module_env.update(TMPDIR=str(temporary), TMP=str(temporary), TEMP=str(temporary))
+            pending.append((module, item, work, module_env, required))
+        exit_code = max(exit_code, run_modules(pending, target, suite, module_timeout, jobs))
         if not any(item["status"] == "PASS" for item in report["checks"]) and exit_code == 0:
             exit_code = 2
             report["reason"] = "no module actually executed and passed"

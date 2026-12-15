@@ -113,6 +113,55 @@ class ContractTests(unittest.TestCase):
             report = json.loads(next(Path(directory).glob("*/report.json")).read_text())
             return code, report
 
+    def test_parallel_dispatch_matches_serial_report_and_drains_before_serial_module(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task = root / "task.py"
+            task.write_text(
+                "import os, pathlib, sys, tempfile, time\n"
+                "pathlib.Path(tempfile.gettempdir(), 'fixed-output').open('x').close()\n"
+                "with open(os.environ['EVENTS'], 'a') as stream: print('start', sys.argv[1], file=stream)\n"
+                "time.sleep(0.4)\n"
+                "pathlib.Path(tempfile.gettempdir(), 'fixed-output').unlink()\n"
+                "with open(os.environ['EVENTS'], 'a') as stream: print('end', sys.argv[1], file=stream)\n",
+                encoding="utf-8",
+            )
+            modules = {}
+            for name in ("one", "two", "three", "exclusive", "after"):
+                script = root / f"{name}.sh"
+                script.write_text(
+                    f'exec "$PYTHON" "{HERE / "runner.py"}" check command witness "$PYTHON" "{task}" {name}\n',
+                    encoding="utf-8",
+                )
+                modules[name] = dict(module=name, script=str(script), engine="infrastructure",
+                                     targets=["linux-amd64"], suites=["quick"], required_checks=["witness"],
+                                     serial=name == "exclusive")
+            reports = []
+            for jobs in (1, 3):
+                events = root / f"events-{jobs}"
+                code, report = self.dispatch(modules, MIO_CI_JOBS=str(jobs), TMPDIR=str(root), EVENTS=str(events))
+                self.assertEqual(code, 0, report)
+                reports.append((report["status"], report["selected_modules"], report["summary"], [
+                    (row["module"], row["status"], [(check["name"], check["status"]) for check in row["checks"]])
+                    for row in report["checks"]
+                ]))
+                active = set()
+                peak = 0
+                for event in events.read_text().splitlines():
+                    operation, name = event.split()
+                    if operation == "start":
+                        if name == "exclusive":
+                            self.assertFalse(active)
+                        self.assertNotIn("exclusive", active)
+                        active.add(name)
+                        peak = max(peak, len(active))
+                    else:
+                        active.remove(name)
+                self.assertFalse(active)
+                self.assertLessEqual(peak, jobs)
+                self.assertGreaterEqual(peak, 1 if jobs == 1 else 2)
+            self.assertEqual(*reports)
+
     def test_all_skipped_is_not_success(self):
         modules = {"fake": dict(module="fake", engine="infrastructure", targets=["macos-arm64"], suites=["quick"])}
         code, report = self.dispatch(modules)
@@ -448,9 +497,101 @@ exit "$result"
         result = plan.select(["docs/testing.md", "CONTRIBUTING.md"], runner.discover())
         self.assertEqual(result["mode"], "documentation")
         self.assertEqual((result["native_modules"], result["reference_modules"]), ([], []))
-        gate = plan.gate(result, "success", "skipped", "skipped")
+        gate = plan.gate(result, "success", "skipped", "skipped", "skipped", "skipped")
         self.assertEqual(gate["status"], "PASS")
-        self.assertEqual([c["status"] for c in gate["checks"]], ["PASS", "SKIP", "SKIP"])
+        self.assertTrue(gate["docs_only"])
+        self.assertEqual(result["infrastructure_modules"], [])
+        self.assertEqual([c["status"] for c in gate["checks"]], ["PASS", "SKIP", "SKIP", "SKIP", "SKIP"])
+        self.assertEqual(plan.gate(result, "success", "skipped", "skipped", "skipped", "failure")["status"], "FAIL")
+        self.assertEqual(plan.gate(result, "failure", "skipped", "skipped")["status"], "FAIL")
+
+    def test_ci_routes_real_paths_and_gates_quick_jobs(self):
+        root = HERE.parents[1]
+        cases = (
+            ("docs", ("docs/testing.md", ".github/ISSUE_TEMPLATE/config.yml", "LICENSE"), (), "", False, False),
+            ("Darwin toolkit", ("selfhost/trace/check.mio", "selfhost/pipeline/dylib.mio"),
+             ("darwin-arm64",), "macos-arm64", False, False),
+            ("Linux x86-64", ("selfhost/pipeline/shared_linux.mio", "bunko/kiso/aot/lowerlinux/cabi_sysv.mio"),
+             ("linux-amd64",), "linux-amd64", False, False),
+            ("Windows x86-64", ("scripts/package_managers/windows.py", "bunko/kiso/aot/lowerwin/lowerwin.mio"),
+             ("windows-amd64",), "", False, False),
+            ("Darwin Intel", ("bunko/kiso/aot/lowerlinux/darwinabi.mio", ".github/workflows/native-darwin-amd64.yml"),
+             ("darwin-amd64",), "", False, False),
+            ("ARM64 shared", ("bunko/kiso/aot/lower/worker_roots.mio", "bunko/kiso/aot/lower/generational.mio"),
+             ("darwin-arm64",), "macos-arm64", False, False),
+            ("shared frontend", ("selfhost/cli/main.mio", "go.mod"),
+             ("darwin-arm64", "linux-amd64"), "linux-amd64", True, False),
+            ("Linux ARM64", ("bunko/kiso/aot/linuxarm64/linuxarm64.mio",), ("linux-arm64",), "", False, False),
+            ("Windows ARM64", ("bunko/kiso/aot/winarm64/winarm64.mio",), ("windows-arm64",), "", False, False),
+            ("packaging", ("scripts/distribution/package.py",), (), "", False, True),
+            ("mixed platforms", ("selfhost/pipeline/dylib.mio", "selfhost/pipeline/shared_linux.mio"),
+             ("darwin-arm64", "linux-amd64"), "linux-amd64", False, False),
+        )
+        modules = runner.discover()
+        for name, paths, targets, quality, web, distribution in cases:
+            with self.subTest(name=name):
+                for path in paths:
+                    self.assertTrue((root / path).is_file(), path)
+                route = plan.path_scope.route(paths)
+                self.assertEqual(tuple(route["targets"]), targets)
+                self.assertEqual(route["web"], web)
+                self.assertEqual(route["distribution"], distribution)
+                self.assertEqual(route["bootstrap"], bool(targets))
+                self.assertEqual([job["target"] for job in route["followers"]],
+                                 [target for target in targets if target in plan.path_scope.FOLLOWERS])
+                quick = plan.select(paths, modules, native_verification="deferred")
+                self.assertEqual(quick["quality_target"], quality)
+                self.assertEqual(bool(quick["macos_modules"]), "darwin-arm64" in targets)
+                self.assertEqual(bool(quick["reference_modules"]), "linux-amd64" in targets)
+                self.assertFalse(quick["native_modules"])
+                required = dict(reference=bool(quick["reference_modules"]),
+                                macos=bool(quick["macos_modules"]), quality=bool(quality))
+                results = {job: "success" if enabled else "skipped" for job, enabled in required.items()}
+                self.assertEqual(plan.gate(quick, "success", "skipped", **results)["status"], "PASS")
+                for job, enabled in required.items():
+                    if enabled:
+                        self.assertNotEqual(
+                            plan.gate(quick, "success", "skipped", **dict(results, **{job: "skipped"}))["status"],
+                            "PASS",
+                        )
+
+    def test_ci_unreliable_scopes_and_qualification_request_all_six(self):
+        scope = plan.path_scope
+        for paths, event, comprehensive in (
+                ([], "pull_request", False), (["README.md"], "merge_group", False),
+                ([], "schedule", False), ([], "workflow_dispatch", True)):
+            with self.subTest(event=event):
+                result = scope.route(paths, event, comprehensive)
+                self.assertFalse(result["docs_only"])
+                self.assertEqual(set(result["targets"]), set(scope.PLATFORM_PATHS))
+                self.assertTrue(result["distribution"])
+        self.assertEqual(tuple(scope.route([], "workflow_dispatch")["targets"]), scope.PRIMARY)
+
+    def test_pr_git_diff_reports_both_sides_of_renames_and_rejects_wrong_base(self):
+        scope = plan.path_scope
+        with tempfile.TemporaryDirectory() as directory, patch.object(scope, "ROOT", Path(directory)):
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=directory, stderr=subprocess.DEVNULL).decode().strip()
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "CI test")
+            git("config", "user.email", "ci@example.test")
+            git("config", "commit.gpgsign", "false")
+            src = Path(directory) / "compiler.mio"
+            src.write_text("source")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("switch", "-qc", "pr")
+            git("mv", "compiler.mio", "README.md")
+            git("commit", "-qm", "move source")
+            git("switch", "-q", "main")
+            git("merge", "-q", "--no-ff", "pr")
+            head = git("rev-parse", "HEAD")
+            self.assertEqual(set(scope.changed_paths(base, head)), {"compiler.mio", "README.md"})
+            self.assertFalse(scope.route(scope.changed_paths(base, head))["docs_only"])
+            with self.assertRaises(ValueError):
+                scope.changed_paths(head, head)
 
     def test_quick_test_only_scope_keeps_core_and_affected_package(self):
         result = plan.select(["bunko/kiso/math/math_test.mio"], runner.discover())
@@ -463,7 +604,7 @@ exit "$result"
         modules = runner.discover()
         complete = set(plan.select([], modules)["native_modules"])
         for path in ("selfhost/pipeline/compiler.mio", "bunko/kiso/runtime/gc/mock_test.mio",
-                     "bunko/kiso/aot/arm64/arm64_test.mio", "bunko/kiso/math/math.mio",
+                     "bunko/kiso/math/math.mio",
                      "bunko/kiso/math/ci-module.json", "go.mod", ".github/workflows/ci-pr.yml",
                      "bunko/kiso/new/removed_test.mio", "unknown.file"):
             with self.subTest(path=path):
@@ -482,24 +623,20 @@ exit "$result"
         self.assertIn("new-reference", result["reference_modules"])
 
     def test_diff_failure_never_becomes_docs_only(self):
-        def git(*args):
-            if args[0] == "diff":
-                raise subprocess.CalledProcessError(1, args)
-            return b"a" * 40
-        with patch.object(plan, "git", side_effect=git):
+        with patch.object(plan.path_scope, "changed_paths", side_effect=subprocess.CalledProcessError(1, "git diff")):
             result = plan.make_plan("base", "head")
         self.assertEqual(result["mode"], "full-quick")
-        self.assertIn("unreliable", result["reason"])
+        self.assertIn("unavailable", result["reason"])
 
     def test_required_quick_job_cannot_skip_cancel_or_fail_to_green(self):
         result = plan.select(["go.mod"], runner.discover())
         for job_result in ("skipped", "cancelled", "failure", "", "pending"):
             with self.subTest(result=job_result):
-                self.assertNotEqual(plan.gate(result, "success", job_result, "success")["status"], "PASS")
-                self.assertNotEqual(plan.gate(result, job_result, "success", "success")["status"], "PASS")
-                self.assertNotEqual(plan.gate(result, "success", "success", job_result)["status"], "PASS")
-        self.assertEqual(plan.gate(result, "success", "skipped", "success")["status"], "NOT_RUN")
-        self.assertEqual(plan.gate(result, "success", "success", "success")["status"], "PASS")
+                self.assertNotEqual(plan.gate(result, "success", job_result, "success", quality="success")["status"], "PASS")
+                self.assertNotEqual(plan.gate(result, job_result, "success", "success", quality="success")["status"], "PASS")
+                self.assertNotEqual(plan.gate(result, "success", "success", job_result, quality="success")["status"], "PASS")
+        self.assertEqual(plan.gate(result, "success", "skipped", "success", quality="success")["status"], "NOT_RUN")
+        self.assertEqual(plan.gate(result, "success", "success", "success", quality="success")["status"], "PASS")
         with self.assertRaises(ValueError):
             plan.gate({}, "success", "success", "success")
 
@@ -571,25 +708,25 @@ exit "$result"
 
     def test_deferred_gate_passes_on_supplementary_checks_but_never_reports_native_pass(self):
         result = plan.select(["go.mod"], runner.discover(), native_verification="deferred")
-        report = plan.gate(result, "success", "skipped", "success", "success")
+        report = plan.gate(result, "success", "skipped", "success", "success", quality="success")
         self.assertEqual(report["status"], "PASS")
         self.assertEqual(report["native_verification"]["status"], "NOT_RUN")
         self.assertIn("does not mean Mio native tests passed", report["note"])
         for job_result in ("failure", "cancelled", "skipped", ""):
-            self.assertNotEqual(plan.gate(result, "success", "skipped", "success", job_result)["status"], "PASS")
-            self.assertNotEqual(plan.gate(result, "success", "skipped", job_result, "success")["status"], "PASS")
-            self.assertNotEqual(plan.gate(result, job_result, "skipped", "success", "success")["status"], "PASS")
-        self.assertEqual(plan.gate(result, "success", "skipped", "success", "failure")["status"], "FAIL")
+            self.assertNotEqual(plan.gate(result, "success", "skipped", "success", job_result, quality="success")["status"], "PASS")
+            self.assertNotEqual(plan.gate(result, "success", "skipped", job_result, "success", quality="success")["status"], "PASS")
+            self.assertNotEqual(plan.gate(result, job_result, "skipped", "success", "success", quality="success")["status"], "PASS")
+        self.assertEqual(plan.gate(result, "success", "skipped", "success", "failure", quality="success")["status"], "FAIL")
         # A native job result cannot turn the deferred native state into a pass.
-        self.assertEqual(plan.gate(result, "success", "success", "success", "success")["native_verification"]["status"], "NOT_RUN")
+        self.assertEqual(plan.gate(result, "success", "success", "success", "success", quality="success")["native_verification"]["status"], "NOT_RUN")
 
     def test_enabled_gate_still_requires_the_native_job(self):
         result = plan.select(["go.mod"], runner.discover(), native_verification="enabled")
-        self.assertEqual(plan.gate(result, "success", "success", "success")["status"], "PASS")
+        self.assertEqual(plan.gate(result, "success", "success", "success", quality="success")["status"], "PASS")
         for job_result in ("skipped", "cancelled", ""):
-            self.assertEqual(plan.gate(result, "success", job_result, "success")["status"], "NOT_RUN")
-        self.assertEqual(plan.gate(result, "success", "failure", "success")["status"], "FAIL")
-        self.assertEqual(plan.gate(result, "success", "success", "success")["native_verification"]["status"], "PASS")
+            self.assertEqual(plan.gate(result, "success", job_result, "success", quality="success")["status"], "NOT_RUN")
+        self.assertEqual(plan.gate(result, "success", "failure", "success", quality="success")["status"], "FAIL")
+        self.assertEqual(plan.gate(result, "success", "success", "success", quality="success")["native_verification"]["status"], "PASS")
 
     def test_full_plan_defers_native_modules_and_keeps_every_other_module(self):
         modules = runner.discover()
@@ -723,11 +860,13 @@ exit "$result"
     def test_native_workflow_never_hides_failures_and_names_the_hosted_runners(self):
         import re
         root = HERE.parents[1] / ".github" / "workflows"
-        text = (root / "native.yml").read_text(encoding="utf-8")
+        text = (root / "native-platforms.yml").read_text(encoding="utf-8")
         for forbidden in ("continue-on-error", "|| true", "self-hosted", "MIO_NATIVE_SEED"):
             self.assertNotIn(forbidden, text)
-        for runner_name in ("ubuntu-24.04", "macos-15", "windows-2025"):
-            self.assertIn(runner_name, text)
+        self.assertIn("ubuntu-24.04", text)
+        self.assertEqual({job["runner"] for job in plan.path_scope.FOLLOWERS.values()}, {"macos-15", "windows-2025"})
+        self.assertIn("needs.scope.outputs.followers", text)
+        self.assertIn("needs.scope.outputs.windows_followers", text)
         names = re.findall(r"upload-artifact@v4\n(?:\s+if: .*\n)?\s+with:\n\s+name: (.*)\n", text)
         self.assertGreaterEqual(len(names), 4)
         self.assertEqual(len(names), len(set(names)))
@@ -781,6 +920,81 @@ exit "$result"
                 with patch.object(native, "run", side_effect=self.fake_run(text, code)):
                     native.native_mio_test(report, "mio", skips_allowed=True)
                 self.assertEqual(report.checks[0]["status"], expected, text)
+
+    def test_batch_test_targets_partitions_clean_subtrees_for_all_targets(self):
+        all_pkgs = native.test_packages()
+        for target in native.TARGETS.values():
+            with self.subTest(target=target):
+                eligible = [p for p in all_pkgs
+                            if not native.TARGET_ONLY_PACKAGES.get(p) or target in native.TARGET_ONLY_PACKAGES[p]]
+                ineligible = set(all_pkgs) - set(eligible)
+                batches = native.batch_test_targets(all_pkgs, eligible)
+                covered = [pkg for _, pkgs in batches for pkg in pkgs]
+                self.assertEqual(sorted(covered), sorted(eligible))
+                self.assertEqual(len(covered), len(set(covered)))
+                for arg, pkgs in batches:
+                    if arg.endswith("/..."):
+                        prefix = arg[:-4]
+                        self.assertGreaterEqual(len(pkgs), 2)
+                        for bad in ineligible:
+                            self.assertFalse(bad == prefix or bad.startswith(prefix + "/"), (target, arg, bad))
+                    else:
+                        self.assertEqual(pkgs, [arg])
+        linux_batches = dict(native.batch_test_targets(all_pkgs, all_pkgs))
+        self.assertEqual(set(linux_batches), {"bunko/...", "selfhost/..."})
+
+    def test_native_mio_test_batched_json_records_per_package_results(self):
+        pkgs = ["bunko/a", "bunko/b", "bunko/c", "bunko/d"]
+        payload = {
+            "schema_version": 1,
+            "packages": [
+                {"path": "bunko/a", "status": "passed", "tests": [{"name": "t1", "status": "passed", "duration_ms": 120}]},
+                {"path": "bunko/b", "status": "passed", "tests": [
+                    {"name": "t1", "status": "passed", "duration_ms": 50},
+                    {"name": "t2", "status": "skipped", "skip_reason": "macOS only", "duration_ms": 0},
+                ]},
+                {"path": "bunko/c", "status": "failed", "tests": [
+                    {"name": "t1", "status": "failed", "failures": [{"code": "E0602", "message": "boom"}], "duration_ms": 30},
+                ]},
+                # bunko/d intentionally omitted to verify missing packages fail closed
+            ],
+            "summary": {"status": "failed", "passed": 2, "failed": 1, "duration_ms": 200},
+        }
+        seen_argv = []
+        def fake_batch(report, label, argv, **kwargs):
+            seen_argv.append(argv)
+            return 1, json.dumps(payload), "", 0.2
+        with tempfile.TemporaryDirectory() as directory, patch.object(native, "test_packages", return_value=pkgs), \
+             patch.dict(os.environ, {"MIO_TEST_JOBS": "4"}):
+            report = self.native_report(directory, "linux-amd64")
+            with patch.object(native, "run", side_effect=fake_batch):
+                ok = native.native_mio_test(report, "mio", skips_allowed=True, target="linux-amd64")
+            self.assertFalse(ok)
+            self.assertEqual(len(seen_argv), 1)
+            self.assertIn("bunko/...", seen_argv[0])
+            self.assertIn("-j=4", seen_argv[0])
+            self.assertIn("--format=json", seen_argv[0])
+            by_name = {c["name"]: c for c in report.checks}
+            self.assertEqual(by_name["mio-test bunko/a"]["status"], "PASS")
+            self.assertEqual(by_name["mio-test bunko/b"]["status"], "SKIP")
+            self.assertFalse(by_name["mio-test bunko/b"]["required"])
+            self.assertEqual(by_name["mio-test bunko/b (non-skipped)"]["status"], "PASS")
+            self.assertEqual(by_name["mio-test bunko/c"]["status"], "FAIL")
+            self.assertIn("boom", by_name["mio-test bunko/c"]["reason"])
+            self.assertEqual(by_name["mio-test bunko/d"]["status"], "FAIL")
+            self.assertIn("missing", by_name["mio-test bunko/d"]["reason"])
+            # When skips_allowed=False (darwin-arm64), a skipped package is a required FAIL.
+            report2 = self.native_report(directory, "darwin-arm64")
+            with patch.object(native, "run", side_effect=fake_batch):
+                native.native_mio_test(report2, "mio", skips_allowed=False, target="darwin-arm64")
+            by_name2 = {c["name"]: c for c in report2.checks}
+            self.assertEqual(by_name2["mio-test bunko/b"]["status"], "FAIL")
+            self.assertTrue(by_name2["mio-test bunko/b"]["required"])
+            # Invalid JSON fails every package in the batch.
+            report3 = self.native_report(directory, "linux-amd64")
+            with patch.object(native, "run", side_effect=self.fake_run("not-json", 2)):
+                self.assertFalse(native.native_mio_test(report3, "mio", skips_allowed=True, target="linux-amd64"))
+            self.assertEqual([c["status"] for c in report3.checks], ["FAIL"] * len(pkgs))
 
     def test_native_report_selection_uses_latest_attempt_per_target(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1300,6 +1514,113 @@ class SeedVerificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             missing = Path(directory) / "missing-seed"
             self.assertEqual(self.seed_source.main(["--check", "--path", str(missing)]), 2)
+
+
+class CrossStageAAndRuntimeABITests(unittest.TestCase):
+    def test_cross_targets_include_secondary_platforms_and_workflows_wire_stage_a(self):
+        native_platforms = load("ci_native_platforms", HERE / "native_platforms.py")
+        self.assertEqual(
+            native_platforms.CROSS_TARGETS,
+            ("darwin-arm64", "windows-amd64", "darwin-amd64", "linux-arm64", "windows-arm64"),
+        )
+        root = HERE.parents[1]
+        platforms_yml = (root / ".github/workflows/native-platforms.yml").read_text(encoding="utf-8")
+        for key in ("darwin_amd64", "linux_arm64", "windows_arm64"):
+            self.assertIn(f"{key}: ${{{{ steps.native.outputs.{key} }}}}", platforms_yml)
+            self.assertIn(f"stage_a_sha: ${{{{ needs.bootstrap.outputs.{key} }}}}", platforms_yml)
+        for wf in ("native-arm64.yml", "native-darwin-amd64.yml", "native-windows-arm64.yml"):
+            text = (root / ".github/workflows" / wf).read_text(encoding="utf-8")
+            self.assertIn("stage_a_artifact:", text)
+            self.assertIn("if: inputs.stage_a_artifact != ''", text)
+            self.assertIn("--stage-a build/stage-a/", text)
+        ci_full = (root / ".github/workflows/ci-full.yml").read_text(encoding="utf-8")
+        self.assertIn("go-bootstrap-reference full", ci_full)
+
+    def test_start_from_stage_a_and_cross_equals_native(self):
+        native_platforms = load("ci_native_platforms", HERE / "native_platforms.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seeds = root / "stage-a"
+            seeds.mkdir()
+            stage_a = seeds / "mio-linux-arm64"
+            stage_a.write_bytes(b"stage-a-binary")
+            digest = native_platforms.sha256(stage_a)
+            (seeds / "manifest.json").write_text(json.dumps({"linux-arm64": {"sha256": digest}}))
+            out = root / "out"
+            report = native_platforms.Report("linux-arm64", out)
+            work = out / "work"
+            work.mkdir()
+            fake_cli = work / "mio-B"
+            with patch.object(native_platforms, "smoke"), \
+                 patch.object(native_platforms, "cli_chain", return_value=fake_cli):
+                report.hashes["cli-B"] = digest
+                cli, done = native_platforms.start_from_stage_a(report, "linux-arm64", work, str(stage_a), digest, False)
+                self.assertIsNone(done)
+                self.assertEqual(cli, fake_cli)
+                native_platforms.check_cross_equals_native(report)
+            self.assertEqual([c["status"] for c in report.checks if c["name"] in ("stage-a-sha256", "cross-equals-native")],
+                             ["PASS", "PASS"])
+
+            bad_report = native_platforms.Report("linux-arm64", root / "bad-out")
+            (root / "bad-out/work").mkdir(parents=True)
+            cli, done = native_platforms.start_from_stage_a(bad_report, "linux-arm64", root / "bad-out/work", str(stage_a), "0" * 64, False)
+            self.assertIsNone(cli)
+            self.assertEqual(done, 1)
+
+    def test_runtime_abi_resolve_jobs_and_deterministic_parallel_order(self):
+        abi = load("runtime_abi_run", HERE.parents[1] / "tests/runtime-abi/run.py")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MIO_RUNTIME_ABI_JOBS", None)
+            with patch.object(abi.os, "cpu_count", return_value=8):
+                self.assertEqual(abi.resolve_jobs(), 3)
+            with patch.object(abi.os, "cpu_count", return_value=2):
+                self.assertEqual(abi.resolve_jobs(), 2)
+        with patch.dict(os.environ, {"MIO_RUNTIME_ABI_JOBS": "1"}):
+            self.assertEqual(abi.resolve_jobs(), 1)
+        with patch.dict(os.environ, {"MIO_RUNTIME_ABI_JOBS": "4"}):
+            self.assertEqual(abi.resolve_jobs(), 4)
+        for bad in ("0", "-1", "abc"):
+            with patch.dict(os.environ, {"MIO_RUNTIME_ABI_JOBS": bad}):
+                with self.assertRaises(SystemExit):
+                    abi.resolve_jobs()
+
+        # Verify parallel execution preserves deterministic case ordering and isolates cwd per case
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            fake_mio = tmp / "mio"
+            fake_mio.write_text("#!/bin/sh\nexit 0\n")
+            fake_mio.chmod(0o755)
+            out1 = tmp / "out-serial"
+            out2 = tmp / "out-parallel"
+
+            def fake_run(argv, timeout, cwd=None, env=None):
+                if len(argv) >= 2 and str(argv[1]) == "build":
+                    out_flag = argv.index("-o")
+                    target_path = Path(argv[out_flag + 1])
+                    target_path.write_text("#!/bin/sh\nexit 0\n")
+                    return 0, b"built\n", b"", 0.01, False
+                case_name = Path(argv[0]).name.rsplit("-", 1)[0]
+                expected = (HERE.parents[1] / "tests/runtime-abi/cases" / f"{case_name}.expected").read_bytes()
+                return 0, expected, b"", 0.01, False
+
+            cases = sorted(p.stem for p in (HERE.parents[1] / "tests/runtime-abi/cases").glob("*.mio"))[:4]
+            for jobs, out_dir in (("1", out1), ("2", out2)):
+                with patch.dict(os.environ, {"MIO_RUNTIME_ABI_JOBS": jobs}), \
+                     patch.object(abi, "host_target", return_value="linux-amd64"), \
+                     patch.object(abi, "run", side_effect=fake_run), \
+                     patch.object(sys, "argv", ["run.py", "--mio", str(fake_mio), "--target", "linux-amd64",
+                                                "--suite", "contract", "--modes", "normal",
+                                                "--cases", ",".join(cases), "--output", str(out_dir)]):
+                    # Force serial or thread/process-safe execution in unit test with patched run
+                    with patch.object(abi.concurrent.futures, "ProcessPoolExecutor", abi.concurrent.futures.ThreadPoolExecutor):
+                        rc = abi.main()
+                    self.assertEqual(rc, 0)
+            r1 = json.loads((out1 / "results.json").read_text())
+            r2 = json.loads((out2 / "results.json").read_text())
+            self.assertEqual([item["case"] for item in r1["results"]], cases)
+            self.assertEqual([item["case"] for item in r2["results"]], cases)
+            self.assertEqual(r1["summary"], {"PASS": len(cases)})
+            self.assertEqual(r2["summary"], {"PASS": len(cases)})
 
 
 if __name__ == "__main__":
