@@ -75,6 +75,9 @@ jobs:
       stage_a_artifact: ${{ format('native-stage-a-{0}-{1}', github.run_id, github.run_attempt) }}
       darwin_arm64: ${{ steps.native.outputs.darwin_arm64 }}
       windows_amd64: ${{ steps.native.outputs.windows_amd64 }}
+      darwin_amd64: ${{ steps.native.outputs.darwin_amd64 }}
+      linux_arm64: ${{ steps.native.outputs.linux_arm64 }}
+      windows_arm64: ${{ steps.native.outputs.windows_arm64 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -284,28 +287,43 @@ jobs:
           if-no-files-found: error
   linux-arm64:
     name: linux-arm64
-    needs: scope
-    if: contains(fromJSON(needs.scope.outputs.targets || '[]'), 'linux-arm64')
+    needs: [scope, bootstrap]
+    if: >-
+      needs.scope.result == 'success' && needs.bootstrap.result == 'success' &&
+      needs.bootstrap.outputs.stage_a_ready == 'true' &&
+      contains(fromJSON(needs.scope.outputs.targets || '[]'), 'linux-arm64')
     uses: ./.github/workflows/native-arm64.yml
     with:
       run_examples: ${{ inputs.run_examples || github.event_name == 'merge_group' }}
       source_sha: ${{ inputs.source_sha || '' }}
+      stage_a_artifact: ${{ needs.bootstrap.outputs.stage_a_artifact }}
+      stage_a_sha: ${{ needs.bootstrap.outputs.linux_arm64 }}
   darwin-amd64:
     name: darwin-amd64
-    needs: scope
-    if: contains(fromJSON(needs.scope.outputs.targets || '[]'), 'darwin-amd64')
+    needs: [scope, bootstrap]
+    if: >-
+      needs.scope.result == 'success' && needs.bootstrap.result == 'success' &&
+      needs.bootstrap.outputs.stage_a_ready == 'true' &&
+      contains(fromJSON(needs.scope.outputs.targets || '[]'), 'darwin-amd64')
     uses: ./.github/workflows/native-darwin-amd64.yml
     with:
       run_examples: ${{ inputs.run_examples || github.event_name == 'merge_group' }}
       source_sha: ${{ inputs.source_sha || '' }}
+      stage_a_artifact: ${{ needs.bootstrap.outputs.stage_a_artifact }}
+      stage_a_sha: ${{ needs.bootstrap.outputs.darwin_amd64 }}
   windows-arm64:
     name: windows-arm64
-    needs: scope
-    if: contains(fromJSON(needs.scope.outputs.targets || '[]'), 'windows-arm64')
+    needs: [scope, bootstrap]
+    if: >-
+      needs.scope.result == 'success' && needs.bootstrap.result == 'success' &&
+      needs.bootstrap.outputs.stage_a_ready == 'true' &&
+      contains(fromJSON(needs.scope.outputs.targets || '[]'), 'windows-arm64')
     uses: ./.github/workflows/native-windows-arm64.yml
     with:
       run_examples: ${{ inputs.run_examples || github.event_name == 'merge_group' }}
       source_sha: ${{ inputs.source_sha || '' }}
+      stage_a_artifact: ${{ needs.bootstrap.outputs.stage_a_artifact }}
+      stage_a_sha: ${{ needs.bootstrap.outputs.windows_arm64 }}
 
   # Linux distribution and libc compatibility (tests/linux-compat): the CLI built by the linux-amd64 job runs inside
   # each distribution container on the x86-64 host (native execution, no emulation). Static and dynamic executables,
@@ -395,7 +413,7 @@ jobs:
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
               print("report_targets=" + ",".join(report_targets), file=stream)
           expected = {
-              "bootstrap": primary or windows or darwin, "linux": primary, "linux-compat": primary,
+              "bootstrap": bool(targets), "linux": primary, "linux-compat": primary,
               "follower": followers, "windows-dll": windows,
               **{target: target in targets for target in ("linux-arm64", "darwin-amd64", "windows-arm64")},
           }
