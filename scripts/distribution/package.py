@@ -169,7 +169,7 @@ def package(source, compilers, report_path, output, target, seed_report=None, se
             ("Bunko is embedded in this executable; no external Bunko directory is required.\n"
              if flavor == 'full' else
              "This Core executable does not embed Bunko and needs an external Bunko tree for kiso/ imports.\n") +
-            "Bunko order: --bunko-root, MIO_BUNKO, embedded Full Bunko, executable-relative ../bunko, no library.\n"
+            "Bunko order: --bunko-root, MIO_BUNKO, embedded Full Bunko, executable-relative ../bunko or ./bunko.\n"
             "Integrated tools: " + ', '.join(TOOLS) + '.\n', encoding='utf-8')
         provenance = dict(inputs, target=target, flavor=flavor, embedded_bunko=flavor == 'full',
                           compiler_sha256=digest(compilers[flavor]), core_compiler_sha256=core_sha,
