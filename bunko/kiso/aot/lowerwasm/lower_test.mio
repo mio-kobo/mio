@@ -1,0 +1,47 @@
+yobu "kiso/aot/lower/types";
+yobu "kiso/encoding/binary";
+yobu "kiso/encoding/mochi";
+yobu "kiso/testing";
+
+koukai waza test_wasi_empty_module() -> unit {
+    kaku file = mochi.File { version: 16, constants: [], global_count: 0, instructions: [], functions: [] };
+    kaku built = compile_wasm32_wasi(file, hai);
+    testing.expect(built.error == "", built.error);
+    testing.expect(len(built.bytes) > 8 && built.bytes[0] == uint8(0) && built.bytes[1] == uint8(97),
+        "WASM header");
+}
+
+koukai waza test_wasi_conditional_dispatch_is_deterministic() -> unit {
+    // False jumps directly to the second chant. Both arms join at end.
+    kaku file = mochi.File { version: 16, constants: [], global_count: 0,
+        instructions: [9, 18, 0, 9, 8, 22, 17, 0, 11, 9, 22], functions: [] };
+    kaku first = compile_wasm32_wasi(file, iie);
+    kaku second = compile_wasm32_wasi(file, iie);
+    kaku stress = compile_wasm32_wasi(file, hai);
+    testing.expect(first.error == "" && second.error == "" && stress.error == "", "conditional dispatch lowers");
+    testing.expect(same_bytes(first.bytes, second.bytes), "unchanged input produces the same WebAssembly");
+    testing.expect(!same_bytes(first.bytes, stress.bytes), "stress mode changes the collector policy");
+}
+
+koukai waza test_wasi_rejects_invalid_instructions() -> unit {
+    kaku jump = mochi.File { version: 16, constants: [], global_count: 0,
+        instructions: [17, 0, 1], functions: [] };
+    kaku truncated = mochi.File { version: 16, constants: [], global_count: 0,
+        instructions: [67, 0], functions: [] };
+    testing.expect(compile_wasm32_wasi(jump, iie).error != "", "jump into an operand is rejected");
+    testing.expect(compile_wasm32_wasi(truncated, iie).error != "", "truncated instruction is rejected");
+}
+
+koukai waza test_wasi_indirect_float_predicate_has_concrete_width() -> unit {
+    kaku nan = mochi.Constant { tag: uint8(4),
+        bits: binary.U64 { high: uint32(0), low: uint32(2143289344) }, data: [] };
+    kaku predicate = mochi.Function { id: 0, name: "predicate", name_bytes: [], parameter_count: 1,
+        local_count: 1, returns_value: hai, captures: [], instructions: [24, 0, 0, 54, 6, 1, 27] };
+    kaku file = mochi.File { version: 16, constants: [nan], global_count: 0,
+        instructions: [44, 0, 0, 1, 0, 0, 67, 0, 1, 1, 22], functions: [predicate] };
+    kaku analysis = types.analyze_types(file);
+    testing.expect(analysis.error_detail == 0, "indirect predicate signature is valid");
+    testing.expect(types.type_kind(analysis, analysis.locals[0][0]) == types.type_float32,
+        "the indirect predicate receives binary32");
+    testing.expect(compile_wasm32_wasi(file, hai).error == "", "indirect predicate lowers");
+}

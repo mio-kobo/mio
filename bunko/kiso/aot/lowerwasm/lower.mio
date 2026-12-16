@@ -1,0 +1,645 @@
+yobu "kiso/aot/wasm";
+yobu "kiso/aot/lower/types";
+yobu "kiso/array";
+yobu "kiso/convert";
+yobu "kiso/encoding/mochi";
+yobu "kiso/string";
+
+waza reserve_signature(mod: wasm.Module, params: []uint8, results: []uint8) -> int64 {
+    kaesu wasm.reserve_func(mod, wasm.add_type(mod, params, results));
+}
+
+waza user_signature(mod: wasm.Module, count: int64) -> int64 {
+    kaesu wasm.add_type(mod, array.make[uint8](count + 1, wasm.VAL_I64), [wasm.VAL_I64]);
+}
+
+waza build_context(file: mochi.File, gc_stress: bool, analysis: types.TypeAnalysis, reachable: []bool) -> WasmCtx {
+    kaku mod = wasm.new_module();
+    kaku fd_write = wasm.add_import_func(mod, "wasi_snapshot_preview1", "fd_write",
+        wasm.add_type(mod, [wasm.VAL_I32, wasm.VAL_I32, wasm.VAL_I32, wasm.VAL_I32], [wasm.VAL_I32]));
+    kaku proc_exit = wasm.add_import_func(mod, "wasi_snapshot_preview1", "proc_exit",
+        wasm.add_type(mod, [wasm.VAL_I32], []));
+    kaku ids = intern_strings(file.constants);
+    kaku image = build_constant_image(file.constants, ids);
+    kaku refs_base = MEM_CONST_BASE + len(image);
+    kaku heap_start = align8(refs_base + file.global_count);
+    kaku refs = array.make[uint8](file.global_count, uint8(0));
+    kaku index = 0;
+    aida (index < file.global_count) {
+        moshi (types.type_is_heap_reference(analysis, analysis.globals[index])) { refs[index] = uint8(1); }
+        index = index + 1;
+    }
+    wasm.add_data(mod, MEM_STR_LIT, build_runtime_literals());
+    wasm.add_data(mod, MEM_CONST_BASE, image);
+    wasm.add_data(mod, refs_base, refs);
+    wasm.set_memory(mod, (heap_start + 65535) / 65536, MAX_MEMORY_PAGES);
+    kaku threshold = 1048576;
+    moshi (gc_stress) { threshold = 0; }
+    kaku functions = array.make[int64](len(reachable), -1);
+    kaku slots = array.make[int64](len(reachable), -1);
+    kaesu WasmCtx {
+        mod: mod, gc_stress: gc_stress,
+        g_heap_ptr: wasm.add_global_i32(mod, hai, heap_start),
+        g_gc_head: wasm.add_global_i32(mod, hai, 0),
+        g_free_head: wasm.add_global_i32(mod, hai, 0),
+        g_shadow_sp: wasm.add_global_i32(mod, hai, MEM_SHADOW_BASE),
+        g_alloc_bytes: wasm.add_global_i32(mod, hai, 0),
+        g_gc_threshold: wasm.add_global_i32(mod, hai, threshold),
+        g_global_refs_base: wasm.add_global_i32(mod, iie, refs_base),
+        g_global_count: wasm.add_global_i32(mod, iie, file.global_count),
+        fn_fd_write: fd_write, fn_proc_exit: proc_exit,
+        fn_write_fd: reserve_signature(mod, [wasm.VAL_I32, wasm.VAL_I32, wasm.VAL_I32], []),
+        fn_trap: reserve_signature(mod, [wasm.VAL_I32, wasm.VAL_I32], []),
+        fn_alloc: reserve_signature(mod, [wasm.VAL_I32, wasm.VAL_I32, wasm.VAL_I32], [wasm.VAL_I32]),
+        fn_gc_mark_val: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I32], [wasm.VAL_I32]),
+        fn_gc_collect: reserve_signature(mod, [], []),
+        fn_gc_refill: reserve_signature(mod, [], [wasm.VAL_I32]),
+        fn_box: reserve_signature(mod, [wasm.VAL_I64], [wasm.VAL_I64]),
+        fn_unbox: reserve_signature(mod, [wasm.VAL_I64], [wasm.VAL_I64]),
+        fn_chant_int: reserve_signature(mod, [wasm.VAL_I64], []),
+        fn_chant_uint: reserve_signature(mod, [wasm.VAL_I64], []),
+        fn_chant_bool: reserve_signature(mod, [wasm.VAL_I64], []),
+        fn_chant_string: reserve_signature(mod, [wasm.VAL_I64], []),
+        fn_chant_float64: reserve_signature(mod, [wasm.VAL_I64], []),
+        fn_chant_float32: reserve_signature(mod, [wasm.VAL_I64], []),
+        fn_chant_nil: reserve_signature(mod, [], []),
+        fn_float_big_compare: reserve_signature(mod, [wasm.VAL_I32, wasm.VAL_I32], [wasm.VAL_I32]),
+        fn_float_big_mul: reserve_signature(mod, [wasm.VAL_I32, wasm.VAL_I32, wasm.VAL_I64], []),
+        fn_float_big_sum: reserve_signature(mod, [wasm.VAL_I32, wasm.VAL_I32, wasm.VAL_I32, wasm.VAL_I64], []),
+        fn_float_big_shift: reserve_signature(mod, [wasm.VAL_I32, wasm.VAL_I32], []),
+        fn_float_digits: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I32, wasm.VAL_I32], []),
+        fn_float_format: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I32], []),
+        fn_str_ptr: reserve_signature(mod, [wasm.VAL_I64], [wasm.VAL_I32]),
+        fn_str_len: reserve_signature(mod, [wasm.VAL_I64], [wasm.VAL_I32]),
+        fn_str_eq: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I64], [wasm.VAL_I64]),
+        fn_str_concat: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I64], [wasm.VAL_I64]),
+        fn_str_to_bytes: reserve_signature(mod, [wasm.VAL_I64], [wasm.VAL_I64]),
+        fn_bytes_to_str: reserve_signature(mod, [wasm.VAL_I64], [wasm.VAL_I64]),
+        fn_arr_new: reserve_signature(mod, [wasm.VAL_I32, wasm.VAL_I32, wasm.VAL_I32], [wasm.VAL_I64]),
+        fn_arr_make: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I64, wasm.VAL_I32], [wasm.VAL_I64]),
+        fn_arr_get: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I64], [wasm.VAL_I64]),
+        fn_arr_set: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I64, wasm.VAL_I64], []),
+        fn_arr_push: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I64], []),
+        fn_arr_reserve: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I64], []),
+        fn_arr_clone: reserve_signature(mod, [wasm.VAL_I64], [wasm.VAL_I64]),
+        fn_arr_truncate: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I64], []),
+        fn_arr_append_all: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I64], []),
+        fn_map_new: reserve_signature(mod, [wasm.VAL_I32], [wasm.VAL_I64]),
+        fn_map_hash: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I32], [wasm.VAL_I32]),
+        fn_map_key_eq: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I64, wasm.VAL_I32], [wasm.VAL_I32]),
+        fn_map_get: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I64], [wasm.VAL_I64]),
+        fn_map_set: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I64, wasm.VAL_I64], []),
+        fn_map_find: reserve_signature(mod, [wasm.VAL_I64, wasm.VAL_I64, wasm.VAL_I32], [wasm.VAL_I32]),
+        fn_map_grow: reserve_signature(mod, [wasm.VAL_I64], []),
+        user_fn_idx: functions, user_table_slot: slots,
+        fn_main: reserve_signature(mod, [], []),
+        string_ids: ids, heap_start: heap_start
+    };
+}
+
+waza emit_runtime(ctx: WasmCtx) -> unit {
+    emit_rt_write_fd(ctx);
+    emit_rt_trap(ctx);
+    emit_rt_alloc(ctx);
+    emit_rt_gc_mark_val(ctx);
+    emit_rt_gc_collect(ctx);
+    emit_rt_gc_refill(ctx);
+    emit_rt_box(ctx);
+    emit_rt_unbox(ctx);
+    emit_rt_chant_int(ctx);
+    emit_rt_chant_uint(ctx);
+    emit_rt_chant_bool(ctx);
+    emit_rt_chant_string(ctx);
+    emit_float_runtime(ctx);
+    emit_rt_chant_nil(ctx);
+    emit_rt_str_ptr(ctx);
+    emit_rt_str_len(ctx);
+    emit_rt_str_eq(ctx);
+    emit_rt_str_concat(ctx);
+    emit_rt_str_to_bytes(ctx);
+    emit_rt_bytes_to_str(ctx);
+    emit_collection_runtime(ctx);
+    emit_collection_runtime(ctx);
+}
+
+kata WasmFunction {
+    ctx: WasmCtx;
+    file: mochi.File;
+    analysis: types.TypeAnalysis;
+    id: int64;
+    b: []uint8;
+    locals: []int64;
+    cells: []int64;
+    stack: int64;
+    pc: int64;
+    frame: int64;
+    address: int64;
+    scratch: int64;
+}
+
+waza bytecode_u16(data: []uint8, at: int64) -> int64 {
+    kaesu int64(data[at]) * 256 + int64(data[at + 1]);
+}
+
+waza type_root(analysis: types.TypeAnalysis, node: int64) -> int64 {
+    kaku root = node;
+    aida (analysis.arena.parent[root] != root) { root = analysis.arena.parent[root]; }
+    kaesu root;
+}
+
+waza nullable_scalar(analysis: types.TypeAnalysis, node: int64) -> bool {
+    kaku kind = types.type_kind(analysis, node);
+    kaesu types.type_nullable(analysis, node) &&
+        (kind == types.type_integer || kind == types.type_bool || kind == types.type_float32 ||
+         kind == types.type_float64 || kind == types.type_float_any);
+}
+
+waza emit_stack(f: WasmFunction, index: int64) -> unit {
+    wasm.op_local_get(f.b, f.stack + index);
+}
+
+waza emit_stack_raw(f: WasmFunction, entries: []int64, index: int64) -> unit {
+    emit_stack(f, index);
+    moshi (nullable_scalar(f.analysis, entries[index])) { wasm.op_call(f.b, f.ctx.fn_unbox); }
+}
+
+waza converts_to_box(f: WasmFunction, source: int64, target: int64) -> bool {
+    kaesu !nullable_scalar(f.analysis, source) && nullable_scalar(f.analysis, target) &&
+        types.type_kind(f.analysis, source) != types.type_nil;
+}
+
+waza emit_converted(f: WasmFunction, source: int64, target: int64) -> unit {
+    kaku boxed = nullable_scalar(f.analysis, source);
+    moshi (boxed && !nullable_scalar(f.analysis, target)) { wasm.op_call(f.b, f.ctx.fn_unbox); }
+    moshi (converts_to_box(f, source, target)) {
+        wasm.op_call(f.b, f.ctx.fn_box);
+    }
+}
+
+// The caller's snapshot stays in linear memory throughout a callee's execution.
+waza emit_roots(f: WasmFunction, entries: []int64) -> unit {
+    moshi (f.id >= 0) {
+        emit_shadow_push_local(f.b, f.ctx, 0);
+        kaku index = 0;
+        aida (index < len(f.locals)) {
+            kaku cell = f.cells[index];
+            moshi (cell >= 0) { emit_shadow_push_local(f.b, f.ctx, cell); }
+            moshi (types.type_is_heap_reference(f.analysis, f.analysis.locals[f.id][index])) {
+                // Once captured, the cell owns the current value. An upvalue
+                // store may have superseded the local copy.
+                moshi (cell >= 0) {
+                    wasm.op_local_get(f.b, cell);
+                    wasm.op_i64_eqz(f.b);
+                    wasm.op_if(f.b, wasm.BLOCK_VOID);
+                }
+                emit_shadow_push_local(f.b, f.ctx, f.locals[index]);
+                moshi (cell >= 0) { wasm.op_end(f.b); }
+            }
+            index = index + 1;
+        }
+    }
+    kaku index = 0;
+    aida (index < len(entries)) {
+        moshi (types.type_is_heap_reference(f.analysis, entries[index])) {
+            emit_shadow_push_local(f.b, f.ctx, f.stack + index);
+        }
+        index = index + 1;
+    }
+}
+
+waza emit_restore_frame(f: WasmFunction) -> unit {
+    wasm.op_local_get(f.b, f.frame);
+    wasm.op_global_set(f.b, f.ctx.g_shadow_sp);
+}
+
+waza raw_result(op: int64) -> bool {
+    kaesu op == 1 || (op >= 4 && op <= 16) || op == 2 || op == 28 || op == 29 ||
+        op == 32 || op == 34 || op == 39 || (op >= 50 && op <= 55) || op == 60;
+}
+
+waza needs_roots(op: int64) -> bool {
+    kaesu op == 2 || op == 23 || op == 24 || op == 25 || op == 27 || op == 30 ||
+        op == 33 || op == 35 || op == 36 || op == 38 || (op >= 41 && op <= 49) ||
+        (op >= 56 && op <= 59) || (op >= 61 && op <= 65) || op == 67 || op == 19 || op == 31;
+}
+
+waza emit_alloc(ctx: WasmCtx, b: []uint8, kind: int64, payload: int64, aux: int64) -> unit {
+    wasm.op_i32_const(b, kind);
+    wasm.op_i32_const(b, payload);
+    wasm.op_i32_const(b, aux);
+    wasm.op_call(b, ctx.fn_alloc);
+}
+
+waza emit_constant(f: WasmFunction, index: int64) -> unit {
+    kaku c = f.file.constants[index];
+    moshi (c.tag == uint8(2)) {
+        wasm.op_i64_const(f.b, 2 * f.ctx.string_ids[index] + 1);
+        kaesu;
+    }
+    kaku high = c.bits.high;
+    kaku low = c.bits.low;
+    moshi ((c.tag == uint8(5) && low >= uint32(128)) ||
+           (c.tag == uint8(6) && low >= uint32(32768)) ||
+           (c.tag == uint8(7) && low >= uint32(2147483648))) { high = uint32(4294967295); }
+    moshi (c.tag == uint8(5) && low >= uint32(128)) { low = low + uint32(4294967040); }
+    moshi (c.tag == uint8(6) && low >= uint32(32768)) { low = low + uint32(4294901760); }
+    wasm.op_i64_const_bits(f.b, high, low);
+}
+
+waza emit_call_argument(f: WasmFunction, entries: []int64, index: int64, target: int64) -> unit {
+    emit_stack(f, index);
+    emit_converted(f, entries[index], target);
+    moshi (converts_to_box(f, entries[index], target)) {
+        // A subsequent argument conversion may allocate before the callee
+        // publishes its roots. The WASM operand stack is invisible to GC.
+        wasm.op_local_tee(f.b, f.scratch);
+        emit_shadow_push_local(f.b, f.ctx, f.scratch);
+    }
+}
+
+waza emit_direct_call(f: WasmFunction, id: int64, entries: []int64) -> int64 {
+    kaku target = f.file.functions[id];
+    kaku first = len(entries) - target.parameter_count;
+    kaku b = f.b;
+    kaku param = types.forwarded_parameter(target);
+    moshi (param >= 0) {
+        emit_stack(f, first + param);
+        kaesu first;
+    }
+    moshi (types.is_float_predicate(target)) {
+        emit_stack_raw(f, entries, first);
+        wasm.op_local_set(b, f.scratch);
+        emit_float_predicate(f, int64(target.instructions[4]), types.type_kind(f.analysis, entries[first]));
+        kaesu first;
+    }
+    wasm.op_i64_const(b, 0);
+    kaku index = 0;
+    aida (index < target.parameter_count) {
+        emit_call_argument(f, entries, first + index, f.analysis.locals[id][index]);
+        index = index + 1;
+    }
+    wasm.op_call(b, f.ctx.user_fn_idx[id]);
+    moshi (target.returns_value) { kaesu first; }
+    wasm.op_drop(b);
+    kaesu -1;
+}
+
+waza emit_indirect_call(f: WasmFunction, count: int64, entries: []int64, after: []int64) -> int64 {
+    kaku first = len(entries) - count - 1;
+    kaku slot = f.stack + first;
+    kaku b = f.b;
+    kaku ctx = f.ctx;
+    emit_collection_nil(b, ctx, slot);
+    wasm.op_local_get(b, slot);
+    kaku targets = f.analysis.arena.targets[type_root(f.analysis, entries[first])];
+    kaku index = 0;
+    aida (index < count) {
+        emit_call_argument(f, entries, first + 1 + index, f.analysis.locals[targets[0]][index]);
+        index = index + 1;
+    }
+    wasm.op_local_get(b, slot);
+    wasm.op_i32_wrap_i64(b);
+    wasm.op_i32_load(b, 16);
+    wasm.op_call_indirect(b, user_signature(ctx.mod, count));
+    moshi (len(after) > first) { kaesu first; }
+    wasm.op_drop(b);
+    kaesu -1;
+}
+
+waza emit_instruction(f: WasmFunction, block: types.TypeBlock, at: int64, width: int64) -> string {
+    kaku data = block.data;
+    kaku op = int64(data[at]);
+    kaku operand = 0;
+    moshi (width >= 3) { operand = bytecode_u16(data, at + 1); }
+    moshi (width == 2 || op == 54) { operand = int64(data[at + 1]); }
+    moshi (op == 25) {
+        kaku forward = types.array_forward_opcode(f.file.functions[operand]);
+        moshi (forward != 0) { op = forward; operand = 0; }
+    }
+    kaku entries = block.entry[at];
+    kaku after = block.entry[at + width];
+    kaku top = len(entries) - 1;
+    kaku output = -1;
+    kaku b = f.b;
+    kaku ctx = f.ctx;
+    kaku raw = raw_result(op);
+    kaku box = raw && len(after) > 0 && nullable_scalar(f.analysis, after[len(after) - 1]);
+    kaku roots = box || needs_roots(op);
+    moshi (roots) { emit_roots(f, entries); }
+    moshi (op == 1) { emit_constant(f, operand); output = top + 1; }
+    moshi (op == 2 || (op >= 4 && op <= 7)) {
+        emit_arithmetic(f, op, entries);
+        output = top - 1;
+        moshi (op == 7) { output = top; }
+    }
+    moshi (op == 8 || op == 9 || op == 21) {
+        kaku value = 0;
+        moshi (op == 8) { value = 1; }
+        wasm.op_i64_const(b, value);
+        output = top + 1;
+    }
+    moshi (op == 10) {
+        emit_stack_raw(f, entries, top);
+        wasm.op_i64_eqz(b);
+        wasm.op_i64_extend_i32_u(b);
+        output = top;
+    }
+    moshi (op >= 11 && op <= 16) { emit_compare(f, op, entries); output = top - 1; }
+    moshi (op == 19 || op == 20) {
+        kaku address = MEM_GLOBALS + 8 * operand;
+        wasm.op_i32_const(b, address);
+        moshi (op == 19) {
+            emit_stack(f, top);
+            emit_converted(f, entries[top], f.analysis.globals[operand]);
+            wasm.op_i64_store(b, 0);
+        } sore {
+            wasm.op_i64_load(b, 0);
+            output = top + 1;
+        }
+    }
+    moshi (op == 22) {
+        kaku kind = types.type_kind(f.analysis, entries[top]);
+        moshi (kind != types.type_nil && kind != types.type_integer && kind != types.type_bool &&
+               kind != types.type_string_id && !float_kind(kind)) { kaesu "unsupported chant value"; }
+        emit_chant(f, entries);
+    }
+    moshi (op == 23 || op == 49) { emit_local_store(f, op, operand, entries); }
+    moshi (op == 24) {
+        emit_local_read(f, operand);
+        emit_converted(f, f.analysis.locals[f.id][operand], after[top + 1]);
+        output = top + 1;
+    }
+    moshi (op == 25) { output = emit_direct_call(f, operand, entries); }
+    moshi (op == 26 || op == 27) {
+        moshi (op == 26) {
+            wasm.op_i64_const(b, 0);
+        } sore {
+            emit_stack(f, top);
+            emit_converted(f, entries[top], f.analysis.returns[f.id]);
+        }
+        emit_restore_frame(f);
+        wasm.op_return(b);
+        kaesu "";
+    }
+    moshi (op == 28 || op == 29 || (op >= 50 && op <= 53)) {
+        emit_float_conversion(f, op, entries);
+        output = top;
+    }
+    moshi (op == 30 || op == 56 || op == 57 || op == 58) {
+        output = emit_array(f, op, operand, entries, after[len(after) - 1]);
+    }
+    moshi (op == 31) { emit_index(f, entries, after[top - 1]); output = top - 1; }
+    moshi (op == 32 || op == 60) { emit_length(f, op, entries); output = top; }
+    moshi (op == 33 || op == 35 || op == 59) { emit_array_store(f, op, entries); }
+    moshi (op == 34) {
+        moshi (may_be_nil(f.analysis, entries[top])) {
+            emit_stack(f, top);
+            wasm.op_i64_eqz(b);
+            wasm.op_i64_extend_i32_u(b);
+        } sore {
+            wasm.op_i64_const(b, 0);
+        }
+        output = top;
+    }
+    moshi (op == 36 || op == 38) {
+        kaku count = operand;
+        moshi (op == 38) { count = bytecode_u16(data, at + 3); }
+        emit_object(f, op, operand, count, entries);
+        output = top + 1 - count;
+    }
+    moshi (op == 37 || op == 39 || op == 40) {
+        emit_field(f, op, operand, at, entries);
+        output = top;
+    }
+    moshi (op == 41) { emit_map_new(f, after[top + 1]); output = top + 1; }
+    moshi (op == 42 || op == 43) {
+        emit_map_access(f, op, entries);
+        moshi (op == 42) { output = top - 1; }
+    }
+    moshi (op == 44 || op == 46) {
+        emit_closure(f, operand);
+        output = top + 1;
+    }
+    moshi (op == 45 || op == 67) { output = emit_indirect_call(f, operand, entries, after); }
+    moshi (op == 47 || op == 48) {
+        emit_upvalue_cell(f, operand);
+        wasm.op_i32_wrap_i64(b);
+        moshi (op == 47) {
+            wasm.op_i64_load(b, 16);
+            output = top + 1;
+        } sore {
+            emit_stack(f, top);
+            emit_converted(f, entries[top], f.analysis.upvalues[f.id][operand]);
+            wasm.op_i64_store(b, 16);
+        }
+    }
+    moshi (op == 54) {
+        emit_math(f, operand, entries);
+        moshi (operand != 13) {
+            output = top;
+            moshi (operand == 10) { output = top - 1; }
+        }
+    }
+    moshi (op == 55) { emit_integer_conversion(f, operand, entries); output = top; }
+    moshi (op == 61 || op == 63 || op == 64) {
+        emit_stack(f, top - 1);
+        moshi (op == 64) { emit_stack(f, top); } sore { emit_stack_raw(f, entries, top); }
+        moshi (op == 61) { wasm.op_call(b, ctx.fn_arr_reserve); }
+        moshi (op == 63) { wasm.op_call(b, ctx.fn_arr_truncate); }
+        moshi (op == 64) { wasm.op_call(b, ctx.fn_arr_append_all); }
+    }
+    moshi (op == 62) {
+        emit_stack(f, top);
+        wasm.op_call(b, ctx.fn_arr_clone);
+        output = top;
+    }
+    moshi (op == 65) {
+        emit_stack(f, top);
+        moshi (operand == 1) { wasm.op_call(b, ctx.fn_str_to_bytes); }
+        sore { wasm.op_call(b, ctx.fn_bytes_to_str); }
+        output = top;
+    }
+    // POP and TYPE_CONSTRAINT have no runtime effect with stack locals.
+    moshi (output >= 0) {
+        moshi (box) { wasm.op_call(b, ctx.fn_box); }
+        kaku slot = f.stack + output;
+        wasm.op_local_set(b, slot);
+    }
+    moshi (roots) { emit_restore_frame(f); }
+    kaesu "";
+}
+
+waza emit_function(ctx: WasmCtx, file: mochi.File, analysis: types.TypeAnalysis, id: int64) -> string {
+    kaku block = analysis.blocks[id + 1];
+    kaku data = block.data;
+    kaku b: []uint8 = [];
+    kaku params = 0;
+    kaku local_count = 0;
+    kaku fn_index = ctx.fn_main;
+    moshi (id >= 0) {
+        kaku fn = file.functions[id];
+        fn_index = ctx.user_fn_idx[id];
+        params = fn.parameter_count + 1;
+        local_count = fn.local_count;
+        moshi (ctx.user_table_slot[id] < 0 && (types.array_forward_opcode(fn) != 0 || types.is_float_predicate(fn))) {
+            // These exact polymorphic bodies are emitted inline at call sites.
+            wasm.op_unreachable(b);
+            wasm.set_func_body(ctx.mod, fn_index, 0, 0, 0, b);
+            kaesu "";
+        }
+        moshi (len(data) == 0) { kaesu string.concat("unsupported native declaration ", fn.name); }
+    }
+    kaku locals: []int64 = [];
+    kaku cells: []int64 = [];
+    kaku next_local = params + 3;
+    kaku index = 0;
+    aida (index < local_count) {
+        moshi (index + 1 < params) { array.push(locals, index + 1); }
+        sore { array.push(locals, next_local); next_local = next_local + 1; }
+        array.push(cells, -1);
+        index = index + 1;
+    }
+    index = 0;
+    aida (index < local_count) {
+        moshi (analysis.cells[id][index]) { cells[index] = next_local; next_local = next_local + 1; }
+        index = index + 1;
+    }
+    kaku max_depth = 0;
+    kaku starts = array.make[bool](len(data) + 1, iie);
+    starts[0] = hai;
+    starts[len(data)] = hai;
+    kaku at = 0;
+    aida (at < len(data)) {
+        kaku op = int64(data[at]);
+        kaku width = types.type_instruction_width(op);
+        moshi (len(block.entry[at]) > max_depth) { max_depth = len(block.entry[at]); }
+        moshi (op == 17 || op == 18) { starts[bytecode_u16(data, at + 1)] = hai; }
+        moshi (op == 17 || op == 18 || op == 26 || op == 27) { starts[at + width] = hai; }
+        at = at + width;
+    }
+    kaku basic_blocks: []int64 = [];
+    kaku labels = array.make[int64](len(starts), -1);
+    at = 0;
+    aida (at < len(starts)) {
+        moshi (starts[at] && (block.reachable[at] || at == len(data))) {
+            labels[at] = len(basic_blocks);
+            array.push(basic_blocks, at);
+        }
+        at = at + 1;
+    }
+    kaku f = WasmFunction { ctx: ctx, file: file, analysis: analysis, id: id, b: b,
+        locals: locals, cells: cells, stack: next_local,
+        pc: params, frame: params + 1, address: params + 2, scratch: next_local + max_depth };
+    wasm.op_global_get(b, ctx.g_shadow_sp);
+    wasm.op_local_set(b, f.frame);
+
+    // The br_table exits one block per possible target and lands at its code.
+    // Each outgoing edge updates the dispatcher local before returning to loop.
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+    kaku depths: []int64 = [];
+    index = 0;
+    aida (index < len(basic_blocks)) {
+        wasm.op_block(b, wasm.BLOCK_VOID);
+        array.push(depths, index);
+        index = index + 1;
+    }
+    wasm.op_local_get(b, f.pc);
+    wasm.op_br_table(b, depths, len(basic_blocks) + 1);
+    index = 0;
+    aida (index < len(basic_blocks)) {
+        wasm.op_end(b);
+        at = basic_blocks[index];
+        moshi (at == len(data)) {
+            moshi (id >= 0) {
+                moshi (file.functions[id].returns_value) { wasm.op_unreachable(b); }
+                wasm.op_i64_const(b, 0);
+            }
+            wasm.op_return(b);
+        } sore {
+            kaku terminated = iie;
+            kaku loop_depth = len(basic_blocks) - index - 1;
+            aida (at < len(data) && !terminated) {
+                kaku op = int64(data[at]);
+                kaku width = types.type_instruction_width(op);
+                kaku next = at + width;
+                moshi (op == 17 || op == 18) {
+                    kaku dest = labels[bytecode_u16(data, at + 1)];
+                    wasm.op_i32_const(b, dest);
+                    moshi (op == 18) {
+                        kaku fallthrough = labels[next];
+                        wasm.op_i32_const(b, fallthrough);
+                        emit_stack_raw(f, block.entry[at], len(block.entry[at]) - 1);
+                        wasm.op_i64_eqz(b);
+                        wasm.op_select(b);
+                    }
+                    wasm.op_local_set(b, f.pc);
+                    wasm.op_br(b, loop_depth);
+                    terminated = hai;
+                } sore {
+                    kaku problem = emit_instruction(f, block, at, width);
+                    moshi (problem != "") {
+                        kaesu string.concat(problem, string.concat(" at Mochi instruction ", convert.format_int(at)));
+                    }
+                    moshi (op == 26 || op == 27) { terminated = hai; }
+                    moshi (!terminated && starts[next]) {
+                        kaku dest = labels[next];
+                        wasm.op_i32_const(b, dest);
+                        wasm.op_local_set(b, f.pc);
+                        wasm.op_br(b, loop_depth);
+                        terminated = hai;
+                    }
+                }
+                at = next;
+            }
+        }
+        index = index + 1;
+    }
+    wasm.op_end(b);
+    wasm.op_end(b);
+    wasm.op_unreachable(b);
+    wasm.set_func_body(ctx.mod, fn_index, 3, next_local - params - 3 + max_depth + 1, 0, b);
+    kaesu "";
+}
+
+waza wasm_failure(reason: string) -> WasmBuildResult {
+    kaesu WasmBuildResult { bytes: [], error: string.concat("E_WASM ", reason) };
+}
+
+koukai waza compile_wasm32_wasi(input: mochi.File, gc_stress: bool) -> WasmBuildResult {
+    moshi (input.global_count < 0 || input.global_count > (MEM_SHADOW_BASE - MEM_GLOBALS) / 8) {
+        kaesu wasm_failure("global storage exceeds linear-memory limit");
+    }
+    moshi (mochi.validate_file_instructions(input) != mu) { kaesu wasm_failure("invalid Mochi module"); }
+    kaku analyzed = types.analyze_types(input);
+    kaku specialized = types.specialize_calls(input, analyzed);
+    kaku file = specialized.file;
+    kaku analysis = specialized.analysis;
+    moshi (analysis.error_detail != 0) {
+        kaesu wasm_failure(string.concat("cannot determine value layout at ", convert.format_int(analysis.error_detail)));
+    }
+    kaku reachable = types.reachable_functions(file);
+    kaku ctx = build_context(file, gc_stress, analysis, reachable);
+    kaku table_entries = types.function_value_references(file, reachable);
+    kaku id = 0;
+    aida (id < len(reachable)) {
+        moshi (reachable[id]) {
+            kaku fn = wasm.reserve_func(ctx.mod, user_signature(ctx.mod, file.functions[id].parameter_count));
+            ctx.user_fn_idx[id] = fn;
+            moshi (table_entries[id]) { ctx.user_table_slot[id] = wasm.add_table_func(ctx.mod, fn); }
+        }
+        id = id + 1;
+    }
+    emit_runtime(ctx);
+    id = -1;
+    aida (id < len(reachable)) {
+        moshi (id < 0 || reachable[id]) {
+            kaku problem = emit_function(ctx, file, analysis, id);
+            moshi (problem != "") { kaesu wasm_failure(problem); }
+        }
+        id = id + 1;
+    }
+    wasm.add_export(ctx.mod, "memory", wasm.KIND_MEMORY, 0);
+    wasm.add_export(ctx.mod, "_start", wasm.KIND_FUNC, ctx.fn_main);
+    kaesu WasmBuildResult { bytes: wasm.encode(ctx.mod), error: "" };
+}
