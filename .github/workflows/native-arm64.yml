@@ -25,6 +25,14 @@ on:
         description: Optional immutable commit SHA to check out and verify
         type: string
         default: ''
+      stage_a_artifact:
+        description: Optional artifact containing cross-built Stage A from Linux bootstrap
+        type: string
+        default: ''
+      stage_a_sha:
+        description: Expected SHA-256 of the cross-built Stage A image
+        type: string
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -47,7 +55,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: go.mod
       - name: Report the host architecture
         run: |
           uname -srm
@@ -97,15 +106,22 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: go.mod
       - name: Build the reference VM host (go-hosted Stage A and VM oracle only)
         run: go build -o build/native/refvm ./tests/windows-amd64/refvm
       - name: Host facts (kernel, page size, memory policy, limits)
         run: |
           uname -srm; getconf PAGESIZE; cat /proc/sys/vm/overcommit_memory; free -m; ulimit -a
+      - uses: actions/download-artifact@v4
+        if: inputs.stage_a_artifact != ''
+        with:
+          name: ${{ inputs.stage_a_artifact }}
+          path: build/stage-a
       - name: ${{ inputs.smoke && 'Native CLI compatibility smoke' || 'Comprehensive native compiler, CLI and Runtime ABI verification' }}
         run: >-
           python scripts/ci/native_platforms.py linux-arm64 --refvm build/native/refvm --output build/native/linux-arm64
+          ${{ inputs.stage_a_artifact != '' && format('--stage-a build/stage-a/mio-linux-arm64 --expect-sha256 {0}', inputs.stage_a_sha) || '' }}
           ${{ inputs.smoke && '--profile smoke' || '--profile full' }}
           ${{ !inputs.smoke && inputs.run_examples && '--run-examples' || '' }}
       - name: Diagnose a failing native compiler stage (variants of compiler-A building compiler-B, then strace)
@@ -128,7 +144,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-report-linux-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: native-report-linux-arm64-${{ github.run_id }}
+          overwrite: true
           path: |
             build/native/linux-arm64/report.json
             build/native/linux-arm64/logs/
