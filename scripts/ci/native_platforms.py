@@ -1970,8 +1970,8 @@ def cross_stage_a(report, cli, work, targets=CROSS_TARGETS):
 
 # ---------------------------------------------------------------------------------------------------- darwin / windows
 
-def start_from_stage_a(report, target, work, stage_a_arg, expected, smoke_only):
-    """Verify a Linux cross-built Stage A CLI and run B->C->D fixed points on the target host."""
+def verify_stage_a(report, target, stage_a_arg, expected, prefix=""):
+    """Verify a downloaded cross-built CLI against its manifest and producer output."""
     stage_a = Path(stage_a_arg).resolve()
     manifest_sha = ""
     try:
@@ -1980,9 +1980,17 @@ def start_from_stage_a(report, target, work, stage_a_arg, expected, smoke_only):
         pass
     actual = sha256(stage_a) if stage_a.is_file() else ""
     ok = bool(actual) and actual == expected == manifest_sha
-    if not report.check("stage-a-sha256", "PASS" if ok else "FAIL", "host",
-                        "" if ok else "downloaded %s, job output %s, manifest %s" % (actual or "missing", expected, manifest_sha or "missing"),
-                        sha256=actual, provenance="cross-built by the native linux-amd64 CLI of this run (go-hosted root)"):
+    if report.check(prefix + "stage-a-sha256", "PASS" if ok else "FAIL", "host",
+                    "" if ok else "downloaded %s, job output %s, manifest %s" % (actual or "missing", expected, manifest_sha or "missing"),
+                    sha256=actual, provenance="cross-built by the native linux-amd64 CLI of this run (go-hosted root)"):
+        return stage_a, actual
+    return None, actual
+
+
+def start_from_stage_a(report, target, work, stage_a_arg, expected, smoke_only):
+    """Verify a Linux cross-built Stage A CLI and run B->C->D fixed points on the target host."""
+    stage_a, actual = verify_stage_a(report, target, stage_a_arg, expected)
+    if stage_a is None:
         return None, finish(report)
     report.hashes["cli-A"] = actual
     first = work / stage_a.name
@@ -2003,6 +2011,48 @@ def check_cross_equals_native(report):
                  "" if same else "the Linux cross build (A) differs from this host's native build (B)")
 
 
+def check_original_cross_build(report, target, work, stage_a_arg, expected):
+    """Keep the original-source cross/native equality check when the suite uses candidate inputs."""
+    stage_a, actual = verify_stage_a(report, target, stage_a_arg, expected, prefix="original-")
+    if stage_a is None:
+        return
+    source = resolve_git_root(ROOT)
+    if source is None or source == ROOT or "distribution_input" not in report.data:
+        report.check("original-cross-equals-native", "FAIL", "native",
+                     "a prepared distribution checkout inside the original source tree is required")
+        return
+    original_cli = work / "mio-original-A"
+    shutil.copyfile(stage_a, original_cli)
+    original_cli.chmod(0o755)
+    output = work / "mio-original-B"
+    ok, reason, seconds = cli_build(report, "original-cli-B", original_cli, "selfhost/cli", target, output,
+                                    cwd=source, env={"MIO_BUNKO": source / "bunko"})
+    rebuilt = sha256(output) if ok else ""
+    same = actual == rebuilt
+    report.check("original-cross-equals-native", "PASS" if same else "FAIL", "native",
+                 "" if same else ("the original Linux cross build differs from the native build" if ok else reason),
+                 A=actual, B=rebuilt, seconds=round(seconds, 1))
+
+
+def skipped_darwin_thread_stress(report):
+    reason = "opt-in with --run-thread-stress for local runs and scheduled Full CI"
+    for name in ("darwin-thread-phases-baseline", "darwin-thread-phases", "darwin-thread-start-repeat",
+                 "darwin-pthread-burst", "darwin-thread-observe"):
+        report.check(name, "NOT_RUN", "native", reason, required=False)
+
+
+PACKAGE_SUITE_REASON = ("package profile preserves fixed-point and embedded Bunko evidence; "
+                        "native runtime tests are in Native / required")
+
+
+def save_package_report(report, output):
+    """Record the package checks from the shared bootstrap under the package profile."""
+    package = Report(report.target, output)
+    package.data.update(report.data, profile="package", checks=package.checks)
+    package.checks.extend(report.checks)
+    package.check("comprehensive-native-suite", "NOT_RUN", "native", PACKAGE_SUITE_REASON, required=False)
+
+
 def follower(args, target):
     report = Report(target, args.output)
     report.data["profile"] = args.profile
@@ -2020,13 +2070,14 @@ def follower(args, target):
             embedded_checks(report, cli, core, target, work)
         check_cross_equals_native(report)
         if args.profile == "package":
-            report.check("comprehensive-native-suite", "NOT_RUN", "native",
-                         "package profile preserves fixed-point and embedded Bunko evidence; native runtime tests are in Native / required",
-                         required=False)
+            report.check("comprehensive-native-suite", "NOT_RUN", "native", PACKAGE_SUITE_REASON, required=False)
             return finish(report)
+        if target == "darwin-arm64" and args.package_report:
+            save_package_report(report, args.package_report)
+            check_original_cross_build(report, target, work, args.original_stage_a, args.original_sha256)
         smoke(report, cli, target, work)
         if target == "darwin-arm64":
-            for suite in ("core", "publication", "gc", "threads", "header", "reader", "records", "checks", "inspect", "build", "options"):
+            for suite in ("core", "publication", "writer", "seal", "gc", "threads", "header", "reader", "records", "checks", "inspect", "build", "options"):
                 flight_recorder_check(report, cli, suite)
             flight_recorder_check(report, cli)
             darwin_profile(report, cli, work)
@@ -2040,8 +2091,11 @@ def follower(args, target):
             darwin_thread_faults(report, cli, work / "thread-faults")
             darwin_thread_repro(report, cli, work / "thread-repro")
             darwin_thread_bench(report, cli, work / "thread-bench")
-            darwin_thread_phases(report, cli, work / "thread-phases")
-            darwin_thread_observe(report, cli, work / "thread-observe")
+            if args.run_thread_stress:
+                darwin_thread_phases(report, cli, work / "thread-phases")
+                darwin_thread_observe(report, cli, work / "thread-observe")
+            else:
+                skipped_darwin_thread_stress(report)
             darwin_c_abi(report, cli, work / "c-abi")
             darwin_dylib(report, cli)
             if core is not None:
@@ -2328,6 +2382,13 @@ def main():
         p.add_argument("--output", required=True)
         p.add_argument("--profile", choices=("full", "package") if name == "darwin" else ("full", "package", "smoke"),
                        default="full")
+        if name == "darwin":
+            p.add_argument("--run-thread-stress", action="store_true",
+                           help="include heavyweight optional Darwin thread stress checks (full profile only)")
+            p.add_argument("--package-report", type=Path,
+                           help="also record package-profile evidence from the shared bootstrap")
+            p.add_argument("--original-stage-a", help="original-source Stage A for the shared bootstrap")
+            p.add_argument("--original-sha256", help="expected SHA-256 of the original-source Stage A")
     p = sub.add_parser("summary")
     p.add_argument("--reports", required=True)
     p.add_argument("--output", required=True)
@@ -2357,6 +2418,15 @@ def main():
         return summary(args)
     if args.command == "select-reports":
         return select_reports(args)
+    if args.command == "darwin":
+        if args.run_thread_stress and args.profile != "full":
+            parser.error("--run-thread-stress requires the full profile")
+        shared = (args.package_report, args.original_stage_a, args.original_sha256)
+        if any(shared) and (not all(shared) or args.profile != "full"):
+            parser.error("the shared bootstrap requires the full profile, --package-report, "
+                         "--original-stage-a and --original-sha256")
+        if args.package_report and args.package_report.resolve() == Path(args.output).resolve():
+            parser.error("--package-report must use a distinct output directory")
     return follower(args, TARGETS[args.command])
 
 
