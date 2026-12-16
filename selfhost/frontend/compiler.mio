@@ -12,6 +12,9 @@ yobu "selfhost/resolver";
 yobu "selfhost/typecheck";
 yobu "selfhost/codegen";
 yobu "selfhost/resources";
+yobu "selfhost/shio";
+yobu "selfhost/ir";
+yobu "kiso/encoding/json";
 
 koukai kata TestCase { name: string; path: string; }
 koukai kata TestsResult { bytes: []uint8; tests: []TestCase; error: string; }
@@ -21,7 +24,24 @@ koukai kata AnalysisDiagnostic { code: string; path: string; span: parser.Source
 koukai kata AnalysisSource { path: string; bytes: []uint8; package_path: string; file_id: int64; }
 koukai kata AnalysisResult { resolved: []resolver.ResolvedPackage; checked: []typecheck.TypeCheckResult; sources: []AnalysisSource; diagnostics: []AnalysisDiagnostic; error: string; }
 
+koukai kata ShioBuild {
+    workers: int64;
+    temporary_root: string;
+    cache_path: string;
+    context: string;
+    stamp: []shio.Snapshot;
+}
+
+kata PendingPackage {
+    package_path: string;
+    files: []resolver.SourceFile;
+    dependencies: []string;
+}
+
 kata PackageState {
+    pending: []PendingPackage;
+    shio_build: []ShioBuild;
+    summaries: []shio.SourceSummary;
     work: progress.Context;
     overlays: []SourceOverlay;
     analysis_mode: bool;
@@ -198,10 +218,37 @@ waza import_failure(state: PackageState, files: []resolver.SourceFile, dependenc
     array.push(state.diagnostics, AnalysisDiagnostic { code: "E_IMPORT", path: source.path, span: span, detail: detail });
 }
 
+waza read_package_source(state: PackageState, file_path: string, key: string, embedded: bool) -> []uint8 {
+    kaku overlay = overlay_index(state, file_path);
+    moshi (overlay >= 0) { kaesu state.overlays[overlay].bytes; }
+    moshi (embedded) {
+        kaku at = 0;
+        aida (at < len(state.embedded)) {
+            moshi (state.embedded[at].path == key) { kaesu string.to_bytes(state.embedded[at].source); }
+            at = at + 1;
+        }
+        state.failed[0] = hai;
+        state.diagnostic[0] = string.concat("E_RESOURCE missing embedded source: ", key);
+        kaesu [];
+    }
+    kaku source = fs.read_all(file_path);
+    moshi (source.error != mu) {
+        state.failed[0] = hai;
+        state.diagnostic[0] = string.concat("E_IO read source: ", file_path);
+        kaesu [];
+    }
+    kaesu source.data;
+}
+
 waza load_package(state: PackageState, root: string, requested: string) -> unit {
     kaku package_path=source_package_identity(root, requested, state.bunko_root);
     moshi(!progress.checkpoint(state.work)){state.failed[0]=hai;state.diagnostic[0]="E_CANCELLED native service request";kaesu;}
     moshi (state.failed[0] || contains(state.paths, package_path)) { kaesu; }
+    kaku ready = 0;
+    aida (ready < len(state.pending)) {
+        moshi (state.pending[ready].package_path == package_path) { kaesu; }
+        ready = ready + 1;
+    }
     moshi (contains(state.visiting, package_path)) {
         state.failed[0] = hai;
         state.diagnostic[0] = string.concat("E_IMPORT_CYCLE ", package_path);
@@ -241,6 +288,22 @@ waza load_package(state: PackageState, root: string, requested: string) -> unit 
         }
     }
     moshi (len(names) == 0) { state.failed[0] = hai; state.diagnostic[0] = string.concat("E_INPUT empty package: ", package_path); array.truncate(state.visiting, len(state.visiting) - 1); kaesu; }
+    kaku inputs: [][]uint8 = [];
+    kaku parsed_files: []parser.ParseResult? = [];
+    moshi (len(state.shio_build) != 0 && state.shio_build[0].workers > 1 && len(names) > 1 && !host_is_windows()) {
+        kaku at = 0;
+        aida (at < len(names) && !state.failed[0]) {
+            kaku file = path.join(directory, names[at]);
+            moshi (!embedded) { file = source_file_identity(file); }
+            array.push(inputs, read_package_source(state, file, path.join(package_path, names[at]), embedded));
+            at = at + 1;
+        }
+        moshi (state.failed[0]) {
+            array.truncate(state.visiting, len(state.visiting) - 1);
+            kaesu;
+        }
+        parsed_files = shio.parse_in_workers(inputs, state.shio_build[0].workers, state.shio_build[0].temporary_root, iie);
+    }
     kaku files: []resolver.SourceFile = [];
     kaku dependencies: []string = [];
     kaku index = 0;
@@ -248,22 +311,14 @@ waza load_package(state: PackageState, root: string, requested: string) -> unit 
         kaku file_path = path.join(directory, names[index]);
         moshi(!embedded){file_path=source_file_identity(file_path);}
         kaku data: []uint8 = [];
-        kaku overlay = overlay_index(state, file_path);
-        moshi (overlay >= 0) { data = state.overlays[overlay].bytes; }
-        sore { moshi (embedded) {
-            kaku key = path.join(package_path, names[index]); kaku found = iie; kaku ei = 0;
-            aida (ei < len(state.embedded)) {
-                moshi (state.embedded[ei].path == key) { data = string.to_bytes(state.embedded[ei].source); found = hai; nukeru; }
-                ei = ei + 1;
-            }
-            moshi (!found) { state.failed[0] = hai; state.diagnostic[0] = string.concat("E_RESOURCE missing embedded source: ", key); nukeru; }
-        }
-        sore {
-            kaku source = fs.read_all(file_path);
-            moshi (source.error != mu) { state.failed[0] = hai; state.diagnostic[0] = string.concat("E_IO read source: ", file_path); nukeru; }
-            data = source.data;
-        } }
-        kaku parsed = parser.parse_with_progress(data,state.work);
+        moshi (len(inputs) != 0) { data = inputs[index]; }
+        sore { data = read_package_source(state, file_path, path.join(package_path, names[index]), embedded); }
+        moshi (state.failed[0]) { nukeru; }
+        kaku cached: parser.ParseResult? = mu;
+        moshi (len(parsed_files) != 0) { cached = parsed_files[index]; }
+        kaku parsed = parser.ParseResult { ast: parser.AstArena { nodes: [] }, root: -1, tokens: [], errors: [] };
+        moshi (cached == mu) { parsed = parser.parse_with_progress(data, state.work); }
+        sore { parsed = cached; }
         moshi(progress.cancelled(state.work)){state.failed[0]=hai;state.diagnostic[0]="E_CANCELLED native service request";array.truncate(state.visiting,len(state.visiting)-1);kaesu;}
         moshi (state.analysis_mode) { kaku file_id = len(files); moshi (parsed.root < 0) { file_id = -1; } array.push(state.sources, AnalysisSource { path: file_path, bytes: data, package_path: package_path, file_id: file_id }); }
         moshi (state.analysis_mode) {
@@ -284,6 +339,9 @@ waza load_package(state: PackageState, root: string, requested: string) -> unit 
             state.failed[0] = hai; state.diagnostic[0] = diagnostic(code, file_path, problem.position.line, problem.position.column, detail); nukeru;
         }
         moshi (parsed.root < 0 || parsed.root >= len(parsed.ast.nodes)) { index = index + 1; tsuzuku; }
+        moshi (len(state.shio_build) != 0 && state.shio_build[0].cache_path != "") {
+            array.push(state.summaries, shio.summarize(string.concat(json.quote(package_path), json.quote(file_path)), data, parsed));
+        }
         array.push(files, resolver.SourceFile { file_id: len(files), path: file_path, ast: parsed.ast, root: parsed.root });
         kaku root_node = parsed.ast.nodes[parsed.root];
         kaku child = 0;
@@ -328,10 +386,21 @@ waza load_package(state: PackageState, root: string, requested: string) -> unit 
         moshi (state.analysis_mode && state.failed[0] && !progress.cancelled(state.work)) { import_failure(state, files, dependencies[index], state.diagnostic[0]); state.failed[0] = iie; }
         index = index + 1;
     }
+    moshi (len(state.shio_build) != 0 && state.shio_build[0].cache_path != "") {
+        moshi (!state.failed[0]) {
+            array.push(state.pending, PendingPackage { package_path: package_path, files: files, dependencies: dependencies });
+        }
+    }
+    sore { check_loaded_package(state, root, package_path, files, dependencies); }
+    array.truncate(state.visiting, len(state.visiting) - 1);
+}
+
+waza check_loaded_package(state: PackageState, root: string, package_path: string,
+    files: []resolver.SourceFile, dependencies: []string) -> unit {
     moshi (!state.failed[0]) {
         kaku resolved_dependencies: []resolver.ResolvedPackage = [];
         kaku checked_dependencies: []typecheck.TypeCheckResult = [];
-        index = 0;
+        kaku index = 0;
         aida (index < len(dependencies)) {
             kaku dependency = 0;
             kaku identity = source_package_identity(root, dependencies[index], state.bunko_root);
@@ -363,9 +432,9 @@ waza load_package(state: PackageState, root: string, requested: string) -> unit 
                 fi = fi + 1;
             }
             kaku resolved = resolver.resolve_package_with_progress(package_path, files, resolved_dependencies,state.work);
-            moshi(progress.cancelled(state.work)){state.failed[0]=hai;state.diagnostic[0]="E_CANCELLED native service request";array.truncate(state.visiting,len(state.visiting)-1);kaesu;}
+            moshi(progress.cancelled(state.work)){state.failed[0]=hai;state.diagnostic[0]="E_CANCELLED native service request";kaesu;}
             kaku checked = typecheck.check_package_with_progress(resolved, checked_dependencies,state.work);
-            moshi(progress.cancelled(state.work)){state.failed[0]=hai;state.diagnostic[0]="E_CANCELLED native service request";array.truncate(state.visiting,len(state.visiting)-1);kaesu;}
+            moshi(progress.cancelled(state.work)){state.failed[0]=hai;state.diagnostic[0]="E_CANCELLED native service request";kaesu;}
             moshi (state.analysis_mode) {
                 kaku ei = 0; aida (ei < len(resolved.errors)) { kaku problem = resolved.errors[ei];
                     kaku kind = resolver.resolve_error_kind_code(problem.kind); kaku code = "E0205"; kaku detail = problem.name;
@@ -404,7 +473,6 @@ waza load_package(state: PackageState, root: string, requested: string) -> unit 
             sore { array.push(state.paths, package_path); array.push(state.resolved, resolved); array.push(state.checked, checked); } }
         }
     }
-    array.truncate(state.visiting, len(state.visiting) - 1);
 }
 
 
@@ -424,6 +492,12 @@ koukai waza compile_source(root: string, entry: string, bunko_root: string) -> F
 
 koukai waza compile_source_target(root: string, entry: string, bunko_root: string, allow_c: bool) -> FrontendResult {
     kaku state = source_state(bunko_root, "");
+    kaesu compile_state(state, root, entry, allow_c);
+}
+
+koukai waza compile_source_shio(root: string, entry: string, bunko_root: string, allow_c: bool, build: ShioBuild) -> FrontendResult {
+    kaku state = source_state(bunko_root, "");
+    array.push(state.shio_build, build);
     kaesu compile_state(state, root, entry, allow_c);
 }
 
@@ -470,7 +544,7 @@ waza source_state(bunko_root: string, test_entry: string) -> PackageState { kaes
 waza source_state_options(bunko_root: string, test_entry: string, overlays: []SourceOverlay, analysis_mode: bool) -> PackageState {kaesu source_state_progress(bunko_root,test_entry,overlays,analysis_mode,progress.context());}
 waza source_state_progress(bunko_root: string, test_entry: string, overlays: []SourceOverlay, analysis_mode: bool, work: progress.Context) -> PackageState {
     kaku embedded: []resources.File = []; moshi (bunko_root == "") { embedded = resources.files(); }
-    kaesu PackageState { work:work, overlays: overlays, analysis_mode: analysis_mode, sources: [], diagnostics: [], bunko_root: bunko_root, embedded: embedded, test_entry: test_entry, tests: [], paths: [], resolved: [], checked: [], visiting: [], failed: [iie], diagnostic: [""] };
+    kaesu PackageState { pending: [], shio_build: [], summaries: [], work:work, overlays: overlays, analysis_mode: analysis_mode, sources: [], diagnostics: [], bunko_root: bunko_root, embedded: embedded, test_entry: test_entry, tests: [], paths: [], resolved: [], checked: [], visiting: [], failed: [iie], diagnostic: [""] };
 }
 
 // LSP analysis shares the source provider, parser, resolver and checker used by
@@ -502,8 +576,96 @@ koukai waza c_declaration_error(packages: []resolver.ResolvedPackage) -> string 
     kaesu "";
 }
 
+// The check order follows the ready tasks. Restore the loader's stable
+// postorder before the whole-program emitter assigns globals and functions.
+waza check_pending_packages(state: PackageState, root: string) -> unit {
+    moshi (len(state.pending) == 0) { kaesu; }
+    kaku tasks: []shio.CompileTask = [];
+    kaku at = 0;
+    aida (at < len(state.pending)) {
+        kaku item = state.pending[at];
+        kaku deps: []int64 = [];
+        kaku di = 0;
+        aida (di < len(item.dependencies)) {
+            kaku identity = source_package_identity(root, item.dependencies[di], state.bunko_root);
+            kaku candidate = 0;
+            aida (candidate < at && state.pending[candidate].package_path != identity) { candidate = candidate + 1; }
+            moshi (candidate == at) {
+                state.failed[0] = hai;
+                state.diagnostic[0] = string.concat("E_IMPORT missing dependency: ", item.dependencies[di]);
+                kaesu;
+            }
+            array.push(deps, candidate);
+            di = di + 1;
+        }
+        kaku estimate = 0;
+        kaku fi = 0;
+        aida (fi < len(item.files)) {
+            estimate = estimate + len(item.files[fi].ast.nodes);
+            fi = fi + 1;
+        }
+        kaku chunk = ir.FlatIRChunk { cgu_id: at, opcodes: [], operands: [], constants: [], batchable: iie };
+        array.push(tasks, shio.CompileTask { stage: shio.STAGE_FRONTEND, deps: deps, est_ms: estimate, chunk: chunk });
+        at = at + 1;
+    }
+    kaku plan = shio.plan_tasks(tasks);
+    moshi (plan.error != "") {
+        state.failed[0] = hai;
+        state.diagnostic[0] = string.concat("E_SHIO ", plan.error);
+        kaesu;
+    }
+    kaku slots = array.make[int64](len(tasks), 0);
+    kaku level = 0;
+    aida (level < len(plan.layers)) {
+        kaku layer = plan.layers[level];
+        kaku index = 0;
+        aida (index < len(layer)) {
+            kaku id = layer[index];
+            kaku item = state.pending[id];
+            slots[id] = len(state.paths);
+            check_loaded_package(state, root, item.package_path, item.files, item.dependencies);
+            moshi (state.failed[0]) { kaesu; }
+            index = index + 1;
+        }
+        level = level + 1;
+    }
+    kaku resolved = array.clone(state.resolved);
+    kaku checked = array.clone(state.checked);
+    at = 0;
+    aida (at < len(state.pending)) {
+        state.resolved[at] = resolved[slots[at]];
+        state.checked[at] = checked[slots[at]];
+        at = at + 1;
+    }
+}
+
 waza compile_state(state: PackageState, root: string, entry: string, allow_c: bool) -> FrontendResult {
     load_package(state, root, entry);
+    moshi (state.failed[0]) { kaesu FrontendResult { bytes: [], error: state.diagnostic[0] }; }
+    moshi (len(state.shio_build) != 0 && state.shio_build[0].cache_path != "") {
+        kaku build = state.shio_build[0];
+        kaku topology = string.new_builder();
+        string.write_string(topology, json.quote(build.context));
+        string.write_string(topology, json.quote(source_package_identity(root, entry, state.bunko_root)));
+        kaku package_index = 0;
+        aida (package_index < len(state.pending)) {
+            kaku item = state.pending[package_index];
+            string.write_string(topology, json.quote(item.package_path));
+            string.write_string(topology, "[");
+            kaku at = 0;
+            aida (at < len(item.dependencies)) {
+                string.write_string(topology, json.quote(source_package_identity(root, item.dependencies[at], state.bunko_root)));
+                at = at + 1;
+            }
+            string.write_string(topology, "]");
+            package_index = package_index + 1;
+        }
+        kaku stamp = shio.snapshot(state.summaries, string.builder_string(topology));
+        array.push(build.stamp, stamp);
+        kaku reused = shio.artifact_hit(build.cache_path, "frontend.mochi", stamp);
+        moshi (len(reused) != 0) { kaesu FrontendResult { bytes: reused, error: "" }; }
+    }
+    check_pending_packages(state, root);
     moshi (state.failed[0]) { kaesu FrontendResult { bytes: [], error: state.diagnostic[0] }; }
     moshi (!allow_c) {
         kaku problem = c_declaration_error(state.resolved);
@@ -578,6 +740,10 @@ waza compile_state(state: PackageState, root: string, entry: string, allow_c: bo
             detail = diagnostic("E_CODEGEN", entry, problem.span.start.line, problem.span.start.column, problem.detail);
         }
         kaesu FrontendResult { bytes: [], error: detail };
+    }
+    moshi (len(state.shio_build) != 0 && len(state.shio_build[0].stamp) != 0) {
+        kaku build = state.shio_build[0];
+        shio.store_artifact(build.cache_path, "frontend.mochi", build.stamp[0], result.bytes);
     }
     kaesu FrontendResult { bytes: result.bytes, error: "" };
 }
