@@ -2,6 +2,7 @@ yobu "kiso/array";
 yobu "kiso/convert";
 yobu "kiso/encoding/json";
 yobu "kiso/encoding/mttd";
+yobu "kiso/io";
 yobu "kiso/string";
 
 kata PerfettoPair { begin: int64; end: int64; name: string; category: string; contextual: bool; }
@@ -149,11 +150,44 @@ waza perfetto_metadata(header: mttd.Header, report: CheckReport) -> string {
     kaesu string.builder_string(out);
 }
 
-// Emits one bounded chunk per populated ring. The sink can stop on a write error.
-koukai waza write_perfetto(input: Input, report: CheckReport, emit: (string) -> bool) -> bool {
+waza perfetto_ring_chunk(rows: []Event, slot: int64, tid: int64, origin: int64, hz: int64, names: []string, pairs: []PerfettoPair) -> string {
+    kaku out = string.new_builder();
+    kaku matches = match_perfetto_pairs(rows, pairs);
+    kaku at = 0;
+    aida (at < len(rows)) {
+        kaku event = rows[at];
+        moshi (at == 0 || event.actor != rows[at - 1].actor) {
+            // Keep IDs in Perfetto's 32-bit range even for large actor generations.
+            tid = tid + 1;
+            perfetto_int(out, ",\n{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":", tid);
+            kaku lane = "Main";
+            moshi (slot != 0) { lane = string.concat("Worker ", convert.format_int(event.actor)); }
+            perfetto_text(out, ",\"args\":{\"name\":", lane);
+            string.write_string(out, "}}");
+        }
+        moshi (!matches[at].consumed) {
+            perfetto_row(out, rows, at, matches[at], tid, origin, hz, names, pairs);
+        }
+        at = at + 1;
+    }
+    kaesu string.builder_string(out);
+}
+
+waza count_ring_threads(rows: []Event) -> int64 {
+    kaku count = 0;
+    kaku at = 0;
+    aida (at < len(rows)) {
+        moshi (at == 0 || rows[at].actor != rows[at - 1].actor) { count = count + 1; }
+        at = at + 1;
+    }
+    kaesu count;
+}
+
+waza perfetto_chunks(input: Input, report: CheckReport) -> []string {
+    kaku chunks: []string = [];
     kaku header = input.header;
-    moshi (header == mu) { kaesu iie; }
-    moshi (report.complete && report.bad != 0) { kaesu iie; }
+    moshi (header == mu) { kaesu chunks; }
+    moshi (report.complete && report.bad != 0) { kaesu chunks; }
     kaku hz = header.tick_hz;
     kaku rings: [][]Event = [];
     kaku origin: int64 = 9223372036854775807;
@@ -164,7 +198,7 @@ koukai waza write_perfetto(input: Input, report: CheckReport, emit: (string) -> 
         moshi (len(rows) > 0 && rows[0].ticks < origin) { origin = rows[0].ticks; }
         slot = slot + 1;
     }
-    moshi (!emit(perfetto_metadata(header, report))) { kaesu iie; }
+    array.push(chunks, perfetto_metadata(header, report));
     kaku names = mttd.names();
     kaku pairs = perfetto_pairs();
     kaku tid = 0;
@@ -172,28 +206,48 @@ koukai waza write_perfetto(input: Input, report: CheckReport, emit: (string) -> 
     aida (slot < len(rings)) {
         kaku rows = rings[slot];
         moshi (len(rows) != 0) {
-            kaku out = string.new_builder();
-            kaku matches = match_perfetto_pairs(rows, pairs);
-            kaku at = 0;
-            aida (at < len(rows)) {
-                kaku event = rows[at];
-                moshi (at == 0 || event.actor != rows[at - 1].actor) {
-                    // Keep IDs in Perfetto's 32-bit range even for large actor generations.
-                    tid = tid + 1;
-                    perfetto_int(out, ",\n{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":1,\"tid\":", tid);
-                    kaku lane = "Main";
-                    moshi (slot != 0) { lane = string.concat("Worker ", convert.format_int(event.actor)); }
-                    perfetto_text(out, ",\"args\":{\"name\":", lane);
-                    string.write_string(out, "}}");
-                }
-                moshi (!matches[at].consumed) {
-                    perfetto_row(out, rows, at, matches[at], tid, origin, hz, names, pairs);
-                }
-                at = at + 1;
-            }
-            moshi (!emit(string.builder_string(out))) { kaesu iie; }
+            array.push(chunks, perfetto_ring_chunk(rows, slot, tid, origin, hz, names, pairs));
+            tid = tid + count_ring_threads(rows);
         }
         slot = slot + 1;
     }
-    kaesu emit("\n]}\n");
+    array.push(chunks, "\n]}\n");
+    kaesu chunks;
+}
+
+// Emits one bounded chunk per populated ring to stdout.
+koukai waza write_perfetto_stdout(input: Input, report: CheckReport) -> bool {
+    kaku chunks = perfetto_chunks(input, report);
+    moshi (len(chunks) == 0) { kaesu iie; }
+    kaku at = 0;
+    aida (at < len(chunks)) {
+        chant(chunks[at]);
+        at = at + 1;
+    }
+    kaesu hai;
+}
+
+// Emits one bounded chunk per populated ring to `writer`.
+koukai waza write_perfetto_to_writer(input: Input, report: CheckReport, writer: io.Writer) -> bool {
+    kaku chunks = perfetto_chunks(input, report);
+    moshi (len(chunks) == 0) { kaesu iie; }
+    kaku at = 0;
+    aida (at < len(chunks)) {
+        kaku bytes = string.to_bytes(chunks[at]);
+        moshi (io.write_all(writer, bytes, 0, len(bytes)).error != mu) { kaesu iie; }
+        at = at + 1;
+    }
+    kaesu hai;
+}
+
+// Emits one bounded chunk per populated ring into `out`.
+koukai waza write_perfetto_to_builder(input: Input, report: CheckReport, out: string.StringBuilder) -> bool {
+    kaku chunks = perfetto_chunks(input, report);
+    moshi (len(chunks) == 0) { kaesu iie; }
+    kaku at = 0;
+    aida (at < len(chunks)) {
+        string.write_string(out, chunks[at]);
+        at = at + 1;
+    }
+    kaesu hai;
 }
