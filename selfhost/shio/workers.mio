@@ -1,0 +1,79 @@
+yobu "kiso/array";
+yobu "kiso/convert";
+yobu "kiso/fs";
+yobu "kiso/os";
+yobu "kiso/path";
+yobu "kiso/string";
+yobu "selfhost/ir";
+yobu "selfhost/parser";
+
+waza slot_path(dir: string, slot: int64, suffix: string) -> string {
+    kaesu path.join(dir, string.concat(convert.format_int(slot), suffix));
+}
+
+// Each worker owns a stride of the priority-ordered input slots. The parent
+// consumes results by original input index so completion order is immaterial.
+koukai waza parse_in_workers(sources: [][]uint8, lanes: int64, temporary_root: string, windows: bool) -> []parser.ParseResult? {
+    kaku results: []parser.ParseResult? = [];
+    aida (len(results) < len(sources)) { array.push(results, mu); }
+    moshi (lanes <= 1 || len(sources) <= 1 || windows || !fs.exists("/bin/sh")) { kaesu results; }
+    kaku image = os.executable_path();
+    moshi (image == mu) { kaesu results; }
+    kaku dir = path.join(temporary_root, string.concat("mio-shio-", convert.format_int(os.pid())));
+    moshi (fs.create_dir(dir).error != mu) { kaesu results; }
+    moshi (os.chmod(dir, 448) != 0) { os.remove_dir(dir); kaesu results; }
+
+    kaku tasks: []CompileTask = [];
+    kaku at = 0;
+    aida (at < len(sources)) {
+        kaku chunk = ir.FlatIRChunk { cgu_id: at, opcodes: [], operands: [], constants: [], batchable: iie };
+        array.push(tasks, CompileTask { stage: STAGE_FRONTEND, deps: [], est_ms: len(sources[at]), chunk: chunk });
+        at = at + 1;
+    }
+    kaku order = plan_tasks(tasks).layers[0];
+    kaku written = 0;
+    aida (written < len(order)) {
+        moshi (fs.write_all(slot_path(dir, written, ".mio"), sources[order[written]]).error != mu) { nukeru; }
+        written = written + 1;
+    }
+    kaku workers = lanes;
+    moshi (workers > written) { workers = written; }
+    moshi (workers > 1) {
+        kaku script = "i=0\nwhile [ \"$i\" -lt \"$2\" ]; do\n  \"$1\" __shio-parse-worker \"$3\" \"$i\" \"$2\" \"$4\" &\n  i=$((i+1))\ndone\nwait";
+        os.spawn("/bin/sh", ["/bin/sh", "-c", script, "mio-shio", image, convert.format_int(workers), dir, convert.format_int(written)]);
+    }
+    at = 0;
+    aida (at < len(order)) {
+        kaku output = slot_path(dir, at, ".ast");
+        kaku bytes = fs.read_all(output);
+        moshi (bytes.error == mu) { results[order[at]] = decode_ast(bytes.data); }
+        os.remove(output);
+        os.remove(slot_path(dir, at, ".mio"));
+        at = at + 1;
+    }
+    os.remove_dir(dir);
+    kaesu results;
+}
+
+koukai waza parse_worker(args: []string) -> int64 {
+    moshi (len(args) != 6) { kaesu 2; }
+    kaku index = convert.parse_int(args[3]);
+    kaku stride = convert.parse_int(args[4]);
+    kaku count = convert.parse_int(args[5]);
+    moshi (index == mu) { kaesu 2; }
+    moshi (stride == mu) { kaesu 2; }
+    moshi (count == mu) { kaesu 2; }
+    moshi (index < 0 || index >= stride || stride > count) { kaesu 2; }
+    kaku at = index;
+    aida (at < count) {
+        kaku file = fs.read_all(slot_path(args[2], at, ".mio"));
+        moshi (file.error == mu) {
+            kaku parsed = parser.parse(file.data);
+            moshi (len(parsed.errors) == 0 && parsed.root >= 0) {
+                fs.write_all(slot_path(args[2], at, ".ast"), encode_ast(parsed));
+            }
+        }
+        at = at + stride;
+    }
+    kaesu 0;
+}
