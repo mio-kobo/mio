@@ -2200,10 +2200,11 @@ def darwin_profile(report, cli, work):
     """Self-build of the CLI by an observation build of itself: the collector/memory counters, the time and peak RSS of
     a real compiler workload on this host, and (diagnostic only) a /usr/bin/sample leaf profile mapped through the
     build's symbol map. Observation must not change behaviour, so the output must equal B."""
+    source = full_source(report, work)
     observed = work / "mio-observed"
     symbols = work / "mio-observed.symbols"
     ok, reason, seconds = cli_build(report, "observed-build", cli, "selfhost/cli", "darwin-arm64", observed,
-                                    extra=("--observe", "--emit-symbols", str(symbols)))
+                                    extra=("--observe", "--emit-symbols", str(symbols)), cwd=source)
     if not report.check("observed-cli-build", "PASS" if ok else "FAIL", "native", "" if ok else reason, seconds=round(seconds, 1)):
         return
     output = work / "mio-from-observed"
@@ -2212,8 +2213,8 @@ def darwin_profile(report, cli, work):
     started = time.monotonic()
     with open(log, "wb") as stream:
         stream.write(("$ %s\n" % " ".join(argv)).encode())
-        child = subprocess.Popen(argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 env=dict(os.environ, MIO_BUNKO=str(ROOT / "bunko")))
+        child = subprocess.Popen(argv, cwd=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 env=dict(os.environ, MIO_BUNKO=str(source / "bunko")))
         sample_text = ""
         compiler = None
         for _ in range(50):
