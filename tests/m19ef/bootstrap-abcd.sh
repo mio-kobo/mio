@@ -9,6 +9,7 @@ root=Path(sys.argv[1]);script=Path(sys.argv[2]).resolve()
 sys.path.insert(0,str(root/'scripts/distribution'))
 sys.path.insert(0,str(root/'scripts/ci'))
 import seed_evidence,seed_source
+from prepare import RESOURCE_API, RESOURCE_DATA, bunko_sources, embed_bunko
 _active_seed=seed_evidence.active_seed_identity()
 parser=argparse.ArgumentParser(description='Native Seed→A→B→C→D; exact signed/unsigned B=C=D, signatures and per-generation smoke. This is not full E6 acceptance.')
 sub=parser.add_subparsers(dest='mode',required=True)
@@ -96,20 +97,20 @@ try:
     name=source.relative_to(root);dest=snapshot/name;dest.parent.mkdir(parents=True,exist_ok=True)
     shutil.copyfile(source,dest);manifest[str(name)]=sha(source)
  shutil.copyfile(root/'VERSION',snapshot/'VERSION');manifest['VERSION']=sha(root/'VERSION')
+ embed_bunko(snapshot)
+ for name in (RESOURCE_API,RESOURCE_DATA):manifest[str(name)]=sha(snapshot/name)
  save(out/'source-manifest.json',manifest)
  save(out/'provenance.json',dict(seed=str(seed),seed_sha256=sha(seed),source_manifest_sha256=sha(out/'source-manifest.json'),head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=root,text=True).strip(),branch=subprocess.check_output(['git','branch','--show-current'],cwd=root,text=True).strip(),dirty=subprocess.check_output(['git','status','--porcelain=v1','--untracked-files=all'],cwd=root,text=True),host=platform.platform(),production_compilation='native Mio only',scope='compiler fixed point and smoke only; not E3/E4/E5/E6 acceptance',timeout_seconds=args.timeout))
  # Require exact embedded resources, without modifying the canonical source tree.
- bundle=(snapshot/'selfhost/resources/bunko_data.mio').read_text();entries={}
+ bundle=(snapshot/RESOURCE_DATA).read_text();entries={}
  pattern=r'path: ("(?:[^"\\]|\\.)*"), version: "[^"\n]+", length: (\d+), sha256: "([0-9a-f]+)", source: ("(?:[^"\\]|\\.)*")'
  for name,length,digest,body in re.findall(pattern,bundle):
-  name=json.loads(name);actual=(snapshot/'bunko'/name).read_bytes()
+  name=json.loads(name);actual=(snapshot/'bunko'/name).read_bytes().replace(b'\r\n',b'\n')
   require(json.loads(body).encode()==actual and len(actual)==int(length) and hashlib.sha256(actual).hexdigest()==digest,'stale embedded module: '+name)
   require(name not in entries,'duplicate embedded module: '+name);entries[name]=digest
- # Match the distribution bundle inventory. Dotted directories contain
- # archived sources, such as tcp.before-patch, outside the shipped modules.
- expected={str(p.relative_to(snapshot/'bunko')):sha(p) for p in (snapshot/'bunko/kiso').rglob('*.mio')
-           if not p.name.endswith('_test.mio') and not any('.' in part for part in p.relative_to(snapshot/'bunko').parts[:-1])}
- require(entries==expected,'embedded Bunko module set differs; refresh resources before freezing')
+ expected={name:hashlib.sha256((snapshot/'bunko'/name).read_bytes().replace(b'\r\n',b'\n')).hexdigest()
+           for name in bunko_sources(snapshot/'bunko')}
+ require(entries==expected,'embedded Bunko module set differs')
  def run(label,argv):
   argv=list(map(str,argv));print(label+' START',flush=True);start=time.monotonic();timed=False
   with (out/(label+'.stdout')).open('xb') as so,(out/(label+'.stderr')).open('xb') as se:
