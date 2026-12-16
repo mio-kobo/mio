@@ -85,6 +85,9 @@ def main():
             require(run(argv, directory) == b"", "unexpected pipeline diagnostics")
             require(set(directory.iterdir()) == {image}, "building wrote a trace before execution")
             digest = signed_pages(image)
+            stored = image.read_bytes()
+            for code, key in (("E_TRACE_SEQUENCE_LIMIT", "sequence_limit"), ("E_TRACE_SYNC", "sync_failed")):
+                require((code + " " + messages["trace." + key] + "\n").encode() in stored, "missing localized " + code)
             print(f"{name} bytes={image.stat().st_size} sha256={digest}")
             if args.cross:
                 continue

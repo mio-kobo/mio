@@ -155,7 +155,7 @@ waza emit_gc_init(code: x86_64.Assembler) -> unit {
     data_string(code, "rt.text.fault_rsp", " rsp=");
 }
 
-// Free blocks live in segregated lists: one exact-size list per block size 16..512 (bins), and one list for larger
+// Free blocks live in segregated lists: one exact-size list per block size 24..512 (bins), and one list for larger
 // blocks (collector state +0). Both are singly linked through word +16 of the free block, pushed at the front.
 waza bins_base() -> int64 { kaesu elf.data_base + 4096; }
 
@@ -163,9 +163,11 @@ waza bins_base() -> int64 { kaesu elf.data_base + 4096; }
 // Small requests pop an exact-size bin, or split the first non-empty bin of size >= need + 24; everything else
 // (and every request above 512 bytes) takes the first fitting block of the large list, then falls back to bump allocation.
 waza emit_gc_alloc(code: x86_64.Assembler) -> unit {
-    // mutator mode wraps this allocator in a heap lock (mutators.mio) and emits it under another name
+    // In mutator mode the caller holds the heap lock and r8 returns the bytes
+    // to zero after unlock (0 for fresh heap pages).
+    kaku threaded = mutators_enabled(code);
     kaku entry = "rt.alloc";
-    moshi (mutators_enabled(code)) { entry = "rt.alloc.locked"; }
+    moshi (threaded) { entry = "rt.alloc.locked"; }
     x86_64.label(code, entry);
     x86_64.push_r(code, x86_64.r9);
     x86_64.push_r(code, x86_64.r10);
@@ -173,7 +175,7 @@ waza emit_gc_alloc(code: x86_64.Assembler) -> unit {
     x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, 8);
     x86_64.add_rr(code, x86_64.rdx, x86_64.rax);
     x86_64.mov_store(code, x86_64.rcx, 8, x86_64.rdx);
-    moshi (mutators_enabled(code)) {
+    moshi (threaded) {
         // tell the pollers (one word, rarely written) that the threshold was reached
         x86_64.mov_load(code, x86_64.r8, x86_64.rcx, 16);
         x86_64.cmp_rr(code, x86_64.rdx, x86_64.r8);
@@ -261,15 +263,19 @@ waza emit_gc_alloc(code: x86_64.Assembler) -> unit {
     x86_64.mov_store(code, x86_64.r9, 16, x86_64.rcx);
     x86_64.mov_store(code, x86_64.r8, 0, x86_64.r9);
     x86_64.label(code, "rt.alloc.zero");
-    x86_64.mov_rr(code, x86_64.r9, x86_64.rax);
-    x86_64.shr_ri(code, x86_64.r9, 3);
-    x86_64.mov_rr(code, x86_64.r8, x86_64.rdx);
-    x86_64.mov_ri(code, x86_64.rcx, 0);
-    x86_64.label(code, "rt.alloc.zero_loop");
-    x86_64.mov_store(code, x86_64.r8, 0, x86_64.rcx);
-    x86_64.add_ri(code, x86_64.r8, 8);
-    x86_64.sub_ri(code, x86_64.r9, 1);
-    x86_64.jcc(code, x86_64.cc_ne, "rt.alloc.zero_loop");
+    moshi (threaded) {
+        x86_64.mov_rr(code, x86_64.r8, x86_64.rax);
+    } sore {
+        x86_64.mov_rr(code, x86_64.r9, x86_64.rax);
+        x86_64.shr_ri(code, x86_64.r9, 3);
+        x86_64.mov_rr(code, x86_64.r8, x86_64.rdx);
+        x86_64.mov_ri(code, x86_64.rcx, 0);
+        x86_64.label(code, "rt.alloc.zero_loop");
+        x86_64.mov_store(code, x86_64.r8, 0, x86_64.rcx);
+        x86_64.add_ri(code, x86_64.r8, 8);
+        x86_64.sub_ri(code, x86_64.r9, 1);
+        x86_64.jcc(code, x86_64.cc_ne, "rt.alloc.zero_loop");
+    }
     x86_64.mov_rr(code, x86_64.rax, x86_64.rdx);
     x86_64.pop_r(code, x86_64.r10);
     x86_64.pop_r(code, x86_64.r9);
@@ -284,6 +290,7 @@ waza emit_gc_alloc(code: x86_64.Assembler) -> unit {
     x86_64.jcc(code, x86_64.cc_a, "rt.trap.memory");
     x86_64.mov_store(code, x86_64.rcx, 0, x86_64.rax);
     x86_64.mov_rr(code, x86_64.rax, x86_64.rdx);
+    moshi (threaded) { x86_64.xor_rr(code, x86_64.r8, x86_64.r8); }
     x86_64.pop_r(code, x86_64.r10);
     x86_64.pop_r(code, x86_64.r9);
     x86_64.ret(code);
@@ -579,14 +586,14 @@ waza emit_gc_sweep(code: x86_64.Assembler) -> unit {
     x86_64.label(code, "rt.gc.swept");
 }
 
-waza emit_gc_runtime(code: x86_64.Assembler) -> unit {
+waza emit_gc_runtime(code: x86_64.Assembler, gc_threshold: int64) -> unit {
     emit_gc_init(code);
     emit_gc_alloc(code);
     emit_gc_mark(code);
     emit_gc_drain(code);
     moshi (mutators_enabled(code)) {
         emit_collect_mutators(code);
-        emit_mutator_support(code);
+        emit_mutator_support(code, gc_threshold);
     } sore {
         emit_gc_collect(code);
     }

@@ -1,13 +1,14 @@
 name: Mio CI V2 / Full
 on:
+  # The queue requires the Quick, Native, distribution, FFI and Web gates.
+  # Full still runs its Linux/macOS modules and reference bootstrap in the queue.
   merge_group:
     types: [checks_requested]
-  pull_request:
-    branches: [Mio-2.2.0]
   push:
     branches: [Mio-2.1]
   workflow_dispatch:
   workflow_call:
+  # GitHub starts this cron only from the default branch; other branches can be called by it.
   schedule:
     - cron: '19 19 * * 0'
 permissions:
@@ -34,14 +35,13 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           SOURCE_REF: >-
             ${{ github.event.merge_group.base_ref ||
-            (github.event.pull_request.stack.base.ref && format('refs/heads/{0}', github.event.pull_request.stack.base.ref)) ||
             (github.base_ref && format('refs/heads/{0}', github.base_ref)) || github.ref }}
         run: |
           case "$EVENT_NAME:$SOURCE_REF" in
-            pull_request:refs/heads/Mio-2.2.0|merge_group:refs/heads/Mio-2.2.0) ;;
+            merge_group:refs/heads/Mio-2.2.0) ;;
             schedule:*) ;;
             workflow_dispatch:refs/heads/integration/mio-2.2.0-pr-batch) ;;
-            pull_request:*|merge_group:*)
+            merge_group:*)
               echo 'NOT_RUN: Full group validation requires Mio-2.2.0'
               exit 2
               ;;
@@ -92,8 +92,8 @@ jobs:
           retention-days: 7
   native:
     name: Full / native 6 platforms
-    # Native / required is already dispatched for these PR and merge-queue revisions.
-    if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
+    # The standalone Native / required gate runs all six on merge-queue revisions.
+    if: github.event_name != 'merge_group'
     needs: policy
     permissions:
       contents: read
@@ -103,6 +103,7 @@ jobs:
     with:
       comprehensive: true
       run_examples: true
+      run_thread_stress: ${{ github.event_name == 'schedule' }}
       source_sha: ${{ needs.policy.outputs.source_sha }}
   full:
     name: Full / ${{ matrix.target }}
@@ -137,7 +138,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: go.mod
       - run: bash scripts/ci/run.sh ${{ matrix.target }} "$MODULES" full
         shell: bash
       - uses: actions/upload-artifact@v4
@@ -183,7 +185,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: go.mod
       - run: bash scripts/ci/run.sh ${{ matrix.target }} go-bootstrap-reference full
         shell: bash
       - uses: actions/upload-artifact@v4
