@@ -2050,12 +2050,21 @@ def check_original_cross_build(report, target, work, stage_a_arg, expected):
         report.check("original-cross-equals-native", "FAIL", "native",
                      "a prepared distribution checkout inside the original source tree is required")
         return
+    build_source = source
+    if not (source / RESOURCE_DATA).is_file():
+        build_source = work / "original-full-source"
+        if build_source.exists():
+            shutil.rmtree(build_source)
+        shutil.copytree(source / "selfhost", build_source / "selfhost",
+                        ignore=shutil.ignore_patterns(RESOURCE_DATA.name))
+        shutil.copytree(source / "bunko", build_source / "bunko")
+        embed_bunko(build_source)
     original_cli = work / "mio-original-A"
     shutil.copyfile(stage_a, original_cli)
     original_cli.chmod(0o755)
     output = work / "mio-original-B"
     ok, reason, seconds = cli_build(report, "original-cli-B", original_cli, "selfhost/cli", target, output,
-                                    cwd=source, env={"MIO_BUNKO": source / "bunko"})
+                                    cwd=build_source, env={"MIO_BUNKO": build_source / "bunko"})
     rebuilt = sha256(output) if ok else ""
     same = actual == rebuilt
     report.check("original-cross-equals-native", "PASS" if same else "FAIL", "native",
