@@ -1,5 +1,5 @@
-yobu "kiso/aot/wasm";
 yobu "kiso/aot/lower/types";
+yobu "kiso/aot/wasm";
 
 waza float_kind(kind: int64) -> bool {
     kaesu kind == types.type_float32 || kind == types.type_float64;
@@ -91,9 +91,22 @@ waza emit_arithmetic(f: WasmFunction, op: int64, entries: []int64) -> unit {
             wasm.op_local_tee(b, f.scratch);
             wasm.op_i64_eqz(b);
             emit_collection_guard(b, ctx, LIT_DIV0_OFF, 22);
-            wasm.op_local_get(b, f.scratch);
-            moshi (descriptor >= 15) { wasm.op_i64_div_u(b); }
-            sore { wasm.op_i64_div_s(b); }
+            moshi (descriptor >= 15) {
+                wasm.op_local_get(b, f.scratch);
+                wasm.op_i64_div_u(b);
+            } sore {
+                // 对齐 ARM64 sdiv：除数为 -1 时用乘 -1 回绕处理 INT64_MIN / -1，避免 WASM trap。
+                wasm.op_local_get(b, f.scratch);
+                wasm.op_i64_const(b, -1);
+                wasm.op_i64_eq(b);
+                wasm.op_if(b, wasm.VAL_I64);
+                wasm.op_i64_const(b, -1);
+                wasm.op_i64_mul(b);
+                wasm.op_else(b);
+                wasm.op_local_get(b, f.scratch);
+                wasm.op_i64_div_s(b);
+                wasm.op_end(b);
+            }
         }
     }
     emit_integer_normalize(b, descriptor);
@@ -117,11 +130,11 @@ waza emit_compare(f: WasmFunction, op: int64, entries: []int64) -> unit {
         moshi (right_nil) { emit_stack(f, right); wasm.op_i64_eqz(b); }
         moshi (left_nil && right_nil) { wasm.op_i32_or(b); }
         wasm.op_if(b, wasm.VAL_I32);
-            moshi (left_nil && right_nil) {
-                emit_stack(f, left);
-                emit_stack(f, right);
-                wasm.op_i64_eq(b);
-            } sore { wasm.op_i32_const(b, 0); }
+        moshi (left_nil && right_nil) {
+            emit_stack(f, left);
+            emit_stack(f, right);
+            wasm.op_i64_eq(b);
+        } sore { wasm.op_i32_const(b, 0); }
         wasm.op_else(b);
     }
     emit_stack_raw(f, entries, left);
@@ -163,14 +176,48 @@ waza emit_compare(f: WasmFunction, op: int64, entries: []int64) -> unit {
     wasm.op_i64_extend_i32_u(b);
 }
 
+waza emit_f64_from_scratch(f: WasmFunction, op: int64) -> unit {
+    kaku b = f.b;
+    wasm.op_local_get(b, f.scratch);
+    moshi (op == 51) {
+        emit_float_input(b, types.type_float32);
+        wasm.op_f64_promote_f32(b);
+    } sore {
+        emit_float_input(b, types.type_float64);
+    }
+}
+
 waza emit_float_conversion(f: WasmFunction, op: int64, entries: []int64) -> unit {
     kaku b = f.b;
+    kaku ctx = f.ctx;
     kaku top = len(entries) - 1;
     emit_stack_raw(f, entries, top);
     moshi (op == 28) { wasm.op_f64_convert_i64_s(b); emit_float_output(b, types.type_float64); }
     moshi (op == 50) { wasm.op_f32_convert_i64_s(b); emit_float_output(b, types.type_float32); }
-    moshi (op == 29) { emit_float_input(b, types.type_float64); wasm.op_i64_trunc_f64_s(b); }
-    moshi (op == 51) { emit_float_input(b, types.type_float32); wasm.op_i64_trunc_f32_s(b); }
+    moshi (op == 29 || op == 51) {
+        // 对齐 ARM64：NaN 或超出 [-2^63, 2^63) 时走受控 rt_trap，避免裸 WASM trap。
+        wasm.op_local_set(b, f.scratch);
+        emit_f64_from_scratch(f, op);
+        emit_f64_from_scratch(f, op);
+        wasm.op_f64_ne(b);
+        emit_f64_from_scratch(f, op);
+        wasm.op_f64_const_bits(b, uint32(1138753536), uint32(0));
+        wasm.op_f64_ge(b);
+        wasm.op_i32_or(b);
+        emit_f64_from_scratch(f, op);
+        wasm.op_f64_const_bits(b, uint32(3286237184), uint32(0));
+        wasm.op_f64_lt(b);
+        wasm.op_i32_or(b);
+        emit_collection_guard(b, ctx, LIT_TRAP_OFF, 19);
+        wasm.op_local_get(b, f.scratch);
+        moshi (op == 29) {
+            emit_float_input(b, types.type_float64);
+            wasm.op_i64_trunc_f64_s(b);
+        } sore {
+            emit_float_input(b, types.type_float32);
+            wasm.op_i64_trunc_f32_s(b);
+        }
+    }
     moshi (op == 52) {
         emit_float_input(b, types.type_float32);
         wasm.op_f64_promote_f32(b);
@@ -186,10 +233,21 @@ waza emit_float_conversion(f: WasmFunction, op: int64, entries: []int64) -> unit
 waza emit_integer_conversion(f: WasmFunction, descriptor: int64, entries: []int64) -> unit {
     kaku b = f.b;
     kaku ctx = f.ctx;
+    kaku source_node = entries[len(entries) - 1];
     emit_stack_raw(f, entries, len(entries) - 1);
-    moshi (descriptor == 4) { kaesu; }
-    kaku min = [ -128, -32768, -2147483648, 0, 0, 0, 0 ];
-    kaku max = [ 127, 32767, 2147483647, 0, 255, 65535, 4294967295 ];
+    moshi (descriptor < 1 || descriptor > 7) { kaesu; }
+    moshi (descriptor == 4) {
+        moshi (types.integer_descriptor(f.analysis, source_node) >= 15) {
+            wasm.op_local_tee(b, f.scratch);
+            wasm.op_i64_const(b, 0);
+            wasm.op_i64_lt_s(b);
+            emit_collection_guard(b, ctx, LIT_TRAP_OFF, 19);
+            wasm.op_local_get(b, f.scratch);
+        }
+        kaesu;
+    }
+    kaku min = [-128, -32768, -2147483648, 0, 0, 0, 0];
+    kaku max = [127, 32767, 2147483647, 0, 255, 65535, 4294967295];
     kaku lower = min[descriptor - 1];
     kaku upper = max[descriptor - 1];
     wasm.op_local_tee(b, f.scratch);
