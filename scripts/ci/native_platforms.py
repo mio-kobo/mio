@@ -2115,7 +2115,7 @@ def follower(args, target):
             check_original_cross_build(report, target, work, args.original_stage_a, args.original_sha256)
         smoke(report, cli, target, work)
         if target == "darwin-arm64":
-            for suite in ("core", "publication", "writer", "seal", "handoff", "gc", "threads", "header", "geometry", "reader", "records", "classes", "class-bounds", "producer", "class-checks", "checks", "inspect", "inspect-v2", "listing-v2", "build", "options"):
+            for suite in ("core", "priority", "publication", "writer", "seal", "handoff", "gc", "threads", "header", "geometry", "reader", "records", "classes", "class-bounds", "producer", "class-checks", "checks", "inspect", "inspect-v2", "listing-v2", "build", "options"):
                 flight_recorder_check(report, cli, suite)
             flight_recorder_check(report, cli)
             darwin_profile(report, cli, work)
