@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import bootstrap
 import versions
-from prepare import prepare
+from prepare import CORE_ACCESSORS, RESOURCE_API, prepare
 from stable_release import archives, docker_archive, installers, payloads
 
 VERSION_HELPERS = ('parse_version', 'parse_tag', 'tag_for', 'branch_for', 'stable_version',
@@ -215,8 +215,9 @@ class SourceVersionTests(unittest.TestCase):
         root = Path(tempfile.mkdtemp(dir=self.temp.name)) / name
         (root / 'selfhost/resources').mkdir(parents=True)
         (root / 'selfhost/cli').mkdir(parents=True)
-        (root / 'selfhost/resources/bunko_data.mio').write_text(
-            '// generated\nwaza data_available() -> bool { kaesu hai; }\nwaza data_files() -> []File { kaesu []; }\n')
+        (root / RESOURCE_API).write_text(CORE_ACCESSORS + '\n', encoding='utf-8')
+        (root / 'bunko/kiso/math').mkdir(parents=True)
+        (root / 'bunko/kiso/math/integer.mio').write_text('source\n', encoding='utf-8')
         (root / 'selfhost/cli/main.mio').write_text(
             'mio v%s-dev (pure Mio Native AOT; maintenance candidate)' % version)
         return root

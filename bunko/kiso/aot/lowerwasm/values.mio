@@ -1,0 +1,336 @@
+yobu "kiso/aot/wasm";
+yobu "kiso/aot/lower/types";
+
+waza emit_chant(f: WasmFunction, entries: []int64) -> unit {
+    kaku b = f.b;
+    kaku ctx = f.ctx;
+    kaku top = len(entries) - 1;
+    kaku node = entries[top];
+    kaku kind = types.type_kind(f.analysis, node);
+    moshi (kind == types.type_nil) {
+        wasm.op_call(b, ctx.fn_chant_nil);
+        kaesu;
+    }
+    kaku nullable = may_be_nil(f.analysis, node);
+    moshi (nullable) {
+        emit_stack(f, top);
+        wasm.op_i64_eqz(b);
+        wasm.op_if(b, wasm.BLOCK_VOID);
+            wasm.op_call(b, ctx.fn_chant_nil);
+        wasm.op_else(b);
+    }
+    emit_stack_raw(f, entries, top);
+    moshi (kind == types.type_string_id) { wasm.op_call(b, ctx.fn_chant_string); }
+    moshi (kind == types.type_bool) { wasm.op_call(b, ctx.fn_chant_bool); }
+    moshi (kind == types.type_float32) { wasm.op_call(b, ctx.fn_chant_float32); }
+    moshi (kind == types.type_float64) { wasm.op_call(b, ctx.fn_chant_float64); }
+    moshi (kind == types.type_integer) {
+        kaku printer = ctx.fn_chant_int;
+        moshi (types.integer_descriptor(f.analysis, node) >= 15) { printer = ctx.fn_chant_uint; }
+        wasm.op_call(b, printer);
+    }
+    moshi (nullable) { wasm.op_end(b); }
+}
+
+waza emit_local_read(f: WasmFunction, index: int64) -> unit {
+    kaku b = f.b;
+    kaku cell = f.cells[index];
+    moshi (cell >= 0) {
+        wasm.op_local_get(b, cell);
+        wasm.op_i64_eqz(b);
+        wasm.op_if(b, wasm.VAL_I64);
+            wasm.op_local_get(b, f.locals[index]);
+        wasm.op_else(b);
+            wasm.op_local_get(b, cell);
+            wasm.op_i32_wrap_i64(b);
+            wasm.op_i64_load(b, 16);
+        wasm.op_end(b);
+    } sore {
+        wasm.op_local_get(b, f.locals[index]);
+    }
+}
+
+waza emit_local_store(f: WasmFunction, op: int64, index: int64, entries: []int64) -> unit {
+    kaku b = f.b;
+    kaku cell = f.cells[index];
+    kaku top = len(entries) - 1;
+    emit_stack(f, top);
+    emit_converted(f, entries[top], f.analysis.locals[f.id][index]);
+    wasm.op_local_set(b, f.locals[index]);
+    moshi (cell < 0) { kaesu; }
+    moshi (op == 49) {
+        wasm.op_i64_const(b, 0);
+        wasm.op_local_set(b, cell);
+    } sore {
+        wasm.op_local_get(b, cell);
+        wasm.op_i64_eqz(b);
+        wasm.op_i32_eqz(b);
+        wasm.op_if(b, wasm.BLOCK_VOID);
+            wasm.op_local_get(b, cell);
+            wasm.op_i32_wrap_i64(b);
+            wasm.op_local_get(b, f.locals[index]);
+            wasm.op_i64_store(b, 16);
+        wasm.op_end(b);
+    }
+}
+
+waza emit_upvalue_cell(f: WasmFunction, index: int64) -> unit {
+    kaku b = f.b;
+    kaku offset = 24 + index * 8;
+    wasm.op_local_get(b, 0);
+    wasm.op_i32_wrap_i64(b);
+    wasm.op_i64_load(b, offset);
+}
+
+waza emit_closure(f: WasmFunction, target: int64) -> unit {
+    kaku b = f.b;
+    kaku ctx = f.ctx;
+    kaku captures = f.file.functions[target].captures;
+    kaku index = 0;
+    aida (index < len(captures)) {
+        kaku capture = captures[index];
+        moshi (capture.local) {
+            kaku slot = f.cells[capture.index];
+            kaku flags = 0;
+            moshi (types.type_is_heap_reference(f.analysis, f.analysis.locals[f.id][capture.index])) { flags = 1; }
+            wasm.op_local_get(b, slot);
+            wasm.op_i64_eqz(b);
+            wasm.op_if(b, wasm.BLOCK_VOID);
+                emit_alloc(ctx, b, OBJ_CELL, 8, flags);
+                wasm.op_local_tee(b, f.address);
+                wasm.op_local_get(b, f.locals[capture.index]);
+                wasm.op_i64_store(b, 16);
+                wasm.op_local_get(b, f.address);
+                wasm.op_i64_extend_i32_u(b);
+                wasm.op_local_set(b, slot);
+                emit_shadow_push_local(b, ctx, slot);
+            wasm.op_end(b);
+        }
+        index = index + 1;
+    }
+    emit_alloc(ctx, b, OBJ_CLOSURE, 8 + len(captures) * 8, len(captures));
+    wasm.op_local_tee(b, f.address);
+    wasm.op_i32_const(b, ctx.user_table_slot[target]);
+    wasm.op_i32_store(b, 16);
+    index = 0;
+    aida (index < len(captures)) {
+        kaku capture = captures[index];
+        kaku offset = 24 + 8 * index;
+        wasm.op_local_get(b, f.address);
+        moshi (capture.local) { wasm.op_local_get(b, f.cells[capture.index]); }
+        sore { emit_upvalue_cell(f, capture.index); }
+        wasm.op_i64_store(b, offset);
+        index = index + 1;
+    }
+    wasm.op_local_get(b, f.address);
+    wasm.op_i64_extend_i32_u(b);
+}
+
+waza emit_object(f: WasmFunction, op: int64, operand: int64, count: int64, entries: []int64) -> unit {
+    kaku b = f.b;
+    kaku kind = OBJ_STRUCT;
+    kaku base = 16;
+    moshi (op == 38) { kind = OBJ_ENUM; base = 24; }
+    emit_alloc(f.ctx, b, kind, base - 16 + count * 9, count);
+    wasm.op_local_set(b, f.address);
+    moshi (op == 38) {
+        wasm.op_local_get(b, f.address);
+        wasm.op_i32_const(b, operand);
+        wasm.op_i32_store(b, 16);
+    }
+    kaku index = 0;
+    aida (index < count) {
+        kaku at = len(entries) - count + index;
+        kaku offset = base + index * 8;
+        wasm.op_local_get(b, f.address);
+        emit_stack(f, at);
+        wasm.op_i64_store(b, offset);
+        moshi (types.type_is_heap_reference(f.analysis, entries[at])) {
+            kaku ref_offset = base + count * 8 + index;
+            wasm.op_local_get(b, f.address);
+            wasm.op_i32_const(b, 1);
+            wasm.op_i32_store8(b, ref_offset);
+        }
+        index = index + 1;
+    }
+    wasm.op_local_get(b, f.address);
+    wasm.op_i64_extend_i32_u(b);
+}
+
+waza emit_field(f: WasmFunction, op: int64, field: int64, at: int64, entries: []int64) -> unit {
+    kaku b = f.b;
+    kaku ctx = f.ctx;
+    kaku slot = f.stack + len(entries) - 1;
+    emit_collection_nil(b, ctx, slot);
+    wasm.op_local_get(b, slot);
+    wasm.op_i32_wrap_i64(b);
+    wasm.op_local_set(b, f.address);
+    moshi (op == 39) {
+        wasm.op_local_get(b, f.address);
+        wasm.op_i32_load(b, 16);
+        wasm.op_i64_extend_i32_u(b);
+        kaesu;
+    }
+    wasm.op_i32_const(b, field);
+    wasm.op_local_get(b, f.address);
+    wasm.op_i32_load(b, 12);
+    wasm.op_i32_ge_u(b);
+    emit_collection_guard(b, ctx, LIT_TRAP_OFF, 19);
+    kaku base = 16;
+    moshi (op == 40) {
+        kaku tag = types.enum_read_tag(f.file, f.analysis.blocks[f.id + 1].data, at);
+        wasm.op_local_get(b, f.address);
+        wasm.op_i32_load(b, 16);
+        wasm.op_i32_const(b, tag);
+        wasm.op_i32_ne(b);
+        emit_collection_guard(b, ctx, LIT_TRAP_OFF, 19);
+        base = 24;
+    }
+    kaku offset = base + 8 * field;
+    wasm.op_local_get(b, f.address);
+    wasm.op_i64_load(b, offset);
+}
+
+waza array_flags(f: WasmFunction, node: int64) -> int64 {
+    kaku root = type_root(f.analysis, node);
+    kaku fields = f.analysis.arena.fields[root];
+    moshi (len(fields) != 0 && types.type_is_heap_reference(f.analysis, fields[0])) { kaesu ARRAY_REF; }
+    moshi (f.analysis.arena.array_width[root] == 1) { kaesu ARRAY_BYTE; }
+    kaesu 0;
+}
+
+waza emit_array(f: WasmFunction, op: int64, count: int64, entries: []int64, result: int64) -> int64 {
+    kaku b = f.b;
+    kaku ctx = f.ctx;
+    kaku flags = array_flags(f, result);
+    kaku element = types.type_array_element(f.analysis.arena, result);
+    kaku first = len(entries) - count;
+    moshi (op == 57) {
+        first = len(entries) - 2;
+        emit_stack_raw(f, entries, first);
+        emit_stack(f, first + 1);
+        emit_converted(f, entries[first + 1], element);
+        wasm.op_i32_const(b, flags);
+        wasm.op_call(b, ctx.fn_arr_make);
+        kaesu first;
+    }
+    moshi (op == 58) {
+        first = len(entries) - 1;
+        wasm.op_i32_const(b, 0);
+        emit_stack_raw(f, entries, first);
+        wasm.op_local_set(b, f.scratch);
+        emit_array_count(b, ctx, f.scratch);
+        wasm.op_local_get(b, f.scratch);
+        wasm.op_i32_wrap_i64(b);
+        wasm.op_i32_const(b, flags);
+        wasm.op_call(b, ctx.fn_arr_new);
+        kaesu first;
+    }
+    wasm.op_i32_const(b, count);
+    wasm.op_i32_const(b, count);
+    wasm.op_i32_const(b, flags);
+    wasm.op_call(b, ctx.fn_arr_new);
+    wasm.op_local_set(b, f.scratch);
+    emit_shadow_push_local(b, ctx, f.scratch);
+    kaku index = 0;
+    aida (index < count) {
+        wasm.op_local_get(b, f.scratch);
+        wasm.op_i64_const(b, index);
+        emit_stack(f, first + index);
+        emit_converted(f, entries[first + index], element);
+        wasm.op_call(b, ctx.fn_arr_set);
+        index = index + 1;
+    }
+    wasm.op_local_get(b, f.scratch);
+    kaesu first;
+}
+
+waza emit_array_store(f: WasmFunction, op: int64, entries: []int64) -> unit {
+    kaku b = f.b;
+    kaku ctx = f.ctx;
+    kaku value = len(entries) - 1;
+    kaku first = value - 1;
+    moshi (op == 33 || op == 35) { first = value - 2; }
+    emit_stack(f, first);
+    moshi (op == 33 || op == 35) { emit_stack_raw(f, entries, first + 1); }
+    emit_stack(f, value);
+    kaku element = types.type_array_element(f.analysis.arena, entries[first]);
+    emit_converted(f, entries[value], element);
+    moshi (op == 59) { wasm.op_call(b, ctx.fn_arr_push); }
+    sore { wasm.op_call(b, ctx.fn_arr_set); }
+}
+
+waza emit_index(f: WasmFunction, entries: []int64, result: int64) -> unit {
+    kaku b = f.b;
+    kaku ctx = f.ctx;
+    kaku first = len(entries) - 2;
+    kaku receiver = entries[first];
+    kaku slot = f.stack + first;
+    moshi (types.type_kind(f.analysis, receiver) == types.type_string_id) {
+        emit_collection_nil(b, ctx, slot);
+        emit_stack_raw(f, entries, first + 1);
+        wasm.op_local_tee(b, f.scratch);
+        wasm.op_local_get(b, slot);
+        wasm.op_call(b, ctx.fn_str_len);
+        wasm.op_i64_extend_i32_u(b);
+        wasm.op_i64_ge_u(b);
+        emit_collection_guard(b, ctx, LIT_IDX_OFF, 24);
+        wasm.op_local_get(b, slot);
+        wasm.op_call(b, ctx.fn_str_ptr);
+        wasm.op_local_get(b, f.scratch);
+        wasm.op_i32_wrap_i64(b);
+        wasm.op_i32_add(b);
+        wasm.op_i32_load8_u(b, 0);
+        wasm.op_i64_extend_i32_u(b);
+        moshi (nullable_scalar(f.analysis, result)) { wasm.op_call(b, ctx.fn_box); }
+    } sore {
+        wasm.op_local_get(b, slot);
+        emit_stack_raw(f, entries, first + 1);
+        wasm.op_call(b, ctx.fn_arr_get);
+        emit_converted(f, types.type_array_element(f.analysis.arena, receiver), result);
+    }
+}
+
+waza emit_length(f: WasmFunction, op: int64, entries: []int64) -> unit {
+    kaku b = f.b;
+    kaku ctx = f.ctx;
+    kaku top = len(entries) - 1;
+    kaku slot = f.stack + top;
+    emit_collection_nil(b, ctx, slot);
+    wasm.op_local_get(b, slot);
+    moshi (op == 32 && types.type_kind(f.analysis, entries[top]) == types.type_string_id) {
+        wasm.op_call(b, ctx.fn_str_len);
+    } sore {
+        kaku offset = 16;
+        moshi (op == 60) { offset = 20; }
+        wasm.op_i32_wrap_i64(b);
+        wasm.op_i32_load(b, offset);
+    }
+    wasm.op_i64_extend_i32_u(b);
+}
+
+waza emit_map_new(f: WasmFunction, node: int64) -> unit {
+    kaku flags = MAP_REF_VALUE;
+    kaku fields = f.analysis.arena.fields[type_root(f.analysis, node)];
+    moshi (len(fields) > 0 && types.type_kind(f.analysis, fields[0]) == types.type_string_id) {
+        flags = flags + MAP_STRING_KEY;
+    }
+    wasm.op_i32_const(f.b, flags);
+    wasm.op_call(f.b, f.ctx.fn_map_new);
+}
+
+waza emit_map_access(f: WasmFunction, op: int64, entries: []int64) -> unit {
+    kaku b = f.b;
+    kaku ctx = f.ctx;
+    kaku first = len(entries) - 2;
+    moshi (op == 43) { first = first - 1; }
+    emit_stack(f, first);
+    emit_stack_raw(f, entries, first + 1);
+    moshi (op == 42) {
+        wasm.op_call(b, ctx.fn_map_get);
+    } sore {
+        emit_stack(f, first + 2);
+        emit_converted(f, entries[first + 2], types.map_field(f.analysis.arena, entries[first], 1));
+        wasm.op_call(b, ctx.fn_map_set);
+    }
+}

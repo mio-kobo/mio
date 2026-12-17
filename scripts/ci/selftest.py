@@ -750,24 +750,58 @@ exit "$result"
         texts = {name: (root / name).read_text(encoding="utf-8") for name in ("ci-pr.yml", "ci-full.yml", "release.yml")}
         for name in ("ci-pr.yml", "ci-full.yml"):
             text = texts[name]
-            for forbidden in ("self-hosted", "mio-native", "MIO_PR_RUNNER_READY", "ci-resource-macos-arm64-shared", "continue-on-error"):
+            for forbidden in ("self-hosted", "mio-native", "MIO_PR_RUNNER_READY", "ci-resource-macos-arm64-shared"):
                 self.assertNotIn(forbidden, text, name + " contains " + forbidden)
             self.assertIn("macos-15", text)
         # Release keeps its strict persistent-host pipeline.
         self.assertIn("self-hosted", texts["release.yml"])
         self.assertIn("MIO_NATIVE_SEED", texts["release.yml"])
 
+    def check_workflow_artifacts(self, text, optional_uploads=()):
+        import re
+
+        steps = re.split(r"(?m)^ +-(?: |$)", text)
+        seen = set()
+        for step in steps:
+            if "continue-on-error:" in step:
+                self.assertTrue(step.startswith("uses: actions/upload-artifact@v4\n"), step)
+            if not step.startswith("uses: actions/upload-artifact@v4\n"):
+                continue
+            name = re.search(r"(?m)^ +name: (.+)$", step)[1]
+            self.assertNotIn(name, seen)
+            seen.add(name)
+            self.assertIn("github.run_id", name)
+            if "github.run_attempt" not in name:
+                self.assertIn("overwrite: true", step, name)
+            if "continue-on-error:" in step:
+                self.assertIn(name.split("-${{ github.run_id }}")[0], optional_uploads)
+                self.assertIn("continue-on-error: true", step, name)
+        self.assertTrue(seen)
+        return seen
+
     def test_workflow_artifact_names_are_unique_and_run_scoped(self):
         import re
+
         root = HERE.parents[1] / ".github" / "workflows"
-        for name in ("ci-pr.yml", "ci-full.yml"):
-            names = re.findall(r"upload-artifact@v4\n(?:\s+if: .*\n)?\s+with:\n\s+name: (.*)\n",
-                               (root / name).read_text(encoding="utf-8"))
-            self.assertTrue(names, name)
-            self.assertEqual(len(names), len(set(names)), name)
-            for artifact in names:
-                self.assertIn("github.run_id", artifact)
-                self.assertIn("github.run_attempt", artifact)
+        quick = (root / "ci-pr.yml").read_text(encoding="utf-8")
+        uploads = self.check_workflow_artifacts(
+            quick,
+            ("quick-quality", "quick-linux-amd64", "apple-quick-logs",
+             "native-ffi-darwin-fixtures", "distribution-diagnostics-darwin-arm64", "quick-gate"),
+        )
+        downloads = re.findall(r"download-artifact@v4\n(?: +if: .*\n)? +with:\n +name: (.*)\n", quick)
+        plans_and_reports = [name for name in downloads if "quick-" in name]
+        self.assertEqual(len(plans_and_reports), 5)
+        for name in plans_and_reports:
+            self.assertNotIn("github.run_attempt", name)
+            if "'quick-quality-report'" in name:
+                for artifact in ("quick-quality-report", "quick-apple-quality-report"):
+                    self.assertIn(artifact + "-${{ github.run_id }}", uploads)
+            else:
+                self.assertIn(name, uploads)
+
+        full = (root / "ci-full.yml").read_text(encoding="utf-8")
+        self.check_workflow_artifacts(full)
 
     # ---- Full-run failures observed on GitHub-hosted runners (run 41825096644) ----
 
@@ -858,21 +892,22 @@ exit "$result"
     # ---- Native 3-platform verification (scripts/ci/native_platforms.py, .github/workflows/native.yml) ----
 
     def test_native_workflow_never_hides_failures_and_names_the_hosted_runners(self):
-        import re
         root = HERE.parents[1] / ".github" / "workflows"
         text = (root / "native-platforms.yml").read_text(encoding="utf-8")
-        for forbidden in ("continue-on-error", "|| true", "self-hosted", "MIO_NATIVE_SEED"):
+        for forbidden in ("|| true", "self-hosted", "MIO_NATIVE_SEED"):
             self.assertNotIn(forbidden, text)
         self.assertIn("ubuntu-24.04", text)
         self.assertEqual({job["runner"] for job in plan.path_scope.FOLLOWERS.values()}, {"macos-15", "windows-2025"})
         self.assertIn("needs.scope.outputs.followers", text)
         self.assertIn("needs.scope.outputs.windows_followers", text)
-        names = re.findall(r"upload-artifact@v4\n(?:\s+if: .*\n)?\s+with:\n\s+name: (.*)\n", text)
+        names = self.check_workflow_artifacts(
+            text, ("windows-amd64-dll-results", "linux-compat-${{ strategy.job-index }}", "native-summary"),
+        )
         self.assertGreaterEqual(len(names), 4)
-        self.assertEqual(len(names), len(set(names)))
         for artifact in names:
-            self.assertIn("github.run_id", artifact)
-            self.assertIn("github.run_attempt", artifact)
+            if artifact.startswith(("native-stage-a-", "native-primary-bootstrap-", "native-report-",
+                                    "native-compilers-linux-amd64-")):
+                self.assertNotIn("github.run_attempt", artifact)
         full = (root / "ci-full.yml").read_text(encoding="utf-8")
         self.assertIn("uses: ./.github/workflows/native.yml", full)
 

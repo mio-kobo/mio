@@ -1,0 +1,137 @@
+yobu "kiso/array";
+yobu "kiso/encoding/json";
+yobu "kiso/encoding/mttd";
+yobu "kiso/string";
+yobu "kiso/testing";
+
+waza fixture_perfetto_input(rings: int64, sealed: bool) -> Input {
+    kaku raw = mttd.header(rings, "test\"\\runtime", iie, iie);
+    mttd.put_word(raw, 48, 24000000);
+    mttd.put_word(raw, 112, mttd.checksum(raw, 0, 112));
+    moshi (sealed) { mttd.put_word(raw, 120, mttd.completed); }
+    kaku bytes = array.make[uint8](mttd.file_bytes(rings), uint8(0));
+    kaku at = 0;
+    aida (at < len(raw)) { bytes[at] = raw[at]; at = at + 1; }
+    kaesu Input {header: mttd.decode_header(raw, len(raw)).header, data: bytes,
+        size: len(bytes), diagnostic: header_diagnostic(mttd.header_ok)};
+}
+
+waza fixture_perfetto_record(data: []uint8, slot: int64, seq: int64, actor: int64, ticks: int64, kind: int64, context: int64) -> unit {
+    kaku base = mttd.header_bytes + slot * mttd.ring_bytes;
+    kaku index = seq - 1 - ((seq - 1) / mttd.capacity) * mttd.capacity;
+    kaku row = base + mttd.ring_header_bytes + index * mttd.record_bytes;
+    mttd.put_word(data, base, seq);
+    mttd.put_word(data, row, seq);
+    mttd.put_word(data, row + 8, ticks);
+    mttd.put_word(data, row + 16, actor);
+    mttd.put_word(data, row + 24, kind);
+    mttd.put_word(data, row + 40, context);
+    mttd.put_word(data, row + 56, mttd.checksum(data, row, 56));
+}
+
+waza fixture_perfetto_document(input: Input) -> json.Document {
+    kaku out = string.new_builder();
+    kaku exported = write_perfetto_to_builder(input, check(input), out);
+    testing.expect(exported, "wrote all chunks");
+    kaku doc = json.parse(string.to_bytes(string.builder_string(out)));
+    testing.expect(doc.error == "", "valid JSON");
+    kaesu doc;
+}
+
+waza perfetto_member(doc: json.Document, node: int64, key: string) -> string {
+    kaesu json.text(doc, json.member(doc, node, key));
+}
+
+waza find_perfetto_event(doc: json.Document, name: string) -> int64 {
+    kaku index = json.member(doc, doc.root, "traceEvents");
+    moshi (index < 0) { kaesu -1; }
+    kaku rows = doc.values[index].children;
+    kaku at = 0;
+    aida (at < len(rows)) {
+        moshi (perfetto_member(doc, rows[at], "name") == name) { kaesu rows[at]; }
+        at = at + 1;
+    }
+    kaesu -1;
+}
+
+waza test_perfetto_slices_from_multiple_threads_and_escaped_metadata() -> unit {
+    kaku input = fixture_perfetto_input(mttd.max_rings, hai);
+    kaku data = input.data;
+    kaku start: int64 = 9007199254740992;
+    fixture_perfetto_record(data, 0, 1, 0, start, mttd.process_start, 0);
+    fixture_perfetto_record(data, 0, 2, 0, start + 24, mttd.safepoint_request, 1);
+    fixture_perfetto_record(data, 0, 3, 0, start + 48, mttd.epoch_enter, 1);
+    fixture_perfetto_record(data, 0, 4, 0, start + 72, mttd.gc_start, 4);
+    fixture_perfetto_record(data, 0, 5, 0, start + 96, mttd.gc_mark_start, 4);
+    fixture_perfetto_record(data, 0, 6, 0, start + 120, mttd.gc_mark_end, 4);
+    fixture_perfetto_record(data, 0, 7, 0, start + 144, mttd.gc_sweep_start, 4);
+    fixture_perfetto_record(data, 0, 8, 0, start + 168, mttd.gc_sweep_end, 4);
+    fixture_perfetto_record(data, 0, 9, 0, start + 192, mttd.gc_end, 4);
+    fixture_perfetto_record(data, 0, 10, 0, start + 216, mttd.epoch_exit, 1);
+    fixture_perfetto_record(data, 0, 11, 0, start + 264, mttd.process_end, 0);
+    fixture_perfetto_record(data, 1, 1, 1, start + 1, mttd.thread_create, 0);
+    fixture_perfetto_record(data, 1, 2, 1, start + 25, mttd.safepoint_enter, 1);
+    fixture_perfetto_record(data, 1, 3, 1, start + 218, mttd.safepoint_exit, 1);
+    fixture_perfetto_record(data, 1, 4, 1, start + 219, mttd.wait_event, 42);
+    fixture_perfetto_record(data, 1, 5, 1, start + 220, mttd.thread_park, 0);
+    fixture_perfetto_record(data, 1, 6, 1, start + 221, mttd.thread_unpark, 0);
+    fixture_perfetto_record(data, 1, 7, 1, start + 222, mttd.thread_exit, 0);
+    fixture_perfetto_record(data, 1, 8, 257, start + 223, mttd.thread_create, 0);
+    fixture_perfetto_record(data, 1, 9, 257, start + 224, mttd.wake_event, 42);
+    fixture_perfetto_record(data, 1, 10, 257, start + 225, mttd.lock_acquire, 0);
+    fixture_perfetto_record(data, 1, 11, 257, start + 249, mttd.lock_release, 0);
+    fixture_perfetto_record(data, 1, 12, 257, start + 252, mttd.thread_exit, 0);
+    kaku doc = fixture_perfetto_document(input);
+    kaku metadata = json.member(doc, doc.root, "metadata");
+    testing.expect(perfetto_member(doc, metadata, "runtime") == "test\"\\runtime", "runtime JSON escaping");
+    testing.expect(perfetto_member(doc, metadata, "status") == "complete" &&
+        perfetto_member(doc, metadata, "history") == "intact" &&
+        perfetto_member(doc, metadata, "events") == "23", "complete metadata");
+    kaku gc = find_perfetto_event(doc, "GC");
+    testing.expect(perfetto_member(doc, gc, "ph") == "X" && perfetto_member(doc, gc, "ts") == "3" &&
+        perfetto_member(doc, gc, "dur") == "5", "integer tick offset is converted to microseconds");
+    testing.expect(find_perfetto_event(doc, "GC Mark") >= 0 && find_perfetto_event(doc, "GC Sweep") >= 0 &&
+        find_perfetto_event(doc, "STW Epoch") >= 0 && find_perfetto_event(doc, "Safepoint") >= 0 &&
+        find_perfetto_event(doc, "Thread Park") >= 0 && find_perfetto_event(doc, "Allocation Lock Held") >= 0,
+        "all paired activity appears as slices");
+    kaku park = find_perfetto_event(doc, "Thread Park");
+    testing.expect(perfetto_member(doc, park, "dur") == "0.042", "fractional microseconds retain nanosecond resolution");
+    kaku wait = find_perfetto_event(doc, "WAIT");
+    kaku wake = find_perfetto_event(doc, "WAKE");
+    testing.expect(perfetto_member(doc, wait, "ph") == "i" && perfetto_member(doc, wake, "ph") == "i",
+        "wait and wake are independent instants");
+    testing.expect(perfetto_member(doc, wait, "tid") != perfetto_member(doc, wake, "tid"), "a reused slot has a separate lane");
+}
+
+waza test_perfetto_preserves_partial_and_lossy_history() -> unit {
+    kaku partial = fixture_perfetto_input(1, iie);
+    fixture_perfetto_record(partial.data, 0, 1, 0, 10, mttd.gc_start, 1);
+    fixture_perfetto_record(partial.data, 0, 3, 0, 20, mttd.gc_end, 1);
+    fixture_perfetto_record(partial.data, 0, 4, 0, 30, mttd.lock_acquire, 0);
+    kaku doc = fixture_perfetto_document(partial);
+    kaku metadata = json.member(doc, doc.root, "metadata");
+    testing.expect(perfetto_member(doc, metadata, "status") == "incomplete" &&
+        perfetto_member(doc, metadata, "history") == "partial" &&
+        perfetto_member(doc, metadata, "invalid_records_or_metadata") == "1", "partial metadata");
+    testing.expect(find_perfetto_event(doc, "GC") == -1 && find_perfetto_event(doc, "GC_START") >= 0 &&
+        find_perfetto_event(doc, "GC_END") >= 0 && find_perfetto_event(doc, "LOCK_ACQUIRE") >= 0,
+        "gaps and truncated pairs retain only observed endpoints");
+
+    kaku lossy = fixture_perfetto_input(1, hai);
+    kaku seq = 2;
+    aida (seq <= mttd.capacity) {
+        fixture_perfetto_record(lossy.data, 0, seq, 0, seq, mttd.alloc, 0);
+        seq = seq + 1;
+    }
+    fixture_perfetto_record(lossy.data, 0, seq, 0, seq, mttd.process_end, 0);
+    doc = fixture_perfetto_document(lossy);
+    metadata = json.member(doc, doc.root, "metadata");
+    testing.expect(perfetto_member(doc, metadata, "status") == "complete" &&
+        perfetto_member(doc, metadata, "history") == "lossy" && perfetto_member(doc, metadata, "dropped") == "1",
+        "ring overwrite is reported");
+
+    mttd.put_word(lossy.data, mttd.header_bytes + mttd.ring_header_bytes + 56, 0);
+    kaku empty_out = string.new_builder();
+    testing.expect(!write_perfetto_to_builder(lossy, check(lossy), empty_out), "a corrupted sealed trace is rejected");
+    testing.expect(string.builder_string(empty_out) == "", "corrupt sealed trace must fail before writing");
+}
