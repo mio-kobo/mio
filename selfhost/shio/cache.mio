@@ -213,7 +213,7 @@ waza clean_owned_bucket(directory: string, hash: string) -> CleanBucketResult {
         kaku entry = listing.entries[at];
         moshi (entry.name != ".shio-owner") {
             kaku file = cache_child(directory, entry.name);
-            moshi (cache_artifact_name(entry.name) && entry.is_file && canonical_match(file)) {
+            moshi ((cache_artifact_name(entry.name) || entry.name == ".shio_sources") && entry.is_file && canonical_match(file)) {
                 moshi (os.remove(file) != 0 && fs.exists(file)) { success = iie; }
             }
             sore { untouched = hai; }
@@ -373,18 +373,22 @@ koukai waza snapshot(sources: []SourceSummary, context: string) -> Snapshot {
     kaesu Snapshot { key: key, interfaces: interface_bytes, ledger: ledger };
 }
 
-koukai waza artifact_hit(directory: string, kind: string, stamp: Snapshot) -> []uint8 {
+waza verify_artifact_key(directory: string, kind: string, stamp_key: string, iface_hash: int64,
+    body_hash: int64, pipeline_tag: string, check_iface: bool) -> []uint8 {
     moshi (directory == "" || !cache_artifact_name(kind) || !owned_cache_bucket(directory, path.base(directory))) { kaesu []; }
     moshi (!canonical_match(cache_child(directory, ".shio_log")) || !canonical_match(cache_child(directory, kind))) { kaesu []; }
     kaku previous = read_ledger(cache_child(directory, ".shio_log"));
     moshi (previous == mu) { kaesu []; }
     kaku entry = find_entry(previous, 0);
     moshi (entry == mu) { kaesu []; }
-    kaku expected = stamp.ledger.entries[0];
-    moshi (!is_cache_hit(entry, expected.interface_hash, expected.body_hash, expected.pipeline_tag)) { kaesu []; }
+    moshi (check_iface) {
+        moshi (!is_cache_hit(entry, iface_hash, body_hash, pipeline_tag)) { kaesu []; }
+    } sore {
+        moshi (entry.pipeline_tag != pipeline_tag || entry.body_hash != body_hash) { kaesu []; }
+    }
     kaku record = fs.read_all(cache_child(directory, kind));
     moshi (record.error != mu || len(record.data) <= 128) { kaesu []; }
-    kaku key = string.to_bytes(stamp.key);
+    kaku key = string.to_bytes(stamp_key);
     kaku at = 0;
     aida (at < 64) {
         moshi (record.data[at] != key[at]) { kaesu []; }
@@ -400,6 +404,125 @@ koukai waza artifact_hit(directory: string, kind: string, stamp: Snapshot) -> []
         at = at + 1;
     }
     kaesu payload;
+}
+
+waza count_package_mio_files(dir: string) -> int64 {
+    kaku listing = fs.read_dir(dir);
+    moshi (listing.error != mu) { kaesu -1; }
+    kaku count = 0;
+    kaku at = 0;
+    aida (at < len(listing.entries)) {
+        kaku entry = listing.entries[at];
+        moshi (!entry.is_dir && string.has_suffix(entry.name, ".mio") && !string.has_suffix(entry.name, "_test.mio")) {
+            count = count + 1;
+        }
+        at = at + 1;
+    }
+    kaesu count;
+}
+
+// 记录源码目录文件数与文件内容摘要，供热构建跳过全量解析直接校验缓存。
+koukai waza store_source_manifest(directory: string, context: string, stamp_key: string,
+    source_paths: []string, sources: []SourceSummary) -> unit {
+    moshi (directory == "" || len(source_paths) != len(sources) || !owned_cache_bucket(directory, path.base(directory))) { kaesu; }
+    moshi (!cache_file_writable(directory, ".shio_sources")) { kaesu; }
+    kaku dirs: []string = [];
+    kaku seen = Map[string, bool]();
+    kaku at = 0;
+    aida (at < len(source_paths)) {
+        kaku dir = path.dir(source_paths[at]);
+        moshi (dir != "" && !string.has_prefix(dir, "<embedded>/") && seen[dir] == mu) {
+            seen[dir] = hai;
+            array.push(dirs, dir);
+        }
+        at = at + 1;
+    }
+    kaku out = string.new_builder();
+    string.write_string(out, "[1,");
+    string.write_string(out, json.quote(context));
+    string.write_string(out, ",");
+    string.write_string(out, json.quote(stamp_key));
+    string.write_string(out, ",[");
+    kaku di = 0;
+    aida (di < len(dirs)) {
+        kaku count = count_package_mio_files(dirs[di]);
+        moshi (count < 0) { kaesu; }
+        moshi (di > 0) { string.write_string(out, ","); }
+        string.write_string(out, "[");
+        string.write_string(out, json.quote(dirs[di]));
+        string.write_string(out, ",");
+        string.write_string(out, convert.format_int(count));
+        string.write_string(out, "]");
+        di = di + 1;
+    }
+    string.write_string(out, "],[");
+    at = 0;
+    kaku first_file = hai;
+    aida (at < len(sources)) {
+        kaku fpath = source_paths[at];
+        moshi (!string.has_prefix(fpath, "<embedded>/")) {
+            moshi (!first_file) { string.write_string(out, ","); }
+            first_file = iie;
+            string.write_string(out, "[");
+            string.write_string(out, json.quote(fpath));
+            string.write_string(out, ",");
+            string.write_string(out, json.quote(sources[at].body));
+            string.write_string(out, "]");
+        }
+        at = at + 1;
+    }
+    string.write_string(out, "]]\n");
+    fs.write_all(cache_child(directory, ".shio_sources"), string.to_bytes(string.builder_string(out)));
+}
+
+// 热构建快路径：仅校验源码目录文件数与原始文件 SHA-256，全部一致时直接命中 native 产物。
+koukai waza fast_native_hit(directory: string, context: string) -> []uint8 {
+    moshi (directory == "" || !owned_cache_bucket(directory, path.base(directory))) { kaesu []; }
+    kaku manifest_path = cache_child(directory, ".shio_sources");
+    moshi (!canonical_match(manifest_path)) { kaesu []; }
+    kaku raw = fs.read_all(manifest_path);
+    moshi (raw.error != mu) { kaesu []; }
+    kaku doc = json.parse(raw.data);
+    moshi (doc.error != "" || doc.root < 0) { kaesu []; }
+    kaku root = doc.values[doc.root];
+    moshi (root.kind != 4 || len(root.children) != 5) { kaesu []; }
+    kaku version = json.integer(doc, root.children[0]);
+    moshi (version == mu) { kaesu []; }
+    moshi (version != 1) { kaesu []; }
+    moshi (doc.values[root.children[1]].kind != 3 || doc.values[root.children[2]].kind != 3) { kaesu []; }
+    moshi (json.text(doc, root.children[1]) != context) { kaesu []; }
+    kaku stamp_key = json.text(doc, root.children[2]);
+    moshi (len(string.to_bytes(stamp_key)) != 64) { kaesu []; }
+    kaku dirs = doc.values[root.children[3]];
+    kaku files = doc.values[root.children[4]];
+    moshi (dirs.kind != 4 || files.kind != 4) { kaesu []; }
+    kaku di = 0;
+    aida (di < len(dirs.children)) {
+        kaku row = doc.values[dirs.children[di]];
+        moshi (row.kind != 4 || len(row.children) != 2) { kaesu []; }
+        moshi (doc.values[row.children[0]].kind != 3) { kaesu []; }
+        kaku expected = json.integer(doc, row.children[1]);
+        moshi (expected == mu) { kaesu []; }
+        moshi (count_package_mio_files(json.text(doc, row.children[0])) != expected) { kaesu []; }
+        di = di + 1;
+    }
+    kaku fi = 0;
+    aida (fi < len(files.children)) {
+        kaku row = doc.values[files.children[fi]];
+        moshi (row.kind != 4 || len(row.children) != 2) { kaesu []; }
+        moshi (doc.values[row.children[0]].kind != 3 || doc.values[row.children[1]].kind != 3) { kaesu []; }
+        kaku src = fs.read_all(json.text(doc, row.children[0]));
+        moshi (src.error != mu || digest(src.data) != json.text(doc, row.children[1])) { kaesu []; }
+        fi = fi + 1;
+    }
+    kaku config = ir.default_superopt_config();
+    kaesu verify_artifact_key(directory, "native", stamp_key, 0, digest_word(stamp_key), config.pipeline_tag, iie);
+}
+
+koukai waza artifact_hit(directory: string, kind: string, stamp: Snapshot) -> []uint8 {
+    kaku expected = stamp.ledger.entries[0];
+    kaesu verify_artifact_key(directory, kind, stamp.key, expected.interface_hash, expected.body_hash,
+        expected.pipeline_tag, hai);
 }
 
 koukai waza store_artifact(directory: string, kind: string, stamp: Snapshot, payload: []uint8) -> unit {
