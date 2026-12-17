@@ -1,0 +1,151 @@
+yobu "kiso/array";
+yobu "kiso/encoding/mttd";
+
+koukai kata ClassEvent {
+    class_seq: int64; producer_seq: int64; ticks: int64; actor: int64;
+    kind: int64; value: int64; context: int64; detail: int64; site_id: int64;
+}
+
+koukai kata ClassWindow {
+    first: int64; head: int64; capacity: int64;
+    overwritten: int64; filtered: int64; last_committed: int64;
+    issued: int64; generation: int64; cycle: int64;
+    missing: int64; invalid: int64; metadata_invalid: int64; events: []ClassEvent;
+}
+
+waza invalid_class_window() -> ClassWindow {
+    kaesu ClassWindow { first: 1, head: 0, capacity: 0, overwritten: 0, filtered: 0,
+        last_committed: 0, issued: 0, generation: 0, cycle: 0, missing: 0, invalid: 0,
+        metadata_invalid: 1, events: [] };
+}
+
+waza same_class_header(a: mttd.V2Header, b: mttd.V2Header) -> bool {
+    moshi (a.producers != b.producers || a.total != b.total || a.stride != b.stride || a.budget != b.budget ||
+        a.flags != b.flags || a.tick_hz != b.tick_hz || a.runtime != b.runtime || a.build != b.build ||
+        a.sealed != b.sealed || len(a.capacities) != mttd.v2_class_count || len(a.offsets) != mttd.v2_class_count) {
+        kaesu iie;
+    }
+    kaku i = 0;
+    aida (i < mttd.v2_class_count) {
+        moshi (a.capacities[i] != b.capacities[i] || a.offsets[i] != b.offsets[i]) { kaesu iie; }
+        i = i + 1;
+    }
+    kaesu hai;
+}
+
+waza class_for_kind(kind: int64) -> int64 {
+    moshi (kind < mttd.process_start || kind > mttd.out_of_memory) { kaesu 0; }
+    moshi (kind == mttd.alloc) { kaesu 2; }
+    moshi (kind == mttd.lock_acquire || kind == mttd.lock_release) { kaesu 3; }
+    moshi (kind == mttd.wait_event || kind == mttd.wake_event) { kaesu 4; }
+    kaesu 1;
+}
+
+waza class_counter(value: int64) -> bool { kaesu value >= 0 && value <= mttd.max_sequence; }
+
+waza class_zero(data: []uint8, start: int64, end: int64) -> bool {
+    kaku at = start;
+    aida (at < end) {
+        moshi (data[at] != uint8(0)) { kaesu iie; }
+        at = at + 1;
+    }
+    kaesu hai;
+}
+
+waza decode_class_event(data: []uint8, at: int64, seq: int64, slot: int64, class_id: int64) -> ClassEvent? {
+    moshi (mttd.word(data, at) != seq || mttd.word(data, at + 72) != mttd.checksum(data, at, 72)) { kaesu mu; }
+    kaku tick = mttd.word(data, at + 8);
+    kaku actor = mttd.word(data, at + 16);
+    kaku kind = mttd.word(data, at + 24);
+    kaku value = mttd.word(data, at + 32);
+    kaku context = mttd.word(data, at + 40);
+    kaku detail = mttd.word(data, at + 48);
+    kaku producer = mttd.word(data, at + 56);
+    kaku site = mttd.word(data, at + 64);
+    moshi (tick < 0 || actor < 0 || actor / 256 > mttd.max_sequence || (slot == 0 && actor != 0) ||
+        actor - (actor / 256) * 256 != slot ||
+        class_for_kind(kind) != class_id || value < 0 || context < 0 || detail < 0 || site < 0 ||
+        producer < seq || producer > mttd.max_sequence) { kaesu mu; }
+    kaesu ClassEvent { class_seq: seq, producer_seq: producer, ticks: tick, actor: actor, kind: kind,
+        value: value, context: context, detail: detail, site_id: site };
+}
+
+// The caller has checked the complete byte extent, slot and class ID against this decoded header.
+waza read_validated_class(data: []uint8, header: mttd.V2Header, slot: int64, class_id: int64) -> ClassWindow {
+    kaku base = mttd.v2_header_bytes + slot * header.stride;
+    kaku meta = base + header.offsets[class_id - 1];
+    kaku rows = meta + mttd.v2_class_header_bytes;
+    kaku capacity = header.capacities[class_id - 1];
+    kaku head = mttd.word(data, meta);
+    moshi (!class_counter(head)) { kaesu invalid_class_window(); }
+    kaku issued = mttd.word(data, base);
+    kaku generation = mttd.word(data, base + 8);
+    kaku cycle = mttd.word(data, base + 16);
+    kaku overwritten = mttd.word(data, meta + 8);
+    kaku filtered = mttd.word(data, meta + 16);
+    kaku last = mttd.word(data, meta + 24);
+    kaku bad_meta = 0;
+    moshi (!class_counter(issued) || !class_counter(generation) || !class_counter(cycle) ||
+        !class_counter(overwritten) || !class_counter(filtered) || !class_counter(last) ||
+        (slot == 0 && generation != 0) || !class_zero(data, base + 24, base + mttd.v2_producer_header_bytes) ||
+        !class_zero(data, meta + 32, rows)) { bad_meta = 1; }
+    kaku first = 1;
+    moshi (head > capacity) { first = head - capacity + 1; }
+    moshi (header.sealed) {
+        // A class consumes one producer ordinal per commit or filter. Subtract only after the range check.
+        moshi (cycle > issued || head > issued || filtered > issued - head || overwritten != first - 1 ||
+            (head == 0 && last != 0) || (head > 0 && (last < head || last > issued))) { bad_meta = 1; }
+        moshi (head < capacity && !class_zero(data, rows + head * mttd.v2_record_bytes,
+            rows + capacity * mttd.v2_record_bytes)) { bad_meta = 1; }
+    }
+    kaku events: []ClassEvent = [];
+    kaku missing = 0;
+    kaku invalid = 0;
+    kaku last_class_seq = 0;
+    kaku last_producer_seq = 0;
+    kaku last_tick = 0;
+    kaku seq = first;
+    aida (seq <= head) {
+        kaku index = seq - 1;
+        kaku at = rows + (index - (index / capacity) * capacity) * mttd.v2_record_bytes;
+        moshi (!header.sealed && seq == first && head >= capacity && head < mttd.max_sequence &&
+            mttd.word(data, at) == head + 1) { missing = missing + 1; }
+        sore {
+            kaku event = decode_class_event(data, at, seq, slot, class_id);
+            moshi (event == mu) { invalid = invalid + 1; }
+            sore {
+                // Intervening damaged rows still required distinct producer ordinals.
+                moshi (event.ticks < last_tick || event.producer_seq < last_producer_seq ||
+                    event.producer_seq - last_producer_seq < seq - last_class_seq) { invalid = invalid + 1; }
+                sore {
+                    array.push(events, event);
+                    last_class_seq = seq; last_producer_seq = event.producer_seq; last_tick = event.ticks;
+                    moshi (header.sealed && (event.actor / 256 > generation || event.producer_seq > issued ||
+                        (seq == head && event.producer_seq != last))) { bad_meta = 1; }
+                }
+            }
+        }
+        seq = seq + 1;
+    }
+    // Every committed class row after the last trusted one consumed a distinct producer ordinal.
+    moshi (header.sealed && last_class_seq > 0 && (last < last_producer_seq ||
+        last - last_producer_seq < head - last_class_seq)) { bad_meta = 1; }
+    kaesu ClassWindow { first: first, head: head, capacity: capacity, overwritten: overwritten, filtered: filtered,
+        last_committed: last, issued: issued, generation: generation, cycle: cycle, missing: missing, invalid: invalid,
+        metadata_invalid: bad_meta, events: events };
+}
+
+koukai waza read_class(input: Input, slot: int64, class_id: int64) -> ClassWindow {
+    moshi (input.header != mu || input.diagnostic.key != "" || input.diagnostic.status != "" ||
+        input.size != len(input.data) || input.size < mttd.v2_header_bytes || slot < 0 ||
+        class_id < 1 || class_id > mttd.v2_class_count) { kaesu invalid_class_window(); }
+    kaku supplied = input.v2;
+    moshi (supplied == mu) { kaesu invalid_class_window(); }
+    kaku decoded = mttd.decode_v2_header(input.data, input.size);
+    kaku header = decoded.header;
+    moshi (header == mu) { kaesu invalid_class_window(); }
+    moshi (input.size != header.total || slot >= header.producers || !same_class_header(supplied, header)) {
+        kaesu invalid_class_window();
+    }
+    kaesu read_validated_class(input.data, header, slot, class_id);
+}
