@@ -185,13 +185,18 @@ waza trace_event_from(code: arm64.Assembler, kind: int64, payload: int64, contex
         r = r + 2;
     }
     emit(code, arm64.stp_x(17, 30, 31, 64));
-    kaku context_reg = context;
-    moshi (context < 0) { context_reg = 31; }
-    emit(code, arm64.stp_x(payload, context_reg, 31, 80));
-    emit(code, arm64.str_x(detail, 31, 96));
-    emit(code, arm64.ldr_x(10, 31, 80));
-    emit(code, arm64.ldr_x(11, 31, 88));
-    moshi (context < 0) { emit(code, arm64.movn_x(11, 0, 0)); }
+    // context < 0 时直接跳过无效的栈存储与读取，直接将 x11 置为 -1。
+    moshi (context < 0) {
+        emit(code, arm64.str_x(payload, 31, 80));
+        emit(code, arm64.str_x(detail, 31, 96));
+        emit(code, arm64.ldr_x(10, 31, 80));
+        emit(code, arm64.movn_x(11, 0, 0));
+    } sore {
+        emit(code, arm64.stp_x(payload, context, 31, 80));
+        emit(code, arm64.str_x(detail, 31, 96));
+        emit(code, arm64.ldr_x(10, 31, 80));
+        emit(code, arm64.ldr_x(11, 31, 88));
+    }
     emit(code, arm64.ldr_x(12, 31, 96));
     moshi (worker_roots_enabled(code)) {
         moshi (saved_ctx >= 0) { emit(code, arm64.ldr_x(13, 31, 112 + saved_ctx)); }
