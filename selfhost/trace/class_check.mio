@@ -1,0 +1,128 @@
+yobu "kiso/array";
+yobu "kiso/encoding/mttd";
+
+koukai kata ClassStats {
+    id: int64; capacity: int64; events: int64; dropped: int64; filtered: int64;
+    missing: int64; invalid: int64; metadata_invalid: int64; first_tick: int64; last_tick: int64;
+}
+koukai kata V2Check { report: CheckReport; classes: []ClassStats; filtered: int64; }
+
+waza empty_class_stats(id: int64, capacity: int64) -> ClassStats {
+    kaesu ClassStats { id: id, capacity: capacity, events: 0, dropped: 0, filtered: 0,
+        missing: 0, invalid: 0, metadata_invalid: 0, first_tick: -1, last_tick: -1 };
+}
+
+waza class_statistics(previous: ClassStats, c: ClassWindow) -> ClassStats {
+    kaku first = previous.first_tick;
+    kaku last = previous.last_tick;
+    moshi (len(c.events) > 0) {
+        kaku begin = c.events[0].ticks;
+        kaku end = c.events[len(c.events) - 1].ticks;
+        moshi (first < 0 || begin < first) { first = begin; }
+        moshi (end > last) { last = end; }
+    }
+    kaku filtered = previous.filtered;
+    moshi (class_counter(c.filtered)) { filtered = filtered + c.filtered; }
+    kaesu ClassStats { id: previous.id, capacity: previous.capacity, events: previous.events + len(c.events),
+        dropped: previous.dropped + c.first - 1, filtered: filtered, missing: previous.missing + c.missing,
+        invalid: previous.invalid + c.invalid, metadata_invalid: previous.metadata_invalid + c.metadata_invalid,
+        first_tick: first, last_tick: last };
+}
+
+koukai waza check_v2(input: Input) -> V2Check {
+    kaku header = validated_producer_header(input, 0);
+    kaku classes: []ClassStats = [];
+    kaku confirmed: []Transition = [];
+    kaku requests: []int64 = [];
+    kaku acks: []int64 = [];
+    kaku counts = array.make[int64](mttd.out_of_memory + 1, 0);
+    kaku bad = 0; kaku missing = 0; kaku dropped = 0; kaku filtered = 0;
+    kaku possible = 0; kaku insufficient = 0; kaku open_at_seal = 0;
+    kaku ticks: int64 = 0; kaku events = 0;
+    kaku complete = iie;
+    kaku registry_intact = iie;
+    kaku starts = 0; kaku ends = 0;
+    moshi (header == mu) { bad = 1; }
+    sore {
+        complete = header.sealed;
+        registry_intact = complete;
+        kaku id = 1;
+        aida (id <= mttd.v2_class_count) {
+            array.push(classes, empty_class_stats(id, header.capacities[id - 1]));
+            id = id + 1;
+        }
+        kaku slot = 0;
+        aida (slot < header.producers) {
+            kaku p = read_validated_producer(input.data, header, slot);
+            kaku metadata_bad = p.metadata_invalid;
+            bad = bad + len(p.duplicate_sequences) + len(p.clock_regressions);
+            kaku i = 0;
+            aida (i < len(p.classes)) {
+                kaku c = p.classes[i];
+                classes[i] = class_statistics(classes[i], c);
+                moshi (c.metadata_invalid > 0) { metadata_bad = 1; }
+                bad = bad + c.invalid;
+                missing = missing + c.missing;
+                dropped = dropped + c.first - 1;
+                moshi (class_counter(c.filtered)) { filtered = filtered + c.filtered; }
+                i = i + 1;
+            }
+            kaku critical = p.classes[0];
+            kaku critical_trusted = p.metadata_invalid == 0 && critical.metadata_invalid == 0 &&
+                critical.invalid == 0 && critical.missing == 0 && critical.filtered == 0 && len(p.duplicate_sequences) == 0;
+            moshi (!critical_trusted || critical.first != 1) { registry_intact = iie; }
+            kaku local = check_class_protocol(p, slot, header.producers > 1, complete);
+            i = 0;
+            aida (i < len(local.confirmed)) {
+                array.push(confirmed, Transition { slot: slot, event: local.confirmed[i] });
+                i = i + 1;
+            }
+            possible = possible + local.possible;
+            insufficient = insufficient + local.insufficient;
+            open_at_seal = open_at_seal + local.open_at_seal;
+            ticks = elapsed_ticks(ticks, 0, local.gc_ticks);
+            events = events + len(p.events);
+            kaku latest_gc = 0;
+            i = 0;
+            aida (i < len(p.events)) {
+                kaku e = p.events[i];
+                counts[e.kind] = counts[e.kind] + 1;
+                moshi (e.kind == mttd.gc_start) { latest_gc = e.producer_seq; }
+                sore { moshi (complete && e.producer_seq == p.cycle) { metadata_bad = 1; } }
+
+                moshi (e.kind == mttd.safepoint_request) { array.push(requests, e.context); }
+                moshi (e.kind == mttd.safepoint_enter) { array.push(acks, e.context); }
+                moshi (e.kind == mttd.process_start) {
+                    starts = starts + 1;
+                    moshi (slot != 0 || e.producer_seq != 1) { bad = bad + 1; }
+                }
+                moshi (e.kind == mttd.process_end) {
+                    ends = ends + 1;
+                    moshi (slot != 0 || i + 1 < len(p.events) ||
+                        (complete && p.metadata_invalid == 0 && e.producer_seq != p.issued)) { bad = bad + 1; }
+                }
+                i = i + 1;
+            }
+            // Older overwritten starts can explain a hint only before the critical suffix.
+            moshi (complete && class_counter(p.cycle)) {
+                moshi (p.cycle < latest_gc) { metadata_bad = 1; }
+                moshi (critical_trusted && p.cycle != latest_gc && (critical.first == 1 || latest_gc > 0 ||
+                    (len(critical.events) > 0 && p.cycle >= critical.events[0].producer_seq))) { metadata_bad = 1; }
+            }
+            bad = bad + metadata_bad;
+            moshi (slot == 0 && complete && critical_trusted) {
+                moshi (ends == 0 || (critical.first == 1 && starts == 0)) { bad = bad + 1; }
+            }
+            slot = slot + 1;
+        }
+    }
+    moshi (starts > 1 || ends > 1) { bad = bad + 1; }
+    moshi (!complete || bad != 0 || missing != 0 || dropped != 0 || filtered != 0 || ticks < 0) {
+        insufficient = insufficient + 1;
+    }
+    kaku epochs = registry_violations(requests, acks, registry_intact);
+    kaku summary = CheckReport { confirmed: len(confirmed) + open_at_seal + len(epochs), possible: possible,
+        insufficient: insufficient, gc_ticks: ticks, bad: bad, missing: missing, dropped: dropped,
+        events: events, counts: counts, complete: complete, transitions: confirmed, invalid_epochs: epochs };
+    kaesu V2Check { report: summary, classes: classes, filtered: filtered };
+}

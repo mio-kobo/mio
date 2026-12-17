@@ -32,8 +32,8 @@ waza square(value: float64) -> float64 {
 }
 
 kaku area = square(12.0);
-chant(area);            // 144
-chant(math.sqrt(area)); // 12
+chant(area);
+chant(math.sqrt(area));
 ```
 
 ## Features
@@ -49,7 +49,7 @@ chant(math.sqrt(area)); // 12
 
 ### Full vs. Core
 
-Both distributions ship the `run`, `build`, `test`, `fmt`, and `lsp` commands:
+Both distributions ship the `run`, `build`, `test`, and `lsp` commands:
 
 - **Full (`mio`):** Self-contained binary (`mio.exe` on Windows) with the Bunko standard library embedded.
 - **Core (`mio-core`):** Smaller compiler binary without embedded Bunko. Point it to an external Bunko tree via `--bunko-root` or `MIO_BUNKO`.
@@ -66,7 +66,7 @@ brew install mio-kobo/mio/mio
 brew install mio-kobo/mio/mio-core
 ```
 
-#### Debian / Ubuntu (APT, `amd64`)
+#### Debian / Ubuntu (APT)
 
 1. Download the signing key and compare its full fingerprint with the one published by the maintainer through a separate trusted channel:
 
@@ -108,27 +108,38 @@ choco install mio-core
 
 #### Prebuilt binaries & source
 
-The stable distribution workflow packages Core and Full archives for macOS ARM64, Linux AMD64, and Windows AMD64. See the assets on [GitHub Releases](https://github.com/mio-kobo/mio/releases) for the platforms available in each published version. The compiler archives require no Go, Python, or external toolchain.
+The stable distribution workflow packages macOS ARM64, Linux AMD64 and Windows AMD64. See the assets on GitHub Releases for the platforms available in each published version. The compiler archives require no Go, Python, or external toolchain. [GitHub Releases](https://github.com/mio-kobo/mio/releases)
 
-> **macOS note:** Pre-release builds on GitHub Releases are ad-hoc signed and not notarized. If Gatekeeper blocks the binary, allow it in System Settings. For building from source and running the CI suite, see [Testing](docs/testing.md) (in Chinese).
+> **macOS note:** Pre-release builds on GitHub Releases are ad-hoc signed and not notarized. If Gatekeeper blocks the binary, allow it in System Settings. For building from source, see [Testing](docs/testing.md).
 
 ### Quick run
 
 ```bash
 mio run hello.mio
-mio build hello.mio
 mio test
 ```
 
 ### Formatting and imports
 
-`mio fmt` formats source with 4-space indentation, preserves comments and literal spelling, and refuses malformed input. By default it also organizes `yobu` imports using local package exports (use `--no-organize-imports` to format whitespace only, or `--bunko-root` to select an external library tree). In VS Code, the Mio language server provides import completion and the Organize Imports action.
+The native `mio fmt` command uses four spaces per indentation level and
+preserves literal spelling and comments. It refuses malformed source.
+By default it also organizes `yobu` declarations using local package
+exports, adding unique matches and retaining imports whose use or side
+effects cannot be ruled out.
 
-```bash
+```sh
+mio fmt file.mio
 mio fmt .
 mio fmt --check .
 mio fmt --diff .
+mio fmt --stdin --stdin-filepath path/to/file.mio
 ```
+
+`--check` returns 1 when changes are needed and 2 when formatting fails.
+`--diff` prints a unified diff without writing files. Use
+`--no-organize-imports` to format whitespace only and `--bunko-root`
+to select an installed library tree. In VS Code the Mio language
+server supplies import completion and the standard Organize Imports action.
 
 ## Platform support
 
@@ -136,14 +147,14 @@ Mio 2.2 targets six platforms for native AOT. macOS ARM64 and Linux AMD64 are th
 
 | Target | Core AOT, GC & Bunko | Blocking & Nonblocking TCP | Reactor / Event Loop | Native Threads & Channels |
 | :--- | :---: | :---: | :---: | :---: |
-| 🐧 `linux-amd64` | 🍡 | 🍡 | 🍡 `epoll` | 🍡 |
-| 🍎 `darwin-arm64` | 🍡 | 🍡 | 🍡 `kqueue` | 🍡 |
-| 🐧 `linux-arm64` | 🍡 | 🍡 | 🍡 `epoll` | 💤 |
-| 🍎 `darwin-amd64` | 🍡 | 🍡 | 🍡 `kqueue` | 💤 |
-| 🪟 `windows-amd64` | 🍡 | 🍡 | 💤 | 💤 |
-| 🪟 `windows-arm64` | 🍡 | 🍡 | 💤 | 💤 |
+| `linux-amd64` | Available | Available | epoll | Available |
+| `darwin-arm64` | Available | Available | kqueue | Available |
+| `linux-arm64` | Available | Available | epoll | Unsupported |
+| `darwin-amd64` | Available | Available | kqueue | Unsupported |
+| `windows-amd64` | Available | Available | Unsupported | Unsupported |
+| `windows-arm64` | Available | Available | Unsupported | Unsupported |
 
-*🍡 Available · 💤 Unsupported. Unsupported concurrency or reactor features fail closed at compile time or runtime rather than falling back to a single thread. See the [Six-Platform Parity Matrix](docs/parity/README.md), [Bunko Test Matrix](tests/bunko-matrix/bunko-test-matrix.md), [Concurrency Guide](docs/concurrency.md), and [Async Networking](docs/async-networking.md) for details.*
+*Unsupported concurrency or reactor features fail closed at compile time or runtime rather than falling back to a single thread. See the [Six-Platform Parity Matrix](docs/parity/README.md) and [Bunko Test Matrix](tests/bunko-matrix/bunko-test-matrix.md) for the full 15-feature CI matrix.*
 
 ### Roadmap
 
@@ -153,7 +164,7 @@ Mio 2.2 targets six platforms for native AOT. macOS ARM64 and Linux AMD64 are th
 
 ## Documentation & Mascots
 
-Language tutorials, the Bunko API reference, the CLI manual, and runtime specs live on the [Mio documentation site](https://mio.kaelexvp.cc). You can also browse [examples/](examples/) and the [Changelog](CHANGELOG.md) in this repository.
+Language tutorials, the Bunko API reference, the CLI manual, and runtime specs live on the [Mio documentation site](https://mio.kaelexvp.cc).
 
 **Mio** (the girl at the top) and **Mochi** (in her arms, sharing a name with the bytecode VM) are the project's mascots.
 
