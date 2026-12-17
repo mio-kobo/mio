@@ -1,0 +1,664 @@
+yobu "kiso/array";
+yobu "kiso/string";
+
+// Pure-Mio WebAssembly 1.0 binary encoder for the wasm32-wasi AOT backend.
+// Produces canonical little-endian WASM modules with LEB128 encoding, deduplicated
+// function signatures, WASI imports, funcref indirect-call table, linear memory,
+// globals, active data segments, and structured control-flow instructions.
+
+koukai teisu VAL_I32: uint8 = uint8(127);     // 0x7F
+koukai teisu VAL_I64: uint8 = uint8(126);     // 0x7E
+koukai teisu VAL_F32: uint8 = uint8(125);     // 0x7D
+koukai teisu VAL_F64: uint8 = uint8(124);     // 0x7C
+koukai teisu VAL_FUNCREF: uint8 = uint8(112); // 0x70
+koukai teisu BLOCK_VOID: uint8 = uint8(64);   // 0x40
+
+koukai teisu KIND_FUNC: uint8 = uint8(0);
+koukai teisu KIND_TABLE: uint8 = uint8(1);
+koukai teisu KIND_MEMORY: uint8 = uint8(2);
+koukai teisu KIND_GLOBAL: uint8 = uint8(3);
+
+koukai kata FuncType {
+    params: []uint8;
+    results: []uint8;
+}
+
+koukai kata FuncImport {
+    module_name: string;
+    field_name: string;
+    type_index: int64;
+}
+
+koukai kata GlobalDef {
+    val_type: uint8;
+    mutable: bool;
+    init_value: int64;
+}
+
+koukai kata ExportDef {
+    name: string;
+    kind: uint8;
+    index: int64;
+}
+
+koukai kata FuncBody {
+    type_index: int64;
+    locals_i32: int64;
+    locals_i64: int64;
+    locals_f64: int64;
+    code: []uint8;
+}
+
+koukai kata DataSegment {
+    offset: int64;
+    bytes: []uint8;
+}
+
+koukai kata Module {
+    types: []FuncType;
+    imports: []FuncImport;
+    funcs: []FuncBody;
+    globals: []GlobalDef;
+    exports: []ExportDef;
+    table_funcs: []int64;
+    data_segments: []DataSegment;
+    memory: []int64; // [has_memory (0/1), min_pages, max_pages]
+}
+
+koukai waza new_module() -> Module {
+    kaesu Module {
+        types: [],
+        imports: [],
+        funcs: [],
+        globals: [],
+        exports: [],
+        table_funcs: [],
+        data_segments: [],
+        memory: [0, 1, -1],
+    };
+}
+
+// --- LEB128 and raw byte helpers ---
+
+koukai waza emit_byte(buf: []uint8, b: uint8) -> unit {
+    array.push(buf, b);
+}
+
+koukai waza emit_u32_leb(buf: []uint8, value: int64) -> unit {
+    kaku v = value;
+    moshi (v == 0) {
+        array.push(buf, uint8(0));
+        kaesu;
+    }
+    aida (v > 0) {
+        kaku low = v - (v / 128) * 128;
+        v = v / 128;
+        moshi (v > 0) {
+            array.push(buf, uint8(low + 128));
+        } sore {
+            array.push(buf, uint8(low));
+        }
+    }
+}
+
+koukai waza emit_s64_leb(buf: []uint8, value: int64) -> unit {
+    kaku v = value;
+    kaku more = hai;
+    aida (more) {
+        // Compute arithmetic mod 128 in [0..127] and arithmetic floor division by 128.
+        kaku q = v / 128;
+        kaku r = v - q * 128;
+        moshi (r < 0) {
+            r = r + 128;
+            q = q - 1;
+        }
+        v = q;
+        kaku sign_bit = r >= 64;
+        moshi ((v == 0 && !sign_bit) || (v == -1 && sign_bit)) {
+            more = iie;
+            array.push(buf, uint8(r));
+        } sore {
+            array.push(buf, uint8(r + 128));
+        }
+    }
+}
+
+// Emits a 64-bit signed LEB128 from raw unsigned (high, low) 32-bit halves so
+// arbitrary 64-bit bit patterns (including INT64_MIN and IEEE-754 bits) encode
+// without signed-overflow issues.
+koukai waza emit_s64_leb_bits(buf: []uint8, high: uint32, low: uint32) -> unit {
+    kaku hi = int64(high);
+    kaku lo = int64(low);
+    kaku neg = hi >= 2147483648;
+    // Extract 10 7-bit chunks from the 64-bit two's-complement word.
+    kaku chunks = array.make[int64](10, 0);
+    kaku i = 0;
+    aida (i < 10) {
+        kaku low7 = lo - (lo / 128) * 128;
+        chunks[i] = low7;
+        // Logical shift right by 7 across (hi, lo), then sign-fill top 7 bits of hi.
+        kaku hi_low7 = hi - (hi / 128) * 128;
+        lo = (lo / 128) + hi_low7 * 33554432; // 2^25
+        hi = hi / 128;
+        moshi (neg) {
+            hi = hi + 4261412864; // 0xFE000000
+        }
+        i = i + 1;
+    }
+    // Trim redundant sign-extension bytes from the top.
+    kaku last = 9;
+    aida (last > 0) {
+        kaku top = chunks[last];
+        kaku prev = chunks[last - 1];
+        moshi (!neg && top == 0 && prev < 64) {
+            last = last - 1;
+        } sore {
+            moshi (neg && top == 127 && prev >= 64) {
+                last = last - 1;
+            } sore {
+                nukeru;
+            }
+        }
+    }
+    // The 10th byte of a signed 64-bit LEB128 only carries 1 sign bit (0 or 127 -> 0x00 or 0x7F).
+    moshi (last == 9) {
+        moshi (neg) { chunks[9] = 127; } sore { chunks[9] = 0; }
+    }
+    i = 0;
+    aida (i <= last) {
+        moshi (i < last) {
+            array.push(buf, uint8(chunks[i] + 128));
+        } sore {
+            array.push(buf, uint8(chunks[i]));
+        }
+        i = i + 1;
+    }
+}
+
+koukai waza emit_u32_le(buf: []uint8, value: uint32) -> unit {
+    kaku v = int64(value);
+    array.push(buf, uint8(v - (v / 256) * 256));
+    v = v / 256;
+    array.push(buf, uint8(v - (v / 256) * 256));
+    v = v / 256;
+    array.push(buf, uint8(v - (v / 256) * 256));
+    v = v / 256;
+    array.push(buf, uint8(v - (v / 256) * 256));
+}
+
+koukai waza emit_name(buf: []uint8, name: string) -> unit {
+    kaku raw = string.to_bytes(name);
+    emit_u32_leb(buf, len(raw));
+    array.append_all(buf, raw);
+}
+
+// --- Module construction API ---
+
+waza same_val_types(a: []uint8, b: []uint8) -> bool {
+    moshi (len(a) != len(b)) { kaesu iie; }
+    kaku i = 0;
+    aida (i < len(a)) {
+        moshi (a[i] != b[i]) { kaesu iie; }
+        i = i + 1;
+    }
+    kaesu hai;
+}
+
+koukai waza add_type(mod: Module, params: []uint8, results: []uint8) -> int64 {
+    kaku i = 0;
+    aida (i < len(mod.types)) {
+        moshi (same_val_types(mod.types[i].params, params) && same_val_types(mod.types[i].results, results)) {
+            kaesu i;
+        }
+        i = i + 1;
+    }
+    kaku idx = len(mod.types);
+    array.push(mod.types, FuncType { params: params, results: results });
+    kaesu idx;
+}
+
+koukai waza add_import_func(mod: Module, module_name: string, field_name: string, type_index: int64) -> int64 {
+    kaku idx = len(mod.imports);
+    array.push(mod.imports, FuncImport { module_name: module_name, field_name: field_name, type_index: type_index });
+    kaesu idx;
+}
+
+koukai waza reserve_func(mod: Module, type_index: int64) -> int64 {
+    kaku idx = len(mod.imports) + len(mod.funcs);
+    array.push(mod.funcs, FuncBody { type_index: type_index, locals_i32: 0, locals_i64: 0, locals_f64: 0, code: [] });
+    kaesu idx;
+}
+
+koukai waza set_func_body(mod: Module, func_index: int64, locals_i32: int64, locals_i64: int64, locals_f64: int64, code: []uint8) -> unit {
+    kaku local_idx = func_index - len(mod.imports);
+    mod.funcs[local_idx] = FuncBody {
+        type_index: mod.funcs[local_idx].type_index,
+        locals_i32: locals_i32,
+        locals_i64: locals_i64,
+        locals_f64: locals_f64,
+        code: code,
+    };
+}
+
+koukai waza add_func(mod: Module, type_index: int64, locals_i32: int64, locals_i64: int64, locals_f64: int64, code: []uint8) -> int64 {
+    kaku idx = len(mod.imports) + len(mod.funcs);
+    array.push(mod.funcs, FuncBody {
+        type_index: type_index,
+        locals_i32: locals_i32,
+        locals_i64: locals_i64,
+        locals_f64: locals_f64,
+        code: code,
+    });
+    kaesu idx;
+}
+
+koukai waza set_memory(mod: Module, min_pages: int64, max_pages: int64) -> unit {
+    mod.memory[0] = 1;
+    mod.memory[1] = min_pages;
+    mod.memory[2] = max_pages;
+}
+
+koukai waza add_global_i32(mod: Module, mutable: bool, init_value: int64) -> int64 {
+    kaku idx = len(mod.globals);
+    array.push(mod.globals, GlobalDef { val_type: VAL_I32, mutable: mutable, init_value: init_value });
+    kaesu idx;
+}
+
+koukai waza add_global_i64(mod: Module, mutable: bool, init_value: int64) -> int64 {
+    kaku idx = len(mod.globals);
+    array.push(mod.globals, GlobalDef { val_type: VAL_I64, mutable: mutable, init_value: init_value });
+    kaesu idx;
+}
+
+koukai waza add_export(mod: Module, name: string, kind: uint8, index: int64) -> unit {
+    array.push(mod.exports, ExportDef { name: name, kind: kind, index: index });
+}
+
+koukai waza add_table_func(mod: Module, func_index: int64) -> int64 {
+    kaku slot = len(mod.table_funcs);
+    array.push(mod.table_funcs, func_index);
+    kaesu slot;
+}
+
+koukai waza add_data(mod: Module, offset: int64, bytes: []uint8) -> unit {
+    moshi (len(bytes) == 0) { kaesu; }
+    array.push(mod.data_segments, DataSegment { offset: offset, bytes: bytes });
+}
+
+// --- Instruction emitters ---
+
+// Control flow
+koukai waza op_unreachable(b: []uint8) -> unit { array.push(b, uint8(0)); }
+koukai waza op_nop(b: []uint8) -> unit { array.push(b, uint8(1)); }
+koukai waza op_block(b: []uint8, bt: uint8) -> unit { array.push(b, uint8(2)); array.push(b, bt); }
+koukai waza op_loop(b: []uint8, bt: uint8) -> unit { array.push(b, uint8(3)); array.push(b, bt); }
+koukai waza op_if(b: []uint8, bt: uint8) -> unit { array.push(b, uint8(4)); array.push(b, bt); }
+koukai waza op_else(b: []uint8) -> unit { array.push(b, uint8(5)); }
+koukai waza op_end(b: []uint8) -> unit { array.push(b, uint8(11)); }
+koukai waza op_br(b: []uint8, depth: int64) -> unit { array.push(b, uint8(12)); emit_u32_leb(b, depth); }
+koukai waza op_br_if(b: []uint8, depth: int64) -> unit { array.push(b, uint8(13)); emit_u32_leb(b, depth); }
+koukai waza op_br_table(b: []uint8, targets: []int64, default_target: int64) -> unit {
+    array.push(b, uint8(14));
+    emit_u32_leb(b, len(targets));
+    kaku i = 0;
+    aida (i < len(targets)) {
+        emit_u32_leb(b, targets[i]);
+        i = i + 1;
+    }
+    emit_u32_leb(b, default_target);
+}
+koukai waza op_return(b: []uint8) -> unit { array.push(b, uint8(15)); }
+koukai waza op_call(b: []uint8, func_index: int64) -> unit { array.push(b, uint8(16)); emit_u32_leb(b, func_index); }
+koukai waza op_call_indirect(b: []uint8, type_index: int64) -> unit {
+    array.push(b, uint8(17));
+    emit_u32_leb(b, type_index);
+    array.push(b, uint8(0)); // table index 0
+}
+
+// Parametric
+koukai waza op_drop(b: []uint8) -> unit { array.push(b, uint8(26)); }
+koukai waza op_select(b: []uint8) -> unit { array.push(b, uint8(27)); }
+
+// Variables
+koukai waza op_local_get(b: []uint8, idx: int64) -> unit { array.push(b, uint8(32)); emit_u32_leb(b, idx); }
+koukai waza op_local_set(b: []uint8, idx: int64) -> unit { array.push(b, uint8(33)); emit_u32_leb(b, idx); }
+koukai waza op_local_tee(b: []uint8, idx: int64) -> unit { array.push(b, uint8(34)); emit_u32_leb(b, idx); }
+koukai waza op_global_get(b: []uint8, idx: int64) -> unit { array.push(b, uint8(35)); emit_u32_leb(b, idx); }
+koukai waza op_global_set(b: []uint8, idx: int64) -> unit { array.push(b, uint8(36)); emit_u32_leb(b, idx); }
+
+// Memory loads & stores (align is log2(alignment), offset is byte offset)
+waza emit_memarg(b: []uint8, op: uint8, align: int64, offset: int64) -> unit {
+    array.push(b, op);
+    emit_u32_leb(b, align);
+    emit_u32_leb(b, offset);
+}
+koukai waza op_i32_load(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(40), 2, offset); }
+koukai waza op_i64_load(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(41), 3, offset); }
+koukai waza op_i32_load8_s(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(44), 0, offset); }
+koukai waza op_i32_load8_u(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(45), 0, offset); }
+koukai waza op_i32_load16_s(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(46), 1, offset); }
+koukai waza op_i32_load16_u(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(47), 1, offset); }
+koukai waza op_i64_load8_s(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(48), 0, offset); }
+koukai waza op_i64_load8_u(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(49), 0, offset); }
+koukai waza op_i64_load16_s(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(50), 1, offset); }
+koukai waza op_i64_load16_u(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(51), 1, offset); }
+koukai waza op_i64_load32_s(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(52), 2, offset); }
+koukai waza op_i64_load32_u(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(53), 2, offset); }
+
+koukai waza op_i32_store(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(54), 2, offset); }
+koukai waza op_i64_store(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(55), 3, offset); }
+koukai waza op_i32_store8(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(58), 0, offset); }
+koukai waza op_i32_store16(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(59), 1, offset); }
+koukai waza op_i64_store8(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(60), 0, offset); }
+koukai waza op_i64_store16(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(61), 1, offset); }
+koukai waza op_i64_store32(b: []uint8, offset: int64) -> unit { emit_memarg(b, uint8(62), 2, offset); }
+
+koukai waza op_memory_size(b: []uint8) -> unit { array.push(b, uint8(63)); array.push(b, uint8(0)); }
+koukai waza op_memory_grow(b: []uint8) -> unit { array.push(b, uint8(64)); array.push(b, uint8(0)); }
+
+// Constants
+koukai waza op_i32_const(b: []uint8, val: int64) -> unit { array.push(b, uint8(65)); emit_s64_leb(b, val); }
+koukai waza op_i64_const(b: []uint8, val: int64) -> unit { array.push(b, uint8(66)); emit_s64_leb(b, val); }
+koukai waza op_i64_const_bits(b: []uint8, high: uint32, low: uint32) -> unit { array.push(b, uint8(66)); emit_s64_leb_bits(b, high, low); }
+koukai waza op_f32_const_bits(b: []uint8, bits: uint32) -> unit { array.push(b, uint8(67)); emit_u32_le(b, bits); }
+koukai waza op_f64_const_bits(b: []uint8, high: uint32, low: uint32) -> unit { array.push(b, uint8(68)); emit_u32_le(b, low); emit_u32_le(b, high); }
+
+// i32 comparisons
+koukai waza op_i32_eqz(b: []uint8) -> unit { array.push(b, uint8(69)); }
+koukai waza op_i32_eq(b: []uint8) -> unit { array.push(b, uint8(70)); }
+koukai waza op_i32_ne(b: []uint8) -> unit { array.push(b, uint8(71)); }
+koukai waza op_i32_lt_s(b: []uint8) -> unit { array.push(b, uint8(72)); }
+koukai waza op_i32_lt_u(b: []uint8) -> unit { array.push(b, uint8(73)); }
+koukai waza op_i32_gt_s(b: []uint8) -> unit { array.push(b, uint8(74)); }
+koukai waza op_i32_gt_u(b: []uint8) -> unit { array.push(b, uint8(75)); }
+koukai waza op_i32_le_s(b: []uint8) -> unit { array.push(b, uint8(76)); }
+koukai waza op_i32_le_u(b: []uint8) -> unit { array.push(b, uint8(77)); }
+koukai waza op_i32_ge_s(b: []uint8) -> unit { array.push(b, uint8(78)); }
+koukai waza op_i32_ge_u(b: []uint8) -> unit { array.push(b, uint8(79)); }
+
+// i64 comparisons
+koukai waza op_i64_eqz(b: []uint8) -> unit { array.push(b, uint8(80)); }
+koukai waza op_i64_eq(b: []uint8) -> unit { array.push(b, uint8(81)); }
+koukai waza op_i64_ne(b: []uint8) -> unit { array.push(b, uint8(82)); }
+koukai waza op_i64_lt_s(b: []uint8) -> unit { array.push(b, uint8(83)); }
+koukai waza op_i64_lt_u(b: []uint8) -> unit { array.push(b, uint8(84)); }
+koukai waza op_i64_gt_s(b: []uint8) -> unit { array.push(b, uint8(85)); }
+koukai waza op_i64_gt_u(b: []uint8) -> unit { array.push(b, uint8(86)); }
+koukai waza op_i64_le_s(b: []uint8) -> unit { array.push(b, uint8(87)); }
+koukai waza op_i64_le_u(b: []uint8) -> unit { array.push(b, uint8(88)); }
+koukai waza op_i64_ge_s(b: []uint8) -> unit { array.push(b, uint8(89)); }
+koukai waza op_i64_ge_u(b: []uint8) -> unit { array.push(b, uint8(90)); }
+
+// f32 comparisons
+koukai waza op_f32_eq(b: []uint8) -> unit { array.push(b, uint8(91)); }
+koukai waza op_f32_ne(b: []uint8) -> unit { array.push(b, uint8(92)); }
+koukai waza op_f32_lt(b: []uint8) -> unit { array.push(b, uint8(93)); }
+koukai waza op_f32_gt(b: []uint8) -> unit { array.push(b, uint8(94)); }
+koukai waza op_f32_le(b: []uint8) -> unit { array.push(b, uint8(95)); }
+koukai waza op_f32_ge(b: []uint8) -> unit { array.push(b, uint8(96)); }
+
+// f64 comparisons
+koukai waza op_f64_eq(b: []uint8) -> unit { array.push(b, uint8(97)); }
+koukai waza op_f64_ne(b: []uint8) -> unit { array.push(b, uint8(98)); }
+koukai waza op_f64_lt(b: []uint8) -> unit { array.push(b, uint8(99)); }
+koukai waza op_f64_gt(b: []uint8) -> unit { array.push(b, uint8(100)); }
+koukai waza op_f64_le(b: []uint8) -> unit { array.push(b, uint8(101)); }
+koukai waza op_f64_ge(b: []uint8) -> unit { array.push(b, uint8(102)); }
+
+// i32 numeric
+koukai waza op_i32_add(b: []uint8) -> unit { array.push(b, uint8(106)); }
+koukai waza op_i32_sub(b: []uint8) -> unit { array.push(b, uint8(107)); }
+koukai waza op_i32_mul(b: []uint8) -> unit { array.push(b, uint8(108)); }
+koukai waza op_i32_div_s(b: []uint8) -> unit { array.push(b, uint8(109)); }
+koukai waza op_i32_div_u(b: []uint8) -> unit { array.push(b, uint8(110)); }
+koukai waza op_i32_rem_s(b: []uint8) -> unit { array.push(b, uint8(111)); }
+koukai waza op_i32_rem_u(b: []uint8) -> unit { array.push(b, uint8(112)); }
+koukai waza op_i32_and(b: []uint8) -> unit { array.push(b, uint8(113)); }
+koukai waza op_i32_or(b: []uint8) -> unit { array.push(b, uint8(114)); }
+koukai waza op_i32_xor(b: []uint8) -> unit { array.push(b, uint8(115)); }
+koukai waza op_i32_shl(b: []uint8) -> unit { array.push(b, uint8(116)); }
+koukai waza op_i32_shr_s(b: []uint8) -> unit { array.push(b, uint8(117)); }
+koukai waza op_i32_shr_u(b: []uint8) -> unit { array.push(b, uint8(118)); }
+
+// i64 numeric
+koukai waza op_i64_add(b: []uint8) -> unit { array.push(b, uint8(124)); }
+koukai waza op_i64_sub(b: []uint8) -> unit { array.push(b, uint8(125)); }
+koukai waza op_i64_mul(b: []uint8) -> unit { array.push(b, uint8(126)); }
+koukai waza op_i64_div_s(b: []uint8) -> unit { array.push(b, uint8(127)); }
+koukai waza op_i64_div_u(b: []uint8) -> unit { array.push(b, uint8(128)); }
+koukai waza op_i64_rem_s(b: []uint8) -> unit { array.push(b, uint8(129)); }
+koukai waza op_i64_rem_u(b: []uint8) -> unit { array.push(b, uint8(130)); }
+koukai waza op_i64_and(b: []uint8) -> unit { array.push(b, uint8(131)); }
+koukai waza op_i64_or(b: []uint8) -> unit { array.push(b, uint8(132)); }
+koukai waza op_i64_xor(b: []uint8) -> unit { array.push(b, uint8(133)); }
+koukai waza op_i64_shl(b: []uint8) -> unit { array.push(b, uint8(134)); }
+koukai waza op_i64_shr_s(b: []uint8) -> unit { array.push(b, uint8(135)); }
+koukai waza op_i64_shr_u(b: []uint8) -> unit { array.push(b, uint8(136)); }
+
+// f32 numeric
+koukai waza op_f32_abs(b: []uint8) -> unit { array.push(b, uint8(139)); }
+koukai waza op_f32_neg(b: []uint8) -> unit { array.push(b, uint8(140)); }
+koukai waza op_f32_ceil(b: []uint8) -> unit { array.push(b, uint8(141)); }
+koukai waza op_f32_floor(b: []uint8) -> unit { array.push(b, uint8(142)); }
+koukai waza op_f32_trunc(b: []uint8) -> unit { array.push(b, uint8(143)); }
+koukai waza op_f32_nearest(b: []uint8) -> unit { array.push(b, uint8(144)); }
+koukai waza op_f32_sqrt(b: []uint8) -> unit { array.push(b, uint8(145)); }
+koukai waza op_f32_add(b: []uint8) -> unit { array.push(b, uint8(146)); }
+koukai waza op_f32_sub(b: []uint8) -> unit { array.push(b, uint8(147)); }
+koukai waza op_f32_mul(b: []uint8) -> unit { array.push(b, uint8(148)); }
+koukai waza op_f32_div(b: []uint8) -> unit { array.push(b, uint8(149)); }
+
+// f64 numeric
+koukai waza op_f64_abs(b: []uint8) -> unit { array.push(b, uint8(153)); }
+koukai waza op_f64_neg(b: []uint8) -> unit { array.push(b, uint8(154)); }
+koukai waza op_f64_ceil(b: []uint8) -> unit { array.push(b, uint8(155)); }
+koukai waza op_f64_floor(b: []uint8) -> unit { array.push(b, uint8(156)); }
+koukai waza op_f64_trunc(b: []uint8) -> unit { array.push(b, uint8(157)); }
+koukai waza op_f64_nearest(b: []uint8) -> unit { array.push(b, uint8(158)); }
+koukai waza op_f64_sqrt(b: []uint8) -> unit { array.push(b, uint8(159)); }
+koukai waza op_f64_add(b: []uint8) -> unit { array.push(b, uint8(160)); }
+koukai waza op_f64_sub(b: []uint8) -> unit { array.push(b, uint8(161)); }
+koukai waza op_f64_mul(b: []uint8) -> unit { array.push(b, uint8(162)); }
+koukai waza op_f64_div(b: []uint8) -> unit { array.push(b, uint8(163)); }
+
+// Conversions & reinterpretations
+koukai waza op_i32_wrap_i64(b: []uint8) -> unit { array.push(b, uint8(167)); }
+koukai waza op_i64_extend_i32_s(b: []uint8) -> unit { array.push(b, uint8(172)); }
+koukai waza op_i64_extend_i32_u(b: []uint8) -> unit { array.push(b, uint8(173)); }
+koukai waza op_i64_trunc_f32_s(b: []uint8) -> unit { array.push(b, uint8(174)); }
+koukai waza op_i64_trunc_f64_s(b: []uint8) -> unit { array.push(b, uint8(176)); }
+koukai waza op_f32_convert_i64_s(b: []uint8) -> unit { array.push(b, uint8(180)); }
+koukai waza op_f32_demote_f64(b: []uint8) -> unit { array.push(b, uint8(182)); }
+koukai waza op_f64_convert_i64_s(b: []uint8) -> unit { array.push(b, uint8(185)); }
+koukai waza op_f64_promote_f32(b: []uint8) -> unit { array.push(b, uint8(187)); }
+koukai waza op_i32_reinterpret_f32(b: []uint8) -> unit { array.push(b, uint8(188)); }
+koukai waza op_i64_reinterpret_f64(b: []uint8) -> unit { array.push(b, uint8(189)); }
+koukai waza op_f32_reinterpret_i32(b: []uint8) -> unit { array.push(b, uint8(190)); }
+koukai waza op_f64_reinterpret_i64(b: []uint8) -> unit { array.push(b, uint8(191)); }
+
+// --- Module binary encoding ---
+
+waza emit_section(out: []uint8, id: uint8, payload: []uint8) -> unit {
+    array.push(out, id);
+    emit_u32_leb(out, len(payload));
+    array.append_all(out, payload);
+}
+
+koukai waza encode(mod: Module) -> []uint8 {
+    kaku out = array.with_capacity[uint8](4096);
+    // Magic "\0asm" and version 1
+    array.push(out, uint8(0));
+    array.push(out, uint8(97));
+    array.push(out, uint8(115));
+    array.push(out, uint8(109));
+    array.push(out, uint8(1));
+    array.push(out, uint8(0));
+    array.push(out, uint8(0));
+    array.push(out, uint8(0));
+
+    // Section 1: Type
+    moshi (len(mod.types) > 0) {
+        kaku sec: []uint8 = [];
+        emit_u32_leb(sec, len(mod.types));
+        kaku i = 0;
+        aida (i < len(mod.types)) {
+            kaku ft = mod.types[i];
+            array.push(sec, uint8(96)); // 0x60 functype
+            emit_u32_leb(sec, len(ft.params));
+            array.append_all(sec, ft.params);
+            emit_u32_leb(sec, len(ft.results));
+            array.append_all(sec, ft.results);
+            i = i + 1;
+        }
+        emit_section(out, uint8(1), sec);
+    }
+
+    // Section 2: Import
+    moshi (len(mod.imports) > 0) {
+        kaku sec: []uint8 = [];
+        emit_u32_leb(sec, len(mod.imports));
+        kaku i = 0;
+        aida (i < len(mod.imports)) {
+            kaku imp = mod.imports[i];
+            emit_name(sec, imp.module_name);
+            emit_name(sec, imp.field_name);
+            array.push(sec, KIND_FUNC);
+            emit_u32_leb(sec, imp.type_index);
+            i = i + 1;
+        }
+        emit_section(out, uint8(2), sec);
+    }
+
+    // Section 3: Function
+    moshi (len(mod.funcs) > 0) {
+        kaku sec: []uint8 = [];
+        emit_u32_leb(sec, len(mod.funcs));
+        kaku i = 0;
+        aida (i < len(mod.funcs)) {
+            emit_u32_leb(sec, mod.funcs[i].type_index);
+            i = i + 1;
+        }
+        emit_section(out, uint8(3), sec);
+    }
+
+    // Section 4: Table (funcref table for indirect calls / closures)
+    moshi (len(mod.table_funcs) > 0) {
+        kaku sec: []uint8 = [];
+        emit_u32_leb(sec, 1); // 1 table
+        array.push(sec, VAL_FUNCREF);
+        array.push(sec, uint8(1)); // min + max
+        emit_u32_leb(sec, len(mod.table_funcs));
+        emit_u32_leb(sec, len(mod.table_funcs));
+        emit_section(out, uint8(4), sec);
+    }
+
+    // Section 5: Memory
+    moshi (mod.memory[0] != 0) {
+        kaku sec: []uint8 = [];
+        emit_u32_leb(sec, 1);
+        moshi (mod.memory[2] >= 0) {
+            array.push(sec, uint8(1));
+            emit_u32_leb(sec, mod.memory[1]);
+            emit_u32_leb(sec, mod.memory[2]);
+        } sore {
+            array.push(sec, uint8(0));
+            emit_u32_leb(sec, mod.memory[1]);
+        }
+        emit_section(out, uint8(5), sec);
+    }
+
+    // Section 6: Global
+    moshi (len(mod.globals) > 0) {
+        kaku sec: []uint8 = [];
+        emit_u32_leb(sec, len(mod.globals));
+        kaku i = 0;
+        aida (i < len(mod.globals)) {
+            kaku g = mod.globals[i];
+            array.push(sec, g.val_type);
+            moshi (g.mutable) { array.push(sec, uint8(1)); } sore { array.push(sec, uint8(0)); }
+            moshi (g.val_type == VAL_I32) {
+                op_i32_const(sec, g.init_value);
+            } sore {
+                op_i64_const(sec, g.init_value);
+            }
+            op_end(sec);
+            i = i + 1;
+        }
+        emit_section(out, uint8(6), sec);
+    }
+
+    // Section 7: Export
+    moshi (len(mod.exports) > 0) {
+        kaku sec: []uint8 = [];
+        emit_u32_leb(sec, len(mod.exports));
+        kaku i = 0;
+        aida (i < len(mod.exports)) {
+            kaku exp = mod.exports[i];
+            emit_name(sec, exp.name);
+            array.push(sec, exp.kind);
+            emit_u32_leb(sec, exp.index);
+            i = i + 1;
+        }
+        emit_section(out, uint8(7), sec);
+    }
+
+    // Section 9: Element (populates funcref table 0 starting at slot 0)
+    moshi (len(mod.table_funcs) > 0) {
+        kaku sec: []uint8 = [];
+        emit_u32_leb(sec, 1); // 1 active segment
+        array.push(sec, uint8(0)); // table 0, active
+        op_i32_const(sec, 0);
+        op_end(sec);
+        emit_u32_leb(sec, len(mod.table_funcs));
+        kaku i = 0;
+        aida (i < len(mod.table_funcs)) {
+            emit_u32_leb(sec, mod.table_funcs[i]);
+            i = i + 1;
+        }
+        emit_section(out, uint8(9), sec);
+    }
+
+    // Section 10: Code
+    moshi (len(mod.funcs) > 0) {
+        kaku sec: []uint8 = [];
+        emit_u32_leb(sec, len(mod.funcs));
+        kaku i = 0;
+        aida (i < len(mod.funcs)) {
+            kaku fn = mod.funcs[i];
+            kaku body: []uint8 = [];
+            kaku groups = 0;
+            moshi (fn.locals_i32 > 0) { groups = groups + 1; }
+            moshi (fn.locals_i64 > 0) { groups = groups + 1; }
+            moshi (fn.locals_f64 > 0) { groups = groups + 1; }
+            emit_u32_leb(body, groups);
+            moshi (fn.locals_i32 > 0) { emit_u32_leb(body, fn.locals_i32); array.push(body, VAL_I32); }
+            moshi (fn.locals_i64 > 0) { emit_u32_leb(body, fn.locals_i64); array.push(body, VAL_I64); }
+            moshi (fn.locals_f64 > 0) { emit_u32_leb(body, fn.locals_f64); array.push(body, VAL_F64); }
+            array.append_all(body, fn.code);
+            op_end(body);
+            emit_u32_leb(sec, len(body));
+            array.append_all(sec, body);
+            i = i + 1;
+        }
+        emit_section(out, uint8(10), sec);
+    }
+
+    // Section 11: Data
+    moshi (len(mod.data_segments) > 0) {
+        kaku sec: []uint8 = [];
+        emit_u32_leb(sec, len(mod.data_segments));
+        kaku i = 0;
+        aida (i < len(mod.data_segments)) {
+            kaku seg = mod.data_segments[i];
+            array.push(sec, uint8(0)); // memory 0, active
+            op_i32_const(sec, seg.offset);
+            op_end(sec);
+            emit_u32_leb(sec, len(seg.bytes));
+            array.append_all(sec, seg.bytes);
+            i = i + 1;
+        }
+        emit_section(out, uint8(11), sec);
+    }
+
+    kaesu out;
+}

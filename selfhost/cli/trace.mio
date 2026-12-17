@@ -1,7 +1,10 @@
 yobu "kiso/convert";
 yobu "kiso/encoding/mttd";
+yobu "kiso/fs";
+yobu "kiso/io";
 yobu "kiso/string";
 yobu "selfhost/i18n";
+yobu "selfhost/pipeline";
 yobu "selfhost/trace";
 
 waza trace_text_field(out: string.StringBuilder, key: string, value: string) -> unit {
@@ -50,20 +53,72 @@ waza trace_listing(input: trace.Input, mode: string, rings: int64, names: []stri
     }
 }
 
+waza trace_perfetto(input: trace.Input, report: trace.CheckReport, source: string, output: string) -> int64 {
+    moshi (report.complete && report.bad != 0) {
+        fail(string.concat("status=corrupt\n", error_message("E_TRACE", i18n.key_trace_perfetto_corrupt, "")), 1);
+        kaesu 1;
+    }
+    moshi (output == "") {
+        moshi (trace.write_perfetto_stdout(input, report)) { kaesu 0; }
+        kaesu 1;
+    }
+    kaku key = i18n.key_trace_export_failed;
+    moshi (source != output) {
+        moshi (pipeline.host_target() == "darwin-arm64") {
+            kaku stage = open_publish_stage(output, key);
+            kaku stage_file = stage.file;
+            moshi (stage_file != mu) {
+                kaku owned: fs.File = stage_file;
+                kaku written = trace.write_perfetto_to_writer(input, report, fs.writer(owned));
+                moshi (commit_publish_stage(stage.path, owned, written, output, iie, key) == "") { kaesu 0; }
+            }
+        } sore {
+            kaku file = fs.open_write(output).file;
+            moshi (file != mu) {
+                kaku owned: fs.File = file;
+                kaku written = trace.write_perfetto_to_writer(input, report, fs.writer(owned));
+                kaku closed = fs.close(owned);
+                moshi (written && closed.error == mu) { kaesu 0; }
+            }
+        }
+    }
+    fail(error_message("E_IO", key, output), 1);
+    kaesu 1;
+}
+
 waza trace_command(args: []string, language: string) -> int64 {
-    moshi (len(args) != 4) { show_help(language, "trace"); kaesu 2; }
+    moshi (len(args) < 4) { show_help(language, "trace"); kaesu 2; }
     kaku mode = args[2];
-    moshi (mode != "inspect" && mode != "stats" && mode != "gc" && mode != "scheduler" && mode != "check") {
+    kaku output = "";
+    moshi (len(args) != 4) {
+        moshi (mode != "perfetto" || len(args) != 6 || args[4] != "-o" || args[5] == "") {
+            show_help(language, "trace"); kaesu 2;
+        }
+        output = args[5];
+    }
+    moshi (mode == "perfetto" && (args[3] == "" || args[3] == "-o")) {
+        show_help(language, "trace"); kaesu 2;
+    }
+    moshi (mode != "inspect" && mode != "stats" && mode != "gc" && mode != "scheduler" && mode != "check" && mode != "perfetto") {
         show_help(language, "trace"); kaesu 2;
     }
     kaku input = trace.read(args[3]);
     kaku header = input.header;
     moshi (header == mu) {
+        moshi (mode == "perfetto") {
+            kaku diagnostic = error_message("E_TRACE", input.diagnostic.key, "");
+            moshi (input.diagnostic.status != "") {
+                diagnostic = string.concat(input.diagnostic.status, string.concat("\n", diagnostic));
+            }
+            fail(diagnostic, 1);
+            kaesu 1;
+        }
         moshi (input.diagnostic.status != "") { chant(input.diagnostic.status); }
         chant(error_message("E_TRACE", input.diagnostic.key, ""));
         kaesu 1;
     }
     kaku report = trace.check(input);
+    moshi (mode == "perfetto") { kaesu trace_perfetto(input, report, args[3], output); }
     kaku names = mttd.names();
     kaku out = string.new_builder();
     moshi (mode == "gc" || mode == "scheduler") { trace_listing(input, mode, header.rings, names); }

@@ -14,3 +14,26 @@ Cases in `cases/compile-errors` must fail before execution. Each `.diagnostic`
 file records the expected diagnostic code, line, and column as a JSON array.
 The runner compares the structured diagnostic from the native build and the
 Go reference checker.
+
+## WASI preview1
+
+Build the self-hosted CLI with the native seed, then run the same transcript,
+exit-class and compile-diagnostic fixtures under Node WASI. The runner also
+checks float output and array capacity fixtures in `wasi-cases`.
+
+```sh
+TMPDIR=/tmp ./bootstrap/seeds/native-v21/mio-v2.1.0-darwin-arm64 build selfhost/cli --bunko-root bunko -o /tmp/mio-wasi
+node --no-warnings tests/native-differential/run-wasi.mjs /tmp/mio-wasi
+```
+
+Pass case names after the compiler to select specific fixtures. Pass
+`--include-slow-stress` to include both large-heap cases in the per-allocation
+GC run. The runner checks each emitted module with `WebAssembly.validate`.
+The GitHub Actions WASI workflow includes both large-heap cases and triggers on
+pull requests that touch the backend, its shared dependencies, or the fixtures.
+
+```sh
+/tmp/mio-wasi build program.mio --target=wasm32-wasi -o program.wasm
+/tmp/mio-wasi build program.mochi --target=wasm32-wasi --gc-stress -o program.wasm
+node --no-warnings tests/native-differential/run-wasi.mjs --run program.wasm
+```
