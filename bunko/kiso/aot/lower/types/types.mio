@@ -1094,6 +1094,32 @@ koukai waza reachable_from(file: mochi.File, exports: []ScalarExport) -> []bool 
     kaesu reached;
 }
 
+// Function values need a concrete callable representation. Exact forwarding
+// bodies used only by static calls are instead analyzed at their call sites.
+koukai waza function_value_references(file: mochi.File, reachable: []bool) -> []bool {
+    kaku used = array.make[bool](len(file.functions), iie);
+    kaku id = -1;
+    aida (id < len(file.functions)) {
+        moshi (id < 0 || reachable[id]) {
+            kaku data = file.instructions;
+            moshi (id >= 0) { data = file.functions[id].instructions; }
+            kaku at = 0;
+            aida (at < len(data)) {
+                kaku op = int64(data[at]);
+                kaku width = type_instruction_width(op);
+                moshi (width == 0 || at + width > len(data)) { nukeru; }
+                moshi (op == 44 || op == 46) {
+                    kaku target = type_u16(data, at);
+                    moshi (target < len(used)) { used[target] = hai; }
+                }
+                at = at + width;
+            }
+        }
+        id = id + 1;
+    }
+    kaesu used;
+}
+
 // Self-hosted v14 preserves generic array forwarding functions. Specialize
 // their exact bodies at static call sites, without merging unrelated []T.
 koukai waza array_forward_opcode(function: mochi.Function) -> int64 {
@@ -1178,6 +1204,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
     kaku arena = type_arena();
     arena.trace[0] = trace;
     kaku function_reachable = reachable_from(file, exports);
+    kaku used_as_value = function_value_references(file, function_reachable);
     kaku globals: []int64 = [];
     kaku index = 0;
     aida (index < file.global_count) {
@@ -1294,7 +1321,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
             type_require(arena, result, result_kind);
         }
         kaku forwarding = array_forward_opcode(file.functions[index]);
-        moshi (forwarding != 0) {
+        moshi (forwarding != 0 && !used_as_value[index]) {
             kaku array_node = type_new(arena, type_array_ref);
             kaku element = type_array_element(arena, array_node);
             type_require(arena, element, type_integer);
@@ -1311,7 +1338,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
             moshi (forwarding == 62) { type_join(arena, result, array_node); }
             moshi (forwarding == 64) { type_join(arena, slots[1], array_node); }
         }
-        moshi (is_float_predicate(file.functions[index])) {
+        moshi (is_float_predicate(file.functions[index]) && !used_as_value[index]) {
             type_require(arena, slots[0], type_float_any);
         }
         index = index + 1;
@@ -2038,6 +2065,18 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
             failed_detail = link[2];
         }
         ki = ki + 1;
+    }
+    // A predicate closure can exist without being called. Only assign the
+    // erased type after call edges have had a chance to supply its width.
+    index = 0;
+    aida (index < len(file.functions)) {
+        moshi (used_as_value[index] && is_float_predicate(file.functions[index])) {
+            kaku param = locals[index][0];
+            moshi (arena.kind[type_root(arena, param)] == type_unknown) {
+                type_require(arena, param, type_float_any);
+            }
+        }
+        index = index + 1;
     }
     kaku mi = 0;
     aida (mi < len(math_arguments) && failed_detail == 0) {

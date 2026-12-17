@@ -41,7 +41,8 @@ jobs:
         run: python3 scripts/ci/plan.py plan --base "$BASE_SHA" --head "$HEAD_SHA" --output build/ci-plan/plan.json
       - uses: actions/upload-artifact@v4
         with:
-          name: quick-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          name: quick-plan-${{ github.run_id }}
+          overwrite: true
           path: build/ci-plan/plan.json
           if-no-files-found: error
           retention-days: 7
@@ -68,6 +69,7 @@ jobs:
           cache-dependency-path: go.mod
       - run: bash scripts/ci/run.sh "$TARGET" quality quick
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         if: always()
         with:
           name: quick-quality-${{ github.run_id }}-${{ github.run_attempt }}
@@ -77,7 +79,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: quick-quality-report-${{ github.run_id }}-${{ github.run_attempt }}
+          name: quick-quality-report-${{ github.run_id }}
+          overwrite: true
           path: ${{ env.MIO_CI_RESULTS }}/*/report.json
           if-no-files-found: error
           retention-days: 7
@@ -105,6 +108,7 @@ jobs:
           cache-dependency-path: go.mod
       - run: bash scripts/ci/run.sh linux-amd64 "$MODULES" quick
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         if: always()
         with:
           name: quick-linux-amd64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -114,7 +118,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: quick-linux-amd64-report-${{ github.run_id }}-${{ github.run_attempt }}
+          name: quick-linux-amd64-report-${{ github.run_id }}
+          overwrite: true
           path: ${{ env.MIO_CI_RESULTS }}/*/report.json
           if-no-files-found: error
           retention-days: 7
@@ -220,25 +225,29 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && (steps.quality.outcome == 'success' || steps.quality.outcome == 'failure')
         with:
-          name: quick-apple-quality-report-${{ github.run_id }}-${{ github.run_attempt }}
+          name: quick-apple-quality-report-${{ github.run_id }}
+          overwrite: true
           path: ${{ env.QUALITY_DIR }}/*/report.json
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
         if: always() && (steps.supplementary.outcome == 'success' || steps.supplementary.outcome == 'failure')
         with:
-          name: quick-macos-arm64-report-${{ github.run_id }}-${{ github.run_attempt }}
+          name: quick-macos-arm64-report-${{ github.run_id }}
+          overwrite: true
           path: ${{ env.SUPPLEMENTARY_DIR }}/*/report.json
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
         if: always() && (steps.seed-native.outcome == 'success' || steps.seed-native.outcome == 'failure')
         with:
-          name: quick-native-macos-arm64-report-${{ github.run_id }}-${{ github.run_attempt }}
+          name: quick-native-macos-arm64-report-${{ github.run_id }}
+          overwrite: true
           path: ${{ env.SEED_DIR }}/*/report.json
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         if: always() && (steps.quality.outcome != 'skipped' || steps.supplementary.outcome != 'skipped' || steps.seed-native.outcome != 'skipped')
         with:
           name: apple-quick-logs-${{ github.run_id }}-${{ github.run_attempt }}
@@ -250,6 +259,7 @@ jobs:
         if: env.RUN_DARWIN_NATIVE == 'true'
         run: python native-tests/darwin.py --output build/native-ffi-darwin
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         if: always() && env.RUN_DARWIN_NATIVE == 'true'
         with:
           name: native-ffi-darwin-fixtures-${{ github.run_id }}-${{ github.run_attempt }}
@@ -260,20 +270,42 @@ jobs:
         with:
           name: ${{ needs.native-platforms.outputs.stage_a_artifact }}
           path: build/apple-stage-a
+      - uses: actions/download-artifact@v4
+        if: env.RUN_DARWIN_PACKAGING == 'true'
+        with:
+          name: ${{ needs.distribution.outputs.stage_a_artifact }}
+          path: build/apple-package-stage-a
+      - name: Prepare Darwin candidate inputs
+        if: env.RUN_DARWIN_PACKAGING == 'true'
+        run: python scripts/distribution/prepare.py --disposable-checkout build/distribution-source
       - id: platform-native
         name: Native fixed points, platform suite and examples
         if: env.RUN_DARWIN_NATIVE == 'true'
         env:
           EXPECTED_SHA256: ${{ needs.native-platforms.outputs.darwin_sha }}
+          PACKAGE_SHA256: ${{ needs.distribution.outputs.darwin_sha }}
         run: |
           test -n "$EXPECTED_SHA256"
-          python scripts/ci/native_platforms.py darwin --stage-a build/apple-stage-a/mio-darwin-arm64             --expect-sha256 "$EXPECTED_SHA256" --output build/native/darwin-arm64 --run-examples
-          python scripts/ci/native_platforms.py summary --reports build/native/darwin-arm64 --output build/apple-native-summary             --targets darwin-arm64 --expect-profile darwin-arm64=full --run-examples
-          python scripts/ci/bunko_matrix.py --check --reports build/native/darwin-arm64 --output build/apple-native-summary             --platforms darwin-arm64 --require-pass
+          script=scripts/ci/native_platforms.py
+          args=(--stage-a build/apple-stage-a/mio-darwin-arm64 --expect-sha256 "$EXPECTED_SHA256")
+          if [[ "$RUN_DARWIN_PACKAGING" == true ]]; then
+            test -n "$PACKAGE_SHA256"
+            script=build/distribution-source/$script
+            args=(--stage-a build/apple-package-stage-a/mio-darwin-arm64 --expect-sha256 "$PACKAGE_SHA256"
+              --original-stage-a build/apple-stage-a/mio-darwin-arm64 --original-sha256 "$EXPECTED_SHA256"
+              --package-report build/apple-package-native)
+          fi
+          python "$script" darwin "${args[@]}" --output build/native/darwin-arm64 \
+            --run-examples
+          python scripts/ci/native_platforms.py summary --reports build/native/darwin-arm64 \
+            --output build/apple-native-summary --targets darwin-arm64 --expect-profile darwin-arm64=full --run-examples
+          python scripts/ci/bunko_matrix.py --check --reports build/native/darwin-arm64 \
+            --output build/apple-native-summary --platforms darwin-arm64 --require-pass
       - uses: actions/upload-artifact@v4
         if: always() && env.RUN_DARWIN_NATIVE == 'true'
         with:
-          name: native-report-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: native-report-darwin-arm64-${{ github.run_id }}
+          overwrite: true
           path: |
             build/native/darwin-arm64/report.json
             build/native/darwin-arm64/logs/
@@ -283,22 +315,26 @@ jobs:
             build/apple-native-summary/
           if-no-files-found: warn
           retention-days: 7
-      - uses: actions/download-artifact@v4
-        if: env.RUN_DARWIN_PACKAGING == 'true'
-        with:
-          name: ${{ needs.distribution.outputs.stage_a_artifact }}
-          path: build/apple-package-stage-a
       - id: packaging
         name: Verify source-free Core and Full candidates on Darwin
         if: env.RUN_DARWIN_PACKAGING == 'true'
         env:
           EXPECTED_SHA256: ${{ needs.distribution.outputs.darwin_sha }}
         run: |
-          test -n "$EXPECTED_SHA256"
-          python scripts/distribution/prepare.py --disposable-checkout build/distribution-source
-          python build/distribution-source/scripts/ci/native_platforms.py darwin --profile package             --stage-a build/apple-package-stage-a/mio-darwin-arm64             --expect-sha256 "$EXPECTED_SHA256" --output build/apple-package-native
-          python scripts/ci/native_platforms.py summary --reports build/apple-package-native             --output build/apple-package-summary --targets darwin-arm64 --expect-profile darwin-arm64=package
-          python scripts/distribution/package.py --source build/distribution-source             --compiler build/apple-package-native/work/mio-B --core-compiler build/apple-package-native/work/mio-core-B             --native-report-attempt "$GITHUB_RUN_ATTEMPT" --report build/apple-package-native/report.json             --target darwin-arm64 --output build/candidates
+          compilers=build/native/darwin-arm64/work
+          if [[ "$RUN_DARWIN_NATIVE" != true ]]; then
+            test -n "$EXPECTED_SHA256"
+            python build/distribution-source/scripts/ci/native_platforms.py darwin --profile package \
+              --stage-a build/apple-package-stage-a/mio-darwin-arm64 --expect-sha256 "$EXPECTED_SHA256" \
+              --output build/apple-package-native
+            compilers=build/apple-package-native/work
+          fi
+          python scripts/ci/native_platforms.py summary --reports build/apple-package-native \
+            --output build/apple-package-summary --targets darwin-arm64 --expect-profile darwin-arm64=package
+          python scripts/distribution/package.py --source build/distribution-source \
+            --compiler "$compilers/mio-B" --core-compiler "$compilers/mio-core-B" \
+            --native-report-attempt "$GITHUB_RUN_ATTEMPT" --report build/apple-package-native/report.json \
+            --target darwin-arm64 --output build/candidates
           python scripts/distribution/verify.py --target darwin-arm64 --output build/candidates
           python -m pip install PyYAML==6.0.3
           python scripts/package_managers/test_install.py --assets build/candidates --target darwin-arm64
@@ -315,6 +351,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         if: always() && env.RUN_DARWIN_PACKAGING == 'true'
         with:
           name: distribution-diagnostics-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -345,27 +382,27 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: quick-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          name: quick-plan-${{ github.run_id }}
           path: build/ci-plan-download
       - uses: actions/download-artifact@v4
         if: needs.quality.result == 'success' || needs.apple.outputs.quality == 'success'
         with:
-          name: ${{ needs.infrastructure.outputs.quality_target == 'macos-arm64' && 'quick-apple-quality-report' || 'quick-quality-report' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.infrastructure.outputs.quality_target == 'macos-arm64' && 'quick-apple-quality-report' || 'quick-quality-report' }}-${{ github.run_id }}
           path: build/ci-evidence/quality
       - uses: actions/download-artifact@v4
         if: needs.apple.outputs.supplementary == 'success'
         with:
-          name: quick-macos-arm64-report-${{ github.run_id }}-${{ github.run_attempt }}
+          name: quick-macos-arm64-report-${{ github.run_id }}
           path: build/ci-evidence/macos
       - uses: actions/download-artifact@v4
         if: needs.apple.outputs.seed_native == 'success'
         with:
-          name: quick-native-macos-arm64-report-${{ github.run_id }}-${{ github.run_attempt }}
+          name: quick-native-macos-arm64-report-${{ github.run_id }}
           path: build/ci-evidence/native
       - uses: actions/download-artifact@v4
         if: needs.reference.result == 'success'
         with:
-          name: quick-linux-amd64-report-${{ github.run_id }}-${{ github.run_attempt }}
+          name: quick-linux-amd64-report-${{ github.run_id }}
           path: build/ci-evidence/reference
       - name: Verify required jobs against the recorded plan and execution reports
         env:
@@ -382,6 +419,7 @@ jobs:
           --macos-results build/ci-evidence/macos
           --output build/ci-gate/report.json
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         if: always()
         with:
           name: quick-gate-${{ github.run_id }}-${{ github.run_attempt }}
@@ -390,7 +428,7 @@ jobs:
           retention-days: 7
 
   native-gate:
-    name: Native / required
+    name: ${{ github.event_name == 'pull_request' && 'Native / required' || 'PR-only / Native / required' }}
     if: always() && github.event_name == 'pull_request'
     needs: [infrastructure, native-platforms, apple]
     runs-on: ubuntu-24.04
@@ -417,7 +455,7 @@ jobs:
           fi
           if [[ "$DARWIN_REQUIRED" == true ]]; then test "$DARWIN_RESULT" = success; fi
   distribution-gate:
-    name: required
+    name: ${{ github.event_name == 'pull_request' && 'required' || 'PR-only / required' }}
     if: always() && github.event_name == 'pull_request'
     needs: [infrastructure, distribution, apple]
     runs-on: ubuntu-24.04
@@ -447,7 +485,7 @@ jobs:
             echo "SKIPPED ($reason)" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
   ffi-gate:
-    name: Mach-O C fixtures (C host)
+    name: ${{ github.event_name == 'pull_request' && 'Mach-O C fixtures (C host)' || 'PR-only / Mach-O C fixtures (C host)' }}
     if: always() && github.event_name == 'pull_request'
     needs: [infrastructure, apple]
     runs-on: ubuntu-24.04

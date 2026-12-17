@@ -1,10 +1,9 @@
 yobu "kiso/array";
-yobu "kiso/aot/lower/types";
 yobu "kiso/encoding/mochi";
 
-kata Specialization {
+koukai kata Specialization {
     file: mochi.File;
-    analysis: types.TypeAnalysis;
+    analysis: TypeAnalysis;
 }
 
 waza instance_function(source: mochi.Function, id: int64, data: []uint8) -> mochi.Function {
@@ -30,13 +29,14 @@ waza retarget_call(data: []uint8, at: int64, id: int64) -> unit {
 // The complete callee is cloned, retaining its control flow and GC analysis.
 // A call site is split at most once; an actual per-instance type/layout failure
 // stays a failure. Bounds prevent recursive specialization from running away.
-waza specialize(file: mochi.File) -> Specialization {
+koukai waza specialize_calls(file: mochi.File, initial: TypeAnalysis) -> Specialization {
+    moshi (initial.error_detail == 0) { kaesu Specialization { file: file, analysis: initial }; }
     kaku work = mochi.File { version: file.version, constants: file.constants,
         global_count: file.global_count, instructions: file.instructions,
         functions: array.clone(file.functions) };
     kaku attempted: []int64 = [];
     kaku count = 0;
-    kaku analysis = types.analyze_types(work);
+    kaku analysis = initial;
     aida (analysis.error_detail != 0 && count < 256 && len(work.functions) < 65536) {
         kaku detail = analysis.error_detail;
         moshi (detail - (detail / 100) * 100 != 25) { nukeru; }
@@ -68,7 +68,7 @@ waza specialize(file: mochi.File) -> Specialization {
         kaku at = 0;
         aida (at < len(body)) {
             kaku opcode = int64(body[at]);
-            kaku width = types.type_instruction_width(opcode);
+            kaku width = type_instruction_width(opcode);
             moshi (width <= 0 || at + width > len(body)) { kaesu Specialization { file: work, analysis: analysis }; }
             moshi (opcode == 25 && int64(body[at + 1]) * 256 + int64(body[at + 2]) == target) { retarget_call(body, at, id); }
             at = at + width;
@@ -82,7 +82,7 @@ waza specialize(file: mochi.File) -> Specialization {
         }
         sore { work.functions[owner] = instance_function(work.functions[owner], owner, patched); }
         count = count + 1;
-        analysis = types.analyze_types(work);
+        analysis = analyze_types(work);
     }
     kaesu Specialization { file: work, analysis: analysis };
 }

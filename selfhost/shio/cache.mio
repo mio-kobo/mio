@@ -1,0 +1,417 @@
+yobu "kiso/array";
+yobu "kiso/convert";
+yobu "kiso/crypto/sha256";
+yobu "kiso/encoding/json";
+yobu "kiso/fs";
+yobu "kiso/path";
+yobu "kiso/os";
+yobu "kiso/string";
+yobu "selfhost/ir";
+yobu "selfhost/parser";
+
+koukai kata CacheEnvironment {
+    mio_cache: string;
+    home: string;
+    xdg_cache_home: string;
+    local_app_data: string;
+    user_profile: string;
+}
+
+waza cache_child(parent: string, name: string) -> string {
+    moshi (string.has_suffix(parent, "/")) { kaesu string.concat(parent, name); }
+    kaesu string.concat(parent, string.concat("/", name));
+}
+
+waza windows_separators(value: string) -> string {
+    kaku data = string.to_bytes(value);
+    kaku at = 0;
+    aida (at < len(data)) {
+        moshi (data[at] == uint8(92)) { data[at] = uint8(47); }
+        at = at + 1;
+    }
+    kaku result = string.from_utf8(data);
+    moshi (result == mu) { kaesu ""; }
+    kaesu result;
+}
+
+waza windows_cache_host(host: string) -> bool { kaesu string.has_prefix(host, "windows-"); }
+
+waza platform_base(value: string, windows: bool) -> string {
+    moshi (!windows) {
+        moshi (path.is_abs(value)) { kaesu value; }
+        kaesu "";
+    }
+    kaku normalized = windows_separators(value);
+    kaku bytes = string.to_bytes(normalized);
+    moshi (string.has_prefix(normalized, "//") ||
+        (len(bytes) >= 3 && bytes[1] == uint8(58) && bytes[2] == uint8(47))) { kaesu normalized; }
+    kaesu "";
+}
+
+koukai waza resolve_cache_root(explicit: string, host: string, env: CacheEnvironment) -> string {
+    kaku windows = windows_cache_host(host);
+    kaku override = explicit;
+    moshi (override == "") { override = env.mio_cache; }
+    moshi (override != "") {
+        moshi (windows) { kaesu windows_separators(override); }
+        kaesu override;
+    }
+    kaku base = "";
+    moshi (windows) {
+        base = platform_base(env.local_app_data, hai);
+        moshi (base == "") {
+            base = platform_base(env.user_profile, hai);
+            moshi (base != "") { base = cache_child(base, "AppData/Local"); }
+        }
+    }
+    sore { moshi (string.has_prefix(host, "darwin-")) {
+        base = platform_base(env.home, iie);
+        moshi (base != "") { base = cache_child(base, "Library/Caches"); }
+    }
+    sore { moshi (string.has_prefix(host, "linux-")) {
+        base = platform_base(env.xdg_cache_home, iie);
+        moshi (base == "") {
+            base = platform_base(env.home, iie);
+            moshi (base != "") { base = cache_child(base, ".cache"); }
+        }
+    } } }
+    moshi (base == "") { kaesu ""; }
+    kaesu cache_child(base, "mio/shio");
+}
+
+koukai waza default_cache_root(host_target: string) -> string {
+    kaesu resolve_cache_root("", host_target, CacheEnvironment {
+        mio_cache: os.getenv("MIO_CACHE"), home: os.getenv("HOME"),
+        xdg_cache_home: os.getenv("XDG_CACHE_HOME"), local_app_data: os.getenv("LOCALAPPDATA"),
+        user_profile: os.getenv("USERPROFILE")
+    });
+}
+
+koukai waza selected_cache_root(explicit: string, host_target: string) -> string {
+    moshi (explicit == "") { kaesu default_cache_root(host_target); }
+    moshi (windows_cache_host(host_target)) { kaesu windows_separators(explicit); }
+    kaesu explicit;
+}
+
+waza cache_parent(directory: string) -> string {
+    kaku bytes = string.to_bytes(directory);
+    kaku end = len(bytes) - 1;
+    aida (end >= 0 && bytes[end] == uint8(47)) { end = end - 1; }
+    aida (end >= 0 && bytes[end] != uint8(47)) { end = end - 1; }
+    moshi (end < 0) { kaesu "."; }
+    kaku parent: []uint8 = [];
+    kaku at = 0;
+    aida (at <= end) { array.push(parent, bytes[at]); at = at + 1; }
+    kaku name = string.from_utf8(parent);
+    moshi (name == mu) { kaesu ""; }
+    kaesu name;
+}
+
+waza ensure_cache_root(directory: string) -> bool {
+    moshi (directory == "") { kaesu iie; }
+    moshi (fs.is_dir(directory)) { kaesu hai; }
+    kaku parent = cache_parent(directory);
+    moshi (parent == directory || !ensure_cache_root(parent)) { kaesu iie; }
+    kaesu fs.create_dir(directory).error == mu || fs.is_dir(directory);
+}
+
+// Below the caller-selected root, directory and file aliases never confer
+// ownership. In particular, a matching hash name alone is not a cache entry.
+waza canonical_match(file: string) -> bool {
+    kaku physical = os.canonical_path(file);
+    moshi (physical == mu) { kaesu iie; }
+    kaesu physical == file;
+}
+
+waza cache_directory(directory: string) -> bool {
+    moshi (!fs.is_dir(directory)) { fs.create_dir(directory); }
+    kaesu fs.is_dir(directory) && canonical_match(directory);
+}
+
+waza hex_name(name: string, length: int64) -> bool {
+    kaku bytes = string.to_bytes(name);
+    moshi (len(bytes) != length) { kaesu iie; }
+    kaku at = 0;
+    aida (at < length) {
+        kaku digit = int64(bytes[at]);
+        moshi (!(digit >= 48 && digit <= 57) && !(digit >= 97 && digit <= 102)) { kaesu iie; }
+        at = at + 1;
+    }
+    kaesu hai;
+}
+
+waza hash_prefix(hash: string) -> string {
+    kaku bytes = string.to_bytes(hash);
+    kaku prefix = string.from_utf8([bytes[0], bytes[1]]);
+    moshi (prefix == mu) { kaesu ""; }
+    kaesu prefix;
+}
+
+waza bucket_marker(hash: string) -> string { kaesu string.concat("mio-shio-build-v1\n", hash); }
+
+waza owned_cache_bucket(directory: string, hash: string) -> bool {
+    moshi (!fs.is_dir(directory) || !canonical_match(directory)) { kaesu iie; }
+    kaku marker = cache_child(directory, ".shio-owner");
+    moshi (!fs.is_file(marker) || !canonical_match(marker)) { kaesu iie; }
+    kaku data = fs.read_all(marker);
+    moshi (data.error != mu) { kaesu iie; }
+    kaku value = string.from_utf8(data.data);
+    moshi (value == mu) { kaesu iie; }
+    kaesu value == bucket_marker(hash);
+}
+
+koukai waza cache_bucket(root: string, context: string) -> string {
+    moshi (!ensure_cache_root(root)) { kaesu ""; }
+    kaku physical = os.canonical_path(root);
+    moshi (physical == mu) { kaesu ""; }
+    kaku builds = cache_child(physical, "builds");
+    moshi (!cache_directory(builds)) { kaesu ""; }
+    kaku hash = digest(string.to_bytes(context));
+    kaku shard = cache_child(builds, hash_prefix(hash));
+    moshi (!cache_directory(shard)) { kaesu ""; }
+    kaku bucket = cache_child(shard, hash);
+    moshi (fs.create_dir(bucket).error == mu && canonical_match(bucket)) {
+        kaku marker = cache_child(bucket, ".shio-owner");
+        fs.write_all(marker, string.to_bytes(bucket_marker(hash)));
+    }
+    moshi (!owned_cache_bucket(bucket, hash)) { kaesu ""; }
+    kaesu bucket;
+}
+
+waza cache_artifact_name(name: string) -> bool {
+    kaesu name == ".shio_log" || name == "interfaces.mioi" || name == "frontend.mochi" || name == "native";
+}
+
+// Check directory entries as well as stat so a dangling alias cannot turn a
+// cache write into the creation of a file elsewhere.
+waza cache_file_writable(directory: string, name: string) -> bool {
+    kaku file = cache_child(directory, name);
+    moshi (fs.exists(file)) { kaesu fs.is_file(file) && canonical_match(file); }
+    kaku listing = fs.read_dir(directory);
+    moshi (listing.error != mu) { kaesu iie; }
+    kaku at = 0;
+    aida (at < len(listing.entries)) {
+        kaku entry = listing.entries[at];
+        moshi (entry.name == name) {
+            kaesu entry.is_file && canonical_match(cache_child(directory, name));
+        }
+        at = at + 1;
+    }
+    kaesu hai;
+}
+
+kata CleanBucketResult { removed: bool; success: bool; }
+
+waza clean_owned_bucket(directory: string, hash: string) -> CleanBucketResult {
+    moshi (!owned_cache_bucket(directory, hash)) { kaesu CleanBucketResult { removed: iie, success: hai }; }
+    kaku listing = fs.read_dir(directory);
+    moshi (listing.error != mu) { kaesu CleanBucketResult { removed: iie, success: iie }; }
+    kaku untouched = iie;
+    kaku success = hai;
+    kaku at = 0;
+    aida (at < len(listing.entries)) {
+        kaku entry = listing.entries[at];
+        moshi (entry.name != ".shio-owner") {
+            kaku file = cache_child(directory, entry.name);
+            moshi (cache_artifact_name(entry.name) && entry.is_file && canonical_match(file)) {
+                moshi (os.remove(file) != 0 && fs.exists(file)) { success = iie; }
+            }
+            sore { untouched = hai; }
+        }
+        at = at + 1;
+    }
+    moshi (untouched || !success) { kaesu CleanBucketResult { removed: iie, success: success }; }
+    kaku marker = cache_child(directory, ".shio-owner");
+    moshi (os.remove(marker) != 0 && fs.exists(marker)) { kaesu CleanBucketResult { removed: iie, success: iie }; }
+    moshi (os.remove_dir(directory) == 0) { kaesu CleanBucketResult { removed: hai, success: hai }; }
+    // A concurrent build may have written an artifact before the directory
+    // could be removed. Keep the bucket usable if it is still in place.
+    moshi (canonical_match(directory) && cache_file_writable(directory, ".shio-owner")) {
+        fs.write_all(marker, string.to_bytes(bucket_marker(hash)));
+    }
+    kaesu CleanBucketResult { removed: iie, success: hai };
+}
+
+koukai waza clean_cache(root: string) -> bool {
+    moshi (root == "") { kaesu hai; }
+    kaku physical = os.canonical_path(root);
+    moshi (physical == mu) { kaesu !fs.exists(root); }
+    kaku builds = cache_child(physical, "builds");
+    moshi (!fs.is_dir(builds) || !canonical_match(builds)) { kaesu hai; }
+    kaku shards = fs.read_dir(builds);
+    moshi (shards.error != mu) { kaesu iie; }
+    kaku success = hai;
+    kaku pruned = iie;
+    kaku index = 0;
+    aida (index < len(shards.entries)) {
+        kaku shard = shards.entries[index];
+        index = index + 1;
+        moshi (!shard.is_dir || !hex_name(shard.name, 2)) { tsuzuku; }
+        kaku prefix = cache_child(builds, shard.name);
+        moshi (!canonical_match(prefix)) { tsuzuku; }
+        kaku buckets = fs.read_dir(prefix);
+        moshi (buckets.error != mu) { success = iie; tsuzuku; }
+        kaku removed = iie;
+        kaku at = 0;
+        aida (at < len(buckets.entries)) {
+            kaku bucket = buckets.entries[at];
+            moshi (bucket.is_dir && hex_name(bucket.name, 64) && string.has_prefix(bucket.name, shard.name)) {
+                kaku result = clean_owned_bucket(cache_child(prefix, bucket.name), bucket.name);
+                success = success && result.success;
+                removed = removed || result.removed;
+            }
+            at = at + 1;
+        }
+        moshi (removed && os.remove_dir(prefix) == 0) { pruned = hai; }
+    }
+    moshi (pruned) { os.remove_dir(builds); }
+    kaesu success;
+}
+
+koukai kata SourceSummary {
+    path: string;
+    body: string;
+    iface: string;
+}
+
+koukai waza digest(data: []uint8) -> string {
+    kaku bytes = sha256.sum(data);
+    kaku digits = string.to_bytes("0123456789abcdef");
+    kaku hex: []uint8 = [];
+    kaku at = 0;
+    aida (at < len(bytes)) {
+        kaku value = int64(bytes[at]);
+        array.push(hex, digits[value / 16]);
+        array.push(hex, digits[value - (value / 16) * 16]);
+        at = at + 1;
+    }
+    kaku value = string.from_utf8(hex);
+    moshi (value == mu) { kaesu ""; }
+    kaesu value;
+}
+
+waza interface_node(out: AstWriter, ast: parser.AstArena, id: int64, omit_body: bool) -> unit {
+    kaku node = ast.nodes[id];
+    kaku kind = parser.node_kind_code(node.kind);
+    write_int(out, kind);
+    write_int(out, node.integer);
+    write_int(out, node.operator);
+    kaku flag = 0;
+    moshi (node.flag) { flag = 1; }
+    write_int(out, flag);
+    write_text(out, node.text);
+    write_text(out, node.extra);
+    kaku count = len(node.children);
+    // Generic definitions are instantiated by callers, so their bodies are
+    // part of the interface. C declarations keep their external ABI metadata.
+    moshi (omit_body && kind == 32 && node.integer == 0 && node.extra == "" && count > 0) {
+        count = count - 1;
+    }
+    write_int(out, count);
+    kaku at = 0;
+    aida (at < count) {
+        interface_node(out, ast, node.children[at], kind == 0);
+        at = at + 1;
+    }
+}
+
+koukai waza summarize(file: string, source: []uint8, parsed: parser.ParseResult) -> SourceSummary {
+    kaku out = AstWriter { bytes: [], word: [0, 0, 0, 0, 0, 0, 0, 0] };
+    interface_node(out, parsed.ast, parsed.root, iie);
+    kaesu SourceSummary { path: file, body: digest(source), iface: digest(out.bytes) };
+}
+
+koukai kata Snapshot {
+    key: string;
+    interfaces: []uint8;
+    ledger: BuildLedger;
+}
+
+waza digest_word(value: string) -> int64 {
+    kaku bytes = string.to_bytes(value);
+    kaku result = 0;
+    kaku at = 0;
+    aida (at < 15) {
+        kaku digit = int64(bytes[at]);
+        moshi (digit < 58) { digit = digit - 48; }
+        sore { digit = digit - 87; }
+        result = result * 16 + digit;
+        at = at + 1;
+    }
+    kaesu result;
+}
+
+koukai waza snapshot(sources: []SourceSummary, context: string) -> Snapshot {
+    kaku interfaces = string.new_builder();
+    kaku bodies = string.new_builder();
+    kaku config = ir.default_superopt_config();
+    string.write_string(bodies, json.quote(context));
+    string.write_string(bodies, json.quote(config.pipeline_tag));
+    kaku ledger = new_ledger();
+    kaku at = 0;
+    aida (at < len(sources)) {
+        kaku source = sources[at];
+        kaku name = json.quote(source.path);
+        string.write_string(interfaces, name);
+        string.write_string(interfaces, " ");
+        string.write_string(interfaces, source.iface);
+        string.write_string(interfaces, "\n");
+        string.write_string(bodies, name);
+        string.write_string(bodies, source.body);
+        put_entry(ledger, BuildEntry {
+            unit_id: at + 1, interface_hash: digest_word(source.iface), body_hash: digest_word(source.body),
+            est_ms: 0, device_tag: config.device, pipeline_tag: config.pipeline_tag
+        });
+        at = at + 1;
+    }
+    kaku interface_bytes = string.to_bytes(string.builder_string(interfaces));
+    kaku key = digest(string.to_bytes(string.builder_string(bodies)));
+    put_entry(ledger, BuildEntry {
+        unit_id: 0, interface_hash: digest_word(digest(interface_bytes)), body_hash: digest_word(key),
+        est_ms: 0, device_tag: config.device, pipeline_tag: config.pipeline_tag
+    });
+    kaesu Snapshot { key: key, interfaces: interface_bytes, ledger: ledger };
+}
+
+koukai waza artifact_hit(directory: string, kind: string, stamp: Snapshot) -> []uint8 {
+    moshi (directory == "" || !cache_artifact_name(kind) || !owned_cache_bucket(directory, path.base(directory))) { kaesu []; }
+    moshi (!canonical_match(cache_child(directory, ".shio_log")) || !canonical_match(cache_child(directory, kind))) { kaesu []; }
+    kaku previous = read_ledger(cache_child(directory, ".shio_log"));
+    moshi (previous == mu) { kaesu []; }
+    kaku entry = find_entry(previous, 0);
+    moshi (entry == mu) { kaesu []; }
+    kaku expected = stamp.ledger.entries[0];
+    moshi (!is_cache_hit(entry, expected.interface_hash, expected.body_hash, expected.pipeline_tag)) { kaesu []; }
+    kaku record = fs.read_all(cache_child(directory, kind));
+    moshi (record.error != mu || len(record.data) <= 128) { kaesu []; }
+    kaku key = string.to_bytes(stamp.key);
+    kaku at = 0;
+    aida (at < 64) {
+        moshi (record.data[at] != key[at]) { kaesu []; }
+        at = at + 1;
+    }
+    kaku payload = array.with_capacity[uint8](len(record.data) - 128);
+    at = 128;
+    aida (at < len(record.data)) { array.push(payload, record.data[at]); at = at + 1; }
+    kaku hash = string.to_bytes(digest(payload));
+    at = 0;
+    aida (at < 64) {
+        moshi (record.data[64 + at] != hash[at]) { kaesu []; }
+        at = at + 1;
+    }
+    kaesu payload;
+}
+
+koukai waza store_artifact(directory: string, kind: string, stamp: Snapshot, payload: []uint8) -> unit {
+    moshi (directory == "") { kaesu; }
+    moshi (!cache_artifact_name(kind) || !owned_cache_bucket(directory, path.base(directory))) { kaesu; }
+    moshi (!cache_file_writable(directory, kind) || !cache_file_writable(directory, "interfaces.mioi") ||
+        !cache_file_writable(directory, ".shio_log")) { kaesu; }
+    kaku record = string.to_bytes(string.concat(stamp.key, digest(payload)));
+    array.append_all(record, payload);
+    // The frozen seed supplies synchronous file I/O. Readers verify the
+    // complete artifact key and digest and treat a torn write as a miss.
+    moshi (fs.write_all(cache_child(directory, kind), record).error != mu) { kaesu; }
+    moshi (fs.write_all(cache_child(directory, "interfaces.mioi"), stamp.interfaces).error != mu) { kaesu; }
+    write_ledger(cache_child(directory, ".shio_log"), stamp.ledger);
+}
