@@ -401,22 +401,17 @@ waza load_package(state: PackageState, root: string, requested: string) -> unit 
 waza check_loaded_package(state: PackageState, root: string, package_path: string,
     files: []resolver.SourceFile, dependencies: []string) -> unit {
     moshi (!state.failed[0]) {
-        // 用哈希表索引已加载包路径，避免 O(P^2) 线性扫描。
-        kaku path_index = Map[string, int64]();
-        kaku pi = 0;
-        aida (pi < len(state.paths)) { path_index[state.paths[pi]] = pi; pi = pi + 1; }
         kaku resolved_dependencies: []resolver.ResolvedPackage = [];
         kaku checked_dependencies: []typecheck.TypeCheckResult = [];
         kaku index = 0;
         aida (index < len(dependencies)) {
+            kaku dependency = 0;
             kaku identity = source_package_identity(root, dependencies[index], state.bunko_root);
-            kaku dependency = path_index[identity];
-            moshi (dependency != mu) {
-                array.push(resolved_dependencies, state.resolved[dependency]);
-                array.push(checked_dependencies, state.checked[dependency]);
-            } sore {
-                moshi (!state.analysis_mode) { state.failed[0] = hai; state.diagnostic[0] = string.concat("E_IMPORT missing dependency: ", dependencies[index]); nukeru; }
-            }
+            aida (dependency < len(state.paths) && state.paths[dependency] != identity) { dependency = dependency + 1; }
+            moshi (dependency == len(state.paths) && state.analysis_mode) { index = index + 1; tsuzuku; }
+            moshi (dependency == len(state.paths)) { state.failed[0] = hai; state.diagnostic[0] = string.concat("E_IMPORT missing dependency: ", dependencies[index]); nukeru; }
+            array.push(resolved_dependencies, state.resolved[dependency]);
+            array.push(checked_dependencies, state.checked[dependency]);
             index = index + 1;
         }
         moshi (!state.failed[0]) {
@@ -589,7 +584,6 @@ koukai waza c_declaration_error(packages: []resolver.ResolvedPackage) -> string 
 waza check_pending_packages(state: PackageState, root: string) -> unit {
     moshi (len(state.pending) == 0) { kaesu; }
     kaku tasks: []shio.CompileTask = [];
-    kaku pending_index = Map[string, int64]();
     kaku at = 0;
     aida (at < len(state.pending)) {
         kaku item = state.pending[at];
@@ -597,17 +591,16 @@ waza check_pending_packages(state: PackageState, root: string) -> unit {
         kaku di = 0;
         aida (di < len(item.dependencies)) {
             kaku identity = source_package_identity(root, item.dependencies[di], state.bunko_root);
-            kaku candidate = pending_index[identity];
-            moshi (candidate != mu) {
-                array.push(deps, candidate);
-            } sore {
+            kaku candidate = 0;
+            aida (candidate < at && state.pending[candidate].package_path != identity) { candidate = candidate + 1; }
+            moshi (candidate == at) {
                 state.failed[0] = hai;
                 state.diagnostic[0] = string.concat("E_IMPORT missing dependency: ", item.dependencies[di]);
                 kaesu;
             }
+            array.push(deps, candidate);
             di = di + 1;
         }
-        pending_index[item.package_path] = at;
         kaku estimate = 0;
         kaku fi = 0;
         aida (fi < len(item.files)) {
