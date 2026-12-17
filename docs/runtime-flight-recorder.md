@@ -1,6 +1,6 @@
 # Mio runtime flight recorder
 
-A Darwin ARM64 native executable can keep a bounded history of managed threads, allocation and garbage collection. The Darwin ARM64 and Linux x64 native CLIs can read the resulting V1 file after the process exits.
+A Darwin ARM64 native executable can keep a bounded history of managed threads, allocation and garbage collection. The Darwin ARM64 and Linux x64 native CLIs can inspect the resulting V1 file after the process exits. The same five trace commands also accept V2 files with separate critical, allocation, lock and wait histories.
 
 ## Record a program
 
@@ -61,7 +61,7 @@ Each producer stores the new slot sequence before replacing its payload. An ARM6
 
 V1 supports local sequence numbers through `2^52 − 1`. An attempted event beyond this limit leaves the final window and GC cycle counter intact. At normal shutdown the program reports `E_TRACE_SEQUENCE_LIMIT` on stderr, exits with status 74 and leaves the file unsealed. A reported synchronization failure uses `E_TRACE_SYNC`. Initialization errors use `E_TRACE`.
 
-The V2 header codec defines configurable per-class capacities and a total byte budget. [V2 header layout](trace-tail-v2.md)
+For V2 files, the summary gives the byte budget, per-class capacities and loss counts. GC and scheduler listings include both the class sequence and producer sequence. [V2 format and CLI output](trace-tail-v2.md)
 
 ## Supported profiles and limits
 
