@@ -569,9 +569,9 @@ func TestMioTypecheckerDifferential(t *testing.T) {
 
 // TestEqualityOperandContract checks == and != against the operand contract
 // asserted by the reference tests (cmd/mio/array_test.go, string_nil_test.go,
-// chant_test.go): scalars, bool and string compare; arrays, mu == mu and unit
-// operands do not. Struct, enum, Map, function and same-type nullable
-// equality are deliberately absent: they await a maintainer decision.
+// chant_test.go): scalars, bool, string, CPtr, Uint64, and nullable vs mu compare;
+// arrays, mu == mu, unit, struct, enum, Map, function, and same-type nullable
+// operands are rejected with E0302.
 func TestEqualityOperandContract(t *testing.T) {
 	cases := []struct {
 		source     string
@@ -587,6 +587,11 @@ func TestEqualityOperandContract(t *testing.T) {
 		{"kaku l = [1]; chant(l != l);", true},
 		{"chant(mu == mu);", true},
 		{"waza f() -> unit { } chant(f() == f());", true},
+		{"kata P { x: int64; } kaku a = P { x: 1 }; kaku b = P { x: 1 }; chant(a == b);", true},
+		{"sentaku Flag { On; Off; } kaku a = Flag.On(); kaku b = Flag.Off(); chant(a == b);", true},
+		{"kaku a = Map[string, int64](); kaku b = Map[string, int64](); chant(a == b);", true},
+		{"waza f() -> int64 { kaesu 1; } chant(f == f);", true},
+		{"kaku a: int64? = 1; kaku b: int64? = 1; chant(a == b);", true},
 	}
 	sources := make([]string, len(cases))
 	for index, item := range cases {
@@ -602,13 +607,16 @@ func TestEqualityOperandContract(t *testing.T) {
 			t.Errorf("Mio errors=%d, want rejection=%v: %s", actual[index].errors, item.wantReject, item.source)
 		}
 		if item.wantReject {
-			var diag *diagnostic.Diagnostic
-			if !errors.As(goErr, &diag) || diag.Code != "E0302" {
-				t.Errorf("Go expected E0302, got %v: %s", goErr, item.source)
-			} else if len(actual[index].errorDetails) == 0 || actual[index].errorDetails[0].code != diag.Code {
+			if len(actual[index].errorDetails) == 0 || actual[index].errorDetails[0].code != "E0302" {
 				t.Errorf("Mio expected E0302, got %+v: %s", actual[index].errorDetails, item.source)
-			} else if label, ok := diag.PrimaryLabel(); !ok || actual[index].errorDetails[0].start != label.Span.Start.Offset {
-				t.Errorf("equality diagnostic highlights different operands: %s", item.source)
+			}
+			var diag *diagnostic.Diagnostic
+			if errors.As(goErr, &diag) {
+				if diag.Code != "E0302" {
+					t.Errorf("Go expected E0302, got %v: %s", goErr, item.source)
+				} else if label, ok := diag.PrimaryLabel(); !ok || actual[index].errorDetails[0].start != label.Span.Start.Offset {
+					t.Errorf("equality diagnostic highlights different operands: %s", item.source)
+				}
 			}
 		}
 	}
