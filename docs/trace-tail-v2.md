@@ -93,3 +93,13 @@ An unsealed snapshot can capture independently published counters at different s
 A gap in allocation history can coexist with a fully observed collection. If the sealed critical class accounts for the entire interval, its phase transitions and both timestamps still establish the collection duration. Loss of a lock transition makes the lock state unknown. Loss in the critical class can also hide collection, epoch and lifetime transitions. The checker uses the oldest retained class ordinal and the class's filter and integrity evidence to decide which facts survive. Duplicate ordinals and unsettled publication limit what a missing event can prove.
 
 The sealed GC-cycle hint must be compatible with the retained rows. It may name an older, overwritten start. A retained row at that ordinal can disprove the hint, as can a later observed GC start. The hint in an unsealed file is advisory. A clock regression within a producer or an overflow while summing durations makes the GC tick total unavailable (−1).
+
+## Recording a V2 image on Darwin ARM64
+
+Use `compile_class_recorded` in `kiso/aot/lower` with the four class capacities and a byte budget. Pass the imports and private word count from `class_recording_layout` to the native linker. Programs with managed worker bindings reserve 129 producer regions at startup. A single-producer program reserves one. An empty output path records in memory. A file path starts the asynchronous writer and creates an exclusive mode-0600 file. The compiled program reads the counter frequency at startup.
+
+Lowering checks the complete writable recorder reservation before emitting a runnable image. Charge the file geometry rounded up to 16 KiB, the private words and worker bindings rounded up to 16 KiB, and 128 bytes per possible concurrent event hook. Persisted mode adds 128 KiB for the writer. It requests a 64 KiB pthread stack and accounts for its guard, pthread data and page rounding. With one producer and capacities of one, the minimum budgets are 32,896 bytes in memory and 163,968 bytes persisted.
+
+Each producer publishes to its event's class, writing the sequence before reusing a slot and releasing the class head after the checksum. A full allocation class can overwrite its own allocations while critical GC, epoch and thread events retain their own window. When the critical class fills, its overwrite counter advances. An exhausted producer or class sequence prevents further publication at that limit and makes shutdown report a recorder error with the trace unsealed.
+
+Run the signed producer and independent byte verifier on Darwin ARM64 with `python3 tests/runtime-flight-recorder/priority/verify.py --mio /path/to/mio`.
