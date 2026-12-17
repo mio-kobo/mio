@@ -1,12 +1,13 @@
 yobu "kiso/aot/arm64";
-yobu "kiso/aot/macho";
 yobu "kiso/aot/lower/types";
+yobu "kiso/aot/macho";
 yobu "kiso/string";
 
-// Maps use ordinary exact-bitmap managed Struct objects, so the existing
-// non-moving collector, LOS and remembered-set protocol remain authoritative.
-// Descriptor: one reference field (head). Entry: next, key, nullable value.
-// Lookup is linear; replacing a key updates its entry without retaining history.
+// Map 复用现有的 exact-bitmap Struct (100) 与 Storage (102) 托管对象，
+// 以保持非移动 GC、LOS 与 remembered-set 协议不变。
+// Map 描述符 (56 字节, kind 100)：[40] buckets (Storage 102 或 0)，[48] entry_count。
+// 桶表 (32 + 8*n 字节, kind 102)：[8] n (2 的幂，最小 8)，[24] has_refs=1，[32+8*i] 桶头指针。
+// Entry (72 字节, kind 100)：[40] next，[48] key，[56] value，[64] 56-bit hash（bitmap 不扫描）。
 waza emit_map_header(code: arm64.Assembler, count: int64, bitmap: int64) -> unit {
     emit(code, arm64.movz_x(9, 1, 0));
     emit(code, arm64.str_x(9, 12, 0));
@@ -19,122 +20,297 @@ waza emit_map_header(code: arm64.Assembler, count: int64, bitmap: int64) -> unit
     emit(code, arm64.str_x(9, 12, 32));
 }
 
+// 初始化 x12 中新分配的 Storage (102) 桶表并清零全部桶头槽位。
+// bucket_count_reg 不得为 x9 或 x10；会覆盖 x9、x10。
+waza emit_map_init_table(code: arm64.Assembler, prefix: string, bucket_count_reg: int64) -> unit {
+    kaku zero_loop = string.concat(prefix, "_zero");
+    kaku zero_done = string.concat(prefix, "_zero_done");
+    // kind=3, width=8 (2048), reference=1 (65536) -> 67587
+    move_bits(code, 9, uint32(0), uint32(67587));
+    emit(code, arm64.str_x(9, 12, 0));
+    emit(code, arm64.str_x(bucket_count_reg, 12, 8));
+    emit(code, arm64.movz_x(9, 1, 0));
+    emit(code, arm64.str_x(9, 12, 16));
+    emit(code, arm64.str_x(9, 12, 24));
+    emit(code, arm64.add_imm_x(9, 12, 32, iie));
+    emit(code, arm64.movz_x(10, 0, 0));
+    arm64.assembler_label(code, zero_loop);
+    emit(code, arm64.cmp_x(10, bucket_count_reg));
+    arm64.assembler_b_cond(code, 2, zero_done);
+    emit(code, arm64.str_x(31, 9, 0));
+    emit(code, arm64.add_imm_x(9, 9, 8, iie));
+    emit(code, arm64.add_imm_x(10, 10, 1, iie));
+    arm64.assembler_b(code, zero_loop);
+    arm64.assembler_label(code, zero_done);
+}
+
+// 计算 [x19, key_offset] 处键的 56-bit 哈希值存入 x9 并备份到 [x31, 8]。
+// 会覆盖 x9..x14。
+waza emit_map_hash(code: arm64.Assembler, analysis: types.TypeAnalysis, key: int64,
+    key_offset: int64, kind: int64, prefix: string) -> unit {
+        emit(code, arm64.ldr_x(9, 19, key_offset));
+        moshi (kind == types.type_string_id) {
+            kaku hash_byte = string.concat(prefix, "_hbyte");
+            kaku hash_finish = string.concat(prefix, "_hfin");
+            // FNV-1a 初始偏置：0xcbf29ce484222325
+            move_bits(code, 12, uint32(3421674724), uint32(2216829733));
+            arm64.assembler_cbz_x(code, 9, hash_finish);
+            emit_string_view(code);
+            // FNV-1a 质数：0x00000100000001b3
+            move_bits(code, 11, uint32(256), uint32(435));
+            arm64.assembler_label(code, hash_byte);
+            arm64.assembler_cbz_x(code, 10, hash_finish);
+            emit(code, arm64.ldrb_w(14, 13, 0));
+            emit(code, arm64.eor_x(12, 12, 14));
+            emit(code, arm64.mul_x(12, 12, 11));
+            emit(code, arm64.add_imm_x(13, 13, 1, iie));
+            emit(code, arm64.sub_imm_x(10, 10, 1, iie));
+            arm64.assembler_b(code, hash_byte);
+            arm64.assembler_label(code, hash_finish);
+            emit(code, arm64.lsr_x(10, 12, 29));
+            emit(code, arm64.eor_x(9, 12, 10));
+            emit(code, arm64.lsr_x(9, 9, 8));
+        }
+        sore {
+            emit_unbox_register(code, analysis, key, 9);
+            // 整数/布尔乘法哈希常数：0x9e3779b97f4a7c15
+            move_bits(code, 10, uint32(2654435769), uint32(2135587861));
+            emit(code, arm64.mul_x(9, 9, 10));
+            emit(code, arm64.lsr_x(10, 9, 29));
+            emit(code, arm64.eor_x(9, 9, 10));
+            emit(code, arm64.lsr_x(9, 9, 8));
+        }
+        emit(code, arm64.str_x(9, 31, 8));
+    }
+
 waza emit_map(code: arm64.Assembler, patches: []macho.AddressPatch,
     analysis: types.TypeAnalysis, function_id: int64, entries: []int64, opcode: int64) -> bool {
-    moshi (opcode == 41) {
-        kaku shadow = emit_shadow_push(code, patches, analysis, function_id, entries);
-        moshi (shadow < 0) { kaesu iie; }
-        move_bits(code, 0, uint32(0), uint32(48));
-        move_bits(code, 1, uint32(0), uint32(100));
-        arm64.assembler_bl(code, "runtime_alloc");
-        emit_shadow_pop(code, shadow);
-        arm64.assembler_cbz_x(code, 0, "runtime_oom");
-        move_x(code, 12, 0);
-        emit_map_header(code, 1, 1);
-        emit(code, arm64.str_x(31, 12, 40));
-        push_register(code, 12);
-        kaesu hai;
-    }
-    kaku count = 2;
-    moshi (opcode == 43) {
-        count = 3;
-    }
-    kaku first = len(entries) - count;
-    moshi (first < 0) {
-        kaesu iie;
-    }
-    kaku key = entries[first + 1];
-    kaku kind = types.type_kind(analysis, key);
-    moshi (kind != types.type_integer && kind != types.type_bool && kind != types.type_string_id) { kaesu iie; }
-    kaku prefix = block_label("map_", len(code.words));
-    kaku loop = string.concat(prefix, "_loop");
-    kaku missing = string.concat(prefix, "_missing");
-    kaku found = string.concat(prefix, "_found");
-    kaku done = string.concat(prefix, "_done");
-    // x22 is the Mio call-depth counter, not a disposable cursor register.
-    // Preserve it while searching; runtime allocation helpers preserve x22,
-    // and descriptor/entry operands remain in the exact Shadow Frame.
-    emit(code, arm64.sub_imm_x(31, 31, 16, iie));
-    emit(code, arm64.str_x(22, 31, 0));
-    emit(code, arm64.ldr_x(9, 19, first * 8));
-    arm64.assembler_cbz_x(code, 9, "runtime_error");
-    emit(code, arm64.ldr_x(22, 9, 40));
-    arm64.assembler_label(code, loop);
-    arm64.assembler_cbz_x(code, 22, missing);
-    emit(code, arm64.ldr_x(9, 22, 48));
-    emit(code, arm64.ldr_x(10, 19, (first + 1) * 8));
-    moshi (kind == types.type_string_id) {
-        emit_string_equal(code, 11);
-        arm64.assembler_cbnz_x(code, 9, found);
-    }
-    sore {
-        emit_unbox_register(code, analysis, key, 9);
-        emit_unbox_register(code, analysis, key, 10);
-        emit(code, arm64.cmp_x(9, 10));
-        arm64.assembler_b_cond(code, 0, found);
-    }
-    emit(code, arm64.ldr_x(22, 22, 40));
-    arm64.assembler_b(code, loop);
-    arm64.assembler_label(code, found);
-    moshi (opcode == 42) {
-        emit(code, arm64.ldr_x(9, 22, 56));
-        emit(code, arm64.sub_imm_x(20, 20, 16, iie));
-        push_register(code, 9);
-    }
-    sore {
-        emit(code, arm64.ldr_x(9, 19, (first + 2) * 8));
-        moshi (old_mark_proto_enabled(code)) {
-            kaku scalar = string.concat(prefix, "_scalar_value");
-            emit(code, arm64.ldr_x(13, 22, 32));
-            emit(code, arm64.lsr_x(13, 13, 2));
-            move_bits(code, 14, uint32(0), uint32(1));
-            emit(code, arm64.and_x(13, 13, 14));
-            arm64.assembler_cbz_x(code, 13, scalar);
-            emit_old_typed_prewrite(code, 22, 56);
-            arm64.assembler_label(code, scalar);
+        moshi (opcode == 41) {
+            kaku shadow = emit_shadow_push(code, patches, analysis, function_id, entries);
+            moshi (shadow < 0) { kaesu iie; }
+            move_bits(code, 0, uint32(0), uint32(56));
+            move_bits(code, 1, uint32(0), uint32(100));
+            arm64.assembler_bl(code, "runtime_alloc");
+            emit_shadow_pop(code, shadow);
+            arm64.assembler_cbz_x(code, 0, "runtime_oom");
+            move_x(code, 12, 0);
+            emit_map_header(code, 2, 1);
+            emit(code, arm64.str_x(31, 12, 40));
+            emit(code, arm64.str_x(31, 12, 48));
+            push_register(code, 12);
+            kaesu hai;
         }
-        emit_old_release_store(code, 9, 22, 56);
-        emit_gen_remember(code, 22);
-        emit(code, arm64.sub_imm_x(20, 20, 24, iie));
-    }
-    arm64.assembler_b(code, done);
-    arm64.assembler_label(code, missing);
-    moshi (opcode == 42) {
-        emit(code, arm64.sub_imm_x(20, 20, 16, iie));
-        emit(code, arm64.movz_x(9, 0, 0));
-        push_register(code, 9);
-    }
-    sore {
-        kaku value = entries[first + 2];
-        moshi (!root_node_ok(analysis, value)) {
+        kaku count = 2;
+        moshi (opcode == 43) {
+            count = 3;
+        }
+        kaku first = len(entries) - count;
+        moshi (first < 0) {
             kaesu iie;
         }
-        kaku bitmap = 1;
-        moshi (types.type_is_heap_reference(analysis, key)) { bitmap = bitmap + 2; }
-        moshi (types.type_is_heap_reference(analysis, value)) { bitmap = bitmap + 4; }
-        kaku shadow = emit_shadow_push(code, patches, analysis, function_id, entries);
-        moshi (shadow < 0) { kaesu iie; }
-        move_bits(code, 0, uint32(0), uint32(64));
-        move_bits(code, 1, uint32(0), uint32(100));
-        arm64.assembler_bl(code, "runtime_alloc");
-        emit_shadow_pop(code, shadow);
-        arm64.assembler_cbz_x(code, 0, "runtime_oom");
-        move_x(code, 12, 0);
-        emit_map_header(code, 3, bitmap);
+        kaku key = entries[first + 1];
+        kaku kind = types.type_kind(analysis, key);
+        moshi (kind != types.type_integer && kind != types.type_bool && kind != types.type_string_id) { kaesu iie; }
+        kaku prefix = block_label("map_", len(code.words));
+        kaku loop = string.concat(prefix, "_loop");
+        kaku next = string.concat(prefix, "_next");
+        kaku missing = string.concat(prefix, "_missing");
+        kaku found = string.concat(prefix, "_found");
+        kaku done = string.concat(prefix, "_done");
+        // x22 是 Mio 调用深度计数器，搜索/扩容期间压栈保存于 [sp, #0]，[sp, #8] 暂存 56-bit hash。
+        emit(code, arm64.sub_imm_x(31, 31, 16, iie));
+        emit(code, arm64.str_x(22, 31, 0));
+        emit_map_hash(code, analysis, key, (first + 1) * 8, kind, prefix);
         emit(code, arm64.ldr_x(10, 19, first * 8));
-        emit(code, arm64.ldr_x(9, 10, 40));
-        emit(code, arm64.str_x(9, 12, 40));
-        emit(code, arm64.ldr_x(9, 19, (first + 1) * 8));
-        emit(code, arm64.str_x(9, 12, 48));
-        emit(code, arm64.ldr_x(9, 19, (first + 2) * 8));
-        emit(code, arm64.str_x(9, 12, 56));
-        emit_old_typed_prewrite(code, 10, 40);
-        emit_old_release_store(code, 12, 10, 40);
-        emit_gen_remember(code, 10);
-        emit(code, arm64.sub_imm_x(20, 20, 24, iie));
+        arm64.assembler_cbz_x(code, 10, "runtime_error");
+        emit(code, arm64.ldr_x(11, 10, 40));
+        arm64.assembler_cbz_x(code, 11, missing);
+        emit(code, arm64.ldr_x(12, 11, 8));
+        emit(code, arm64.sub_imm_x(12, 12, 1, iie));
+        emit(code, arm64.and_x(12, 9, 12));
+        emit(code, arm64.lsl_x(12, 12, 3));
+        emit(code, arm64.add_x(11, 11, 12));
+        emit(code, arm64.ldr_x(22, 11, 32));
+        arm64.assembler_label(code, loop);
+        arm64.assembler_cbz_x(code, 22, missing);
+        emit(code, arm64.ldr_x(9, 22, 64));
+        emit(code, arm64.ldr_x(10, 31, 8));
+        emit(code, arm64.cmp_x(9, 10));
+        arm64.assembler_b_cond(code, 1, next);
+        emit(code, arm64.ldr_x(9, 22, 48));
+        emit(code, arm64.ldr_x(10, 19, (first + 1) * 8));
+        moshi (kind == types.type_string_id) {
+            emit(code, arm64.cmp_x(9, 10));
+            arm64.assembler_b_cond(code, 0, found);
+            arm64.assembler_cbz_x(code, 9, next);
+            arm64.assembler_cbz_x(code, 10, next);
+            emit_string_equal(code, 11);
+            arm64.assembler_cbnz_x(code, 9, found);
+        }
+        sore {
+            emit_unbox_register(code, analysis, key, 9);
+            emit_unbox_register(code, analysis, key, 10);
+            emit(code, arm64.cmp_x(9, 10));
+            arm64.assembler_b_cond(code, 0, found);
+        }
+        arm64.assembler_label(code, next);
+        emit(code, arm64.ldr_x(22, 22, 40));
+        arm64.assembler_b(code, loop);
+        arm64.assembler_label(code, found);
+        moshi (opcode == 42) {
+            emit(code, arm64.ldr_x(9, 22, 56));
+            emit(code, arm64.sub_imm_x(20, 20, 16, iie));
+            push_register(code, 9);
+        }
+        sore {
+            emit(code, arm64.ldr_x(9, 19, (first + 2) * 8));
+            moshi (old_mark_proto_enabled(code)) {
+                kaku scalar = string.concat(prefix, "_scalar_value");
+                emit(code, arm64.ldr_x(13, 22, 32));
+                emit(code, arm64.lsr_x(13, 13, 2));
+                move_bits(code, 14, uint32(0), uint32(1));
+                emit(code, arm64.and_x(13, 13, 14));
+                arm64.assembler_cbz_x(code, 13, scalar);
+                emit_old_typed_prewrite(code, 22, 56);
+                arm64.assembler_label(code, scalar);
+            }
+            emit_old_release_store(code, 9, 22, 56);
+            emit_gen_remember(code, 22);
+            emit(code, arm64.sub_imm_x(20, 20, 24, iie));
+        }
+        arm64.assembler_b(code, done);
+        arm64.assembler_label(code, missing);
+        moshi (opcode == 42) {
+            emit(code, arm64.sub_imm_x(20, 20, 16, iie));
+            emit(code, arm64.movz_x(9, 0, 0));
+            push_register(code, 9);
+        }
+        sore {
+            kaku value = entries[first + 2];
+            moshi (!root_node_ok(analysis, value)) {
+                kaesu iie;
+            }
+            kaku bitmap = 1;
+            moshi (types.type_is_heap_reference(analysis, key)) { bitmap = bitmap + 2; }
+            moshi (types.type_is_heap_reference(analysis, value)) { bitmap = bitmap + 4; }
+            kaku have_table = string.concat(prefix, "_have_table");
+            kaku table_ready = string.concat(prefix, "_table_ready");
+            kaku rehash_bucket = string.concat(prefix, "_rehash_b");
+            kaku rehash_entry = string.concat(prefix, "_rehash_e");
+            kaku rehash_next = string.concat(prefix, "_rehash_n");
+            kaku rehash_done = string.concat(prefix, "_rehash_d");
+
+            emit(code, arm64.ldr_x(10, 19, first * 8));
+            emit(code, arm64.ldr_x(11, 10, 40));
+            arm64.assembler_cbnz_x(code, 11, have_table);
+
+            // 首次插入：分配 8 槽位 Storage (102) 桶表（32 + 8*8 = 96 字节）。
+            kaku shadow_init = emit_shadow_push(code, patches, analysis, function_id, entries);
+            moshi (shadow_init < 0) { kaesu iie; }
+            move_bits(code, 0, uint32(0), uint32(96));
+            move_bits(code, 1, uint32(0), uint32(102));
+            arm64.assembler_bl(code, "runtime_alloc");
+            emit_shadow_pop(code, shadow_init);
+            arm64.assembler_cbz_x(code, 0, "runtime_oom");
+            move_x(code, 12, 0);
+            emit(code, arm64.movz_x(13, 8, 0));
+            emit_map_init_table(code, string.concat(prefix, "_init"), 13);
+            emit(code, arm64.ldr_x(10, 19, first * 8));
+            emit_old_typed_prewrite(code, 10, 40);
+            emit_old_release_store(code, 12, 10, 40);
+            emit_gen_remember(code, 10);
+            arm64.assembler_b(code, table_ready);
+
+            arm64.assembler_label(code, have_table);
+            emit(code, arm64.ldr_x(12, 10, 48));
+            emit(code, arm64.ldr_x(13, 11, 8));
+            emit(code, arm64.cmp_x(12, 13));
+            arm64.assembler_b_cond(code, 3, table_ready);
+
+            // 负载因子 >= 1.0：桶表翻倍扩容并按已存 hash 重新挂链，无需重算键哈希。
+            kaku shadow_grow = emit_shadow_push(code, patches, analysis, function_id, entries);
+            moshi (shadow_grow < 0) { kaesu iie; }
+            emit(code, arm64.lsl_x(0, 13, 4));
+            emit(code, arm64.add_imm_x(0, 0, 32, iie));
+            move_bits(code, 1, uint32(0), uint32(102));
+            arm64.assembler_bl(code, "runtime_alloc");
+            emit_shadow_pop(code, shadow_grow);
+            arm64.assembler_cbz_x(code, 0, "runtime_oom");
+            move_x(code, 12, 0);
+            emit(code, arm64.ldr_x(10, 19, first * 8));
+            emit(code, arm64.ldr_x(11, 10, 40));
+            emit(code, arm64.ldr_x(13, 11, 8));
+            emit(code, arm64.lsl_x(14, 13, 1));
+            emit_map_init_table(code, string.concat(prefix, "_grow"), 14);
+            emit(code, arm64.lsl_x(14, 13, 1));
+            emit(code, arm64.sub_imm_x(15, 14, 1, iie));
+            emit(code, arm64.movz_x(16, 0, 0));
+            arm64.assembler_label(code, rehash_bucket);
+            emit(code, arm64.cmp_x(16, 13));
+            arm64.assembler_b_cond(code, 2, rehash_done);
+            emit(code, arm64.lsl_x(9, 16, 3));
+            emit(code, arm64.add_x(9, 11, 9));
+            emit(code, arm64.ldr_x(17, 9, 32));
+            arm64.assembler_label(code, rehash_entry);
+            arm64.assembler_cbz_x(code, 17, rehash_next);
+            emit(code, arm64.ldr_x(22, 17, 40));
+            emit(code, arm64.ldr_x(9, 17, 64));
+            emit(code, arm64.and_x(9, 9, 15));
+            emit(code, arm64.lsl_x(9, 9, 3));
+            emit(code, arm64.add_x(9, 12, 9));
+            emit(code, arm64.add_imm_x(9, 9, 32, iie));
+            emit(code, arm64.ldr_x(10, 9, 0));
+            emit_old_typed_prewrite(code, 17, 40);
+            emit_old_release_store(code, 10, 17, 40);
+            emit_gen_remember(code, 17);
+            emit(code, arm64.str_x(17, 9, 0));
+            move_x(code, 17, 22);
+            arm64.assembler_b(code, rehash_entry);
+            arm64.assembler_label(code, rehash_next);
+            emit(code, arm64.add_imm_x(16, 16, 1, iie));
+            arm64.assembler_b(code, rehash_bucket);
+            arm64.assembler_label(code, rehash_done);
+            emit(code, arm64.ldr_x(10, 19, first * 8));
+            emit_old_typed_prewrite(code, 10, 40);
+            emit_old_release_store(code, 12, 10, 40);
+            emit_gen_remember(code, 10);
+
+            arm64.assembler_label(code, table_ready);
+            kaku shadow = emit_shadow_push(code, patches, analysis, function_id, entries);
+            moshi (shadow < 0) { kaesu iie; }
+            move_bits(code, 0, uint32(0), uint32(72));
+            move_bits(code, 1, uint32(0), uint32(100));
+            arm64.assembler_bl(code, "runtime_alloc");
+            emit_shadow_pop(code, shadow);
+            arm64.assembler_cbz_x(code, 0, "runtime_oom");
+            move_x(code, 12, 0);
+            emit_map_header(code, 4, bitmap);
+            emit(code, arm64.ldr_x(10, 19, first * 8));
+            emit(code, arm64.ldr_x(11, 10, 40));
+            emit(code, arm64.ldr_x(13, 11, 8));
+            emit(code, arm64.sub_imm_x(13, 13, 1, iie));
+            emit(code, arm64.ldr_x(9, 31, 8));
+            emit(code, arm64.str_x(9, 12, 64));
+            emit(code, arm64.and_x(9, 9, 13));
+            emit(code, arm64.lsl_x(9, 9, 3));
+            emit(code, arm64.add_x(13, 11, 9));
+            emit(code, arm64.add_imm_x(13, 13, 32, iie));
+            emit(code, arm64.ldr_x(9, 13, 0));
+            emit(code, arm64.str_x(9, 12, 40));
+            emit(code, arm64.ldr_x(9, 19, (first + 1) * 8));
+            emit(code, arm64.str_x(9, 12, 48));
+            emit(code, arm64.ldr_x(9, 19, (first + 2) * 8));
+            emit(code, arm64.str_x(9, 12, 56));
+            emit_old_typed_prewrite(code, 13, 0);
+            emit_old_release_store(code, 12, 13, 0);
+            emit_gen_remember(code, 11);
+            emit(code, arm64.ldr_x(9, 10, 48));
+            emit(code, arm64.add_imm_x(9, 9, 1, iie));
+            emit(code, arm64.str_x(9, 10, 48));
+            emit(code, arm64.sub_imm_x(20, 20, 24, iie));
+        }
+        arm64.assembler_label(code, done);
+        emit(code, arm64.ldr_x(22, 31, 0));
+        emit(code, arm64.add_imm_x(31, 31, 16, iie));
+        kaesu hai;
     }
-    arm64.assembler_label(code, done);
-    emit(code, arm64.ldr_x(22, 31, 0));
-    emit(code, arm64.add_imm_x(31, 31, 16, iie));
-    kaesu hai;
-}
