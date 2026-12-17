@@ -164,18 +164,23 @@ waza emit_map(code: arm64.Assembler, patches: []macho.AddressPatch,
         }
         sore {
             emit(code, arm64.ldr_x(9, 19, (first + 2) * 8));
-            moshi (old_mark_proto_enabled(code)) {
-                kaku scalar = string.concat(prefix, "_scalar_value");
-                emit(code, arm64.ldr_x(13, 22, 32));
-                emit(code, arm64.lsr_x(13, 13, 2));
-                move_bits(code, 14, uint32(0), uint32(1));
-                emit(code, arm64.and_x(13, 13, 14));
-                arm64.assembler_cbz_x(code, 13, scalar);
-                emit_old_typed_prewrite(code, 22, 56);
-                arm64.assembler_label(code, scalar);
+            // 编译期已知 value 为标量时，跳过运行期 bitmap 读取、old_mark_proto、stlr 与 emit_gen_remember。
+            moshi (types.type_is_heap_reference(analysis, entries[first + 2])) {
+                moshi (old_mark_proto_enabled(code)) {
+                    kaku scalar = string.concat(prefix, "_scalar_value");
+                    emit(code, arm64.ldr_x(13, 22, 32));
+                    emit(code, arm64.lsr_x(13, 13, 2));
+                    move_bits(code, 14, uint32(0), uint32(1));
+                    emit(code, arm64.and_x(13, 13, 14));
+                    arm64.assembler_cbz_x(code, 13, scalar);
+                    emit_old_typed_prewrite(code, 22, 56);
+                    arm64.assembler_label(code, scalar);
+                }
+                emit_old_release_store(code, 9, 22, 56);
+                emit_gen_remember(code, 22);
+            } sore {
+                emit(code, arm64.str_x(9, 22, 56));
             }
-            emit_old_release_store(code, 9, 22, 56);
-            emit_gen_remember(code, 22);
             emit(code, arm64.sub_imm_x(20, 20, 24, iie));
         }
         arm64.assembler_b(code, done);
