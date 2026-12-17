@@ -1,0 +1,52 @@
+yobu "kiso/convert";
+yobu "kiso/fs";
+yobu "kiso/os";
+yobu "kiso/path";
+yobu "kiso/string";
+yobu "kiso/testing";
+yobu "selfhost/shio";
+
+waza test_shio_rebuild_matches_full_image() -> unit {
+    kaku dir = path.join(temporary_root(), string.concat("mio-shio-test-", convert.format_int(os.pid())));
+    moshi (fs.create_dir(dir).error != mu) { testing.fail("Shio test directory"); kaesu; }
+    kaku source = path.join(dir, "main.mio");
+    kaku helper = path.join(dir, "helper.mio");
+    kaku cache = string.concat(dir, "-cache/recursive/shio");
+    kaku context = shio_build_context(".", dir, "bunko", "darwin-arm64", "test-compiler", iie);
+    fs.write_all(source, string.to_bytes("chant(value());"));
+    fs.write_all(helper, string.to_bytes("waza value() -> int64 { kaesu 1; }"));
+    kaku full = build_signed_source(".", dir, "bunko");
+    kaku cold = build_shio_with_identity(".", dir, "bunko", "darwin-arm64", 1, cache, "test-compiler", iie, iie);
+    kaku warm = build_shio_with_identity(".", dir, "bunko", "darwin-arm64", 1, cache, "test-compiler", iie, hai);
+    testing.expect(full.error == "" && cold.error == "" && warm.error == "", "all builds succeeded");
+    testing.expect(shio.digest(full.bytes) == shio.digest(cold.bytes) &&
+        shio.digest(full.bytes) == shio.digest(warm.bytes), "incremental image is byte-identical");
+    kaku bucket = shio.cache_bucket(cache, context);
+    kaku ledger_path = path.join(bucket, ".shio_log");
+    testing.expect(bucket != "" && fs.is_file(path.join(bucket, "frontend.mochi")) &&
+        fs.is_file(path.join(bucket, "native")) && fs.is_file(path.join(bucket, "interfaces.mioi")), "central cache artifacts");
+    kaku local_files = fs.read_dir(dir);
+    testing.expect(local_files.error == mu && len(local_files.entries) == 2, "build leaves the source directory clean");
+    kaku other = shio_build_context(".", dir, "bunko", "linux-amd64", "test-compiler", iie);
+    testing.expect(shio.cache_bucket(cache, other) != bucket, "target-specific cache buckets");
+    other = shio_build_context(".", dir, "bunko", "darwin-arm64", "other-compiler", iie);
+    testing.expect(shio.cache_bucket(cache, other) != bucket, "compiler-specific cache buckets");
+    other = shio_build_context(".", helper, "bunko", "darwin-arm64", "test-compiler", iie);
+    testing.expect(shio.cache_bucket(cache, other) != bucket, "entry-specific cache buckets");
+    kaku first = shio.read_ledger(ledger_path);
+    fs.write_all(helper, string.to_bytes("waza value() -> int64 { kaesu 2; }"));
+    kaku changed = build_shio_with_identity(".", dir, "bunko", "darwin-arm64", 1, cache, "test-compiler", iie, iie);
+    kaku rebuilt = build_signed_source(".", dir, "bunko");
+    kaku second = shio.read_ledger(ledger_path);
+    os.remove(source); os.remove(helper);
+    testing.expect(shio.clean_cache(cache) && shio.clean_cache(cache), "cache cleanup is idempotent");
+    kaku remaining = fs.read_dir(cache);
+    testing.expect(remaining.error == mu && len(remaining.entries) == 0, "clean removes the build buckets");
+    os.remove_dir(cache); os.remove_dir(path.dir(cache)); os.remove_dir(path.dir(path.dir(cache)));
+    os.remove_dir(dir);
+    moshi (first == mu) { testing.fail("missing first ledger"); kaesu; }
+    moshi (second == mu) { testing.fail("missing second ledger"); kaesu; }
+    testing.expect(shio.can_early_cutoff(first.entries[0], second.entries[0].interface_hash), "body edit preserved the interface");
+    testing.expect(changed.error == "" && rebuilt.error == "" && shio.digest(changed.bytes) == shio.digest(rebuilt.bytes), "edited image matches full rebuild");
+    testing.expect(shio.digest(changed.bytes) != shio.digest(warm.bytes), "body edit invalidated the artifact");
+}

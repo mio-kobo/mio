@@ -1,0 +1,678 @@
+yobu "kiso/aot/wasm";
+
+// Emits WASM runtime helpers for chant formatting (int, uint, float32/64, bool,
+// nil, string) and string operations (ptr, len, eq, concat, to_bytes, from_utf8).
+
+waza emit_shadow_push_local(b: []uint8, ctx: WasmCtx, local_idx: int64) -> unit {
+    wasm.op_global_get(b, ctx.g_shadow_sp);
+    wasm.op_i32_const(b, MEM_MARK_BASE);
+    wasm.op_i32_ge_u(b);
+    emit_collection_guard(b, ctx, LIT_OOM_OFF, 19);
+    wasm.op_global_get(b, ctx.g_shadow_sp);
+    wasm.op_local_get(b, local_idx);
+    wasm.op_i64_store(b, 0);
+    wasm.op_global_get(b, ctx.g_shadow_sp);
+    wasm.op_i32_const(b, 8);
+    wasm.op_i32_add(b);
+    wasm.op_global_set(b, ctx.g_shadow_sp);
+}
+
+waza emit_shadow_pop(b: []uint8, ctx: WasmCtx, count: int64) -> unit {
+    wasm.op_global_get(b, ctx.g_shadow_sp);
+    wasm.op_i32_const(b, count * 8);
+    wasm.op_i32_sub(b);
+    wasm.op_global_set(b, ctx.g_shadow_sp);
+}
+
+// rt_str_ptr(s: i64) -> ptr: i32
+// For static string (s & 1 == 1): id = s >> 1; return MEM_CONST_BASE + i32[MEM_CONST_BASE + id*8]
+// For heap string (OBJ_STRING): return ptr + 16
+waza emit_rt_str_ptr(ctx: WasmCtx) -> unit {
+    kaku b: []uint8 = [];
+    emit_collection_nil(b, ctx, 0);
+    wasm.op_local_get(b, 0);
+    wasm.op_i64_const(b, 1);
+    wasm.op_i64_and(b);
+    wasm.op_i32_wrap_i64(b);
+    wasm.op_if(b, wasm.VAL_I32);
+        wasm.op_i32_const(b, MEM_CONST_BASE);
+        wasm.op_local_get(b, 0);
+        wasm.op_i64_const(b, 1);
+        wasm.op_i64_shr_u(b);
+        wasm.op_i32_wrap_i64(b);
+        wasm.op_i32_const(b, 3);
+        wasm.op_i32_shl(b);
+        wasm.op_i32_const(b, MEM_CONST_BASE);
+        wasm.op_i32_add(b);
+        wasm.op_i32_load(b, 0);
+        wasm.op_i32_add(b);
+    wasm.op_else(b);
+        wasm.op_local_get(b, 0);
+        wasm.op_i32_wrap_i64(b);
+        wasm.op_i32_const(b, 16);
+        wasm.op_i32_add(b);
+    wasm.op_end(b);
+    wasm.set_func_body(ctx.mod, ctx.fn_str_ptr, 0, 0, 0, b);
+}
+
+// rt_str_len(s: i64) -> len: i32
+waza emit_rt_str_len(ctx: WasmCtx) -> unit {
+    kaku b: []uint8 = [];
+    emit_collection_nil(b, ctx, 0);
+    wasm.op_local_get(b, 0);
+    wasm.op_i64_const(b, 1);
+    wasm.op_i64_and(b);
+    wasm.op_i32_wrap_i64(b);
+    wasm.op_if(b, wasm.VAL_I32);
+        wasm.op_local_get(b, 0);
+        wasm.op_i64_const(b, 1);
+        wasm.op_i64_shr_u(b);
+        wasm.op_i32_wrap_i64(b);
+        wasm.op_i32_const(b, 3);
+        wasm.op_i32_shl(b);
+        wasm.op_i32_const(b, MEM_CONST_BASE);
+        wasm.op_i32_add(b);
+        wasm.op_i32_load(b, 4);
+    wasm.op_else(b);
+        wasm.op_local_get(b, 0);
+        wasm.op_i32_wrap_i64(b);
+        wasm.op_i32_load(b, 12); // aux = byte_len
+    wasm.op_end(b);
+    wasm.set_func_body(ctx.mod, ctx.fn_str_len, 0, 0, 0, b);
+}
+
+// rt_str_eq(a: i64, b: i64) -> i64 (0 or 1)
+waza emit_rt_str_eq(ctx: WasmCtx) -> unit {
+    // params: 0=a(i64), 1=b(i64)
+    // locals i32: 2=la, 3=lb, 4=pa, 5=pb, 6=i
+    kaku b: []uint8 = [];
+    wasm.op_local_get(b, 0);
+    wasm.op_local_get(b, 1);
+    wasm.op_i64_eq(b);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_i64_const(b, 1);
+        wasm.op_return(b);
+    wasm.op_end(b);
+    // nil check
+    wasm.op_local_get(b, 0);
+    wasm.op_i64_eqz(b);
+    wasm.op_local_get(b, 1);
+    wasm.op_i64_eqz(b);
+    wasm.op_i32_or(b);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_i64_const(b, 0);
+        wasm.op_return(b);
+    wasm.op_end(b);
+
+    wasm.op_local_get(b, 0);
+    wasm.op_call(b, ctx.fn_str_len);
+    wasm.op_local_set(b, 2);
+    wasm.op_local_get(b, 1);
+    wasm.op_call(b, ctx.fn_str_len);
+    wasm.op_local_set(b, 3);
+    wasm.op_local_get(b, 2);
+    wasm.op_local_get(b, 3);
+    wasm.op_i32_ne(b);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_i64_const(b, 0);
+        wasm.op_return(b);
+    wasm.op_end(b);
+
+    wasm.op_local_get(b, 0);
+    wasm.op_call(b, ctx.fn_str_ptr);
+    wasm.op_local_set(b, 4);
+    wasm.op_local_get(b, 1);
+    wasm.op_call(b, ctx.fn_str_ptr);
+    wasm.op_local_set(b, 5);
+    wasm.op_i32_const(b, 0);
+    wasm.op_local_set(b, 6);
+
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 6);
+        wasm.op_local_get(b, 2);
+        wasm.op_i32_ge_u(b);
+        wasm.op_br_if(b, 1);
+        wasm.op_local_get(b, 4);
+        wasm.op_local_get(b, 6);
+        wasm.op_i32_add(b);
+        wasm.op_i32_load8_u(b, 0);
+        wasm.op_local_get(b, 5);
+        wasm.op_local_get(b, 6);
+        wasm.op_i32_add(b);
+        wasm.op_i32_load8_u(b, 0);
+        wasm.op_i32_ne(b);
+        wasm.op_if(b, wasm.BLOCK_VOID);
+            wasm.op_i64_const(b, 0);
+            wasm.op_return(b);
+        wasm.op_end(b);
+        wasm.op_local_get(b, 6);
+        wasm.op_i32_const(b, 1);
+        wasm.op_i32_add(b);
+        wasm.op_local_set(b, 6);
+        wasm.op_br(b, 0);
+    wasm.op_end(b);
+    wasm.op_end(b);
+
+    wasm.op_i64_const(b, 1);
+    wasm.set_func_body(ctx.mod, ctx.fn_str_eq, 5, 0, 0, b);
+}
+
+// rt_str_concat(a: i64, b: i64) -> i64 (heap OBJ_STRING)
+waza emit_rt_str_concat(ctx: WasmCtx) -> unit {
+    // params: 0=a(i64), 1=b(i64)
+    // locals i32: 2=la, 3=lb, 4=pa, 5=pb, 6=dst, 7=i
+    kaku b: []uint8 = [];
+    wasm.op_local_get(b, 0);
+    wasm.op_call(b, ctx.fn_str_len);
+    wasm.op_local_set(b, 2);
+    wasm.op_local_get(b, 1);
+    wasm.op_call(b, ctx.fn_str_len);
+    wasm.op_local_set(b, 3);
+
+    emit_shadow_push_local(b, ctx, 0);
+    emit_shadow_push_local(b, ctx, 1);
+    wasm.op_i32_const(b, OBJ_STRING);
+    wasm.op_local_get(b, 2);
+    wasm.op_local_get(b, 3);
+    wasm.op_i32_add(b);
+    wasm.op_local_get(b, 2);
+    wasm.op_local_get(b, 3);
+    wasm.op_i32_add(b);
+    wasm.op_call(b, ctx.fn_alloc);
+    wasm.op_local_set(b, 6);
+    emit_shadow_pop(b, ctx, 2);
+
+    wasm.op_local_get(b, 0);
+    wasm.op_call(b, ctx.fn_str_ptr);
+    wasm.op_local_set(b, 4);
+    wasm.op_local_get(b, 1);
+    wasm.op_call(b, ctx.fn_str_ptr);
+    wasm.op_local_set(b, 5);
+
+    // copy a
+    wasm.op_i32_const(b, 0);
+    wasm.op_local_set(b, 7);
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 7);
+        wasm.op_local_get(b, 2);
+        wasm.op_i32_ge_u(b);
+        wasm.op_br_if(b, 1);
+        wasm.op_local_get(b, 6);
+        wasm.op_local_get(b, 7);
+        wasm.op_i32_add(b);
+        wasm.op_local_get(b, 4);
+        wasm.op_local_get(b, 7);
+        wasm.op_i32_add(b);
+        wasm.op_i32_load8_u(b, 0);
+        wasm.op_i32_store8(b, 16);
+        wasm.op_local_get(b, 7);
+        wasm.op_i32_const(b, 1);
+        wasm.op_i32_add(b);
+        wasm.op_local_set(b, 7);
+        wasm.op_br(b, 0);
+    wasm.op_end(b);
+    wasm.op_end(b);
+
+    // copy b
+    wasm.op_i32_const(b, 0);
+    wasm.op_local_set(b, 7);
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 7);
+        wasm.op_local_get(b, 3);
+        wasm.op_i32_ge_u(b);
+        wasm.op_br_if(b, 1);
+        wasm.op_local_get(b, 6);
+        wasm.op_local_get(b, 2);
+        wasm.op_i32_add(b);
+        wasm.op_local_get(b, 7);
+        wasm.op_i32_add(b);
+        wasm.op_local_get(b, 5);
+        wasm.op_local_get(b, 7);
+        wasm.op_i32_add(b);
+        wasm.op_i32_load8_u(b, 0);
+        wasm.op_i32_store8(b, 16);
+        wasm.op_local_get(b, 7);
+        wasm.op_i32_const(b, 1);
+        wasm.op_i32_add(b);
+        wasm.op_local_set(b, 7);
+        wasm.op_br(b, 0);
+    wasm.op_end(b);
+    wasm.op_end(b);
+
+    wasm.op_local_get(b, 6);
+    wasm.op_i64_extend_i32_u(b);
+    wasm.set_func_body(ctx.mod, ctx.fn_str_concat, 6, 0, 0, b);
+}
+
+// rt_str_to_bytes(s: i64) -> arr: i64 ([]uint8, flags = elem_width=1 -> 2)
+waza emit_rt_str_to_bytes(ctx: WasmCtx) -> unit {
+    // param 0: s(i64)
+    // locals i32: 1=slen, 2=sptr, 3=arr_ptr, 4=buf_ptr, 5=i
+    kaku b: []uint8 = [];
+    wasm.op_local_get(b, 0);
+    wasm.op_call(b, ctx.fn_str_len);
+    wasm.op_local_set(b, 1);
+
+    emit_shadow_push_local(b, ctx, 0);
+    // rt_arr_new(len=slen, cap=slen, flags=2 [width=1, not ref, unsigned])
+    wasm.op_local_get(b, 1);
+    wasm.op_local_get(b, 1);
+    wasm.op_i32_const(b, 2);
+    wasm.op_call(b, ctx.fn_arr_new);
+    wasm.op_i32_wrap_i64(b);
+    wasm.op_local_set(b, 3);
+    emit_shadow_pop(b, ctx, 1);
+
+    wasm.op_local_get(b, 0);
+    wasm.op_call(b, ctx.fn_str_ptr);
+    wasm.op_local_set(b, 2);
+    wasm.op_local_get(b, 3);
+    wasm.op_i32_load(b, 24);
+    wasm.op_local_set(b, 4);
+
+    wasm.op_i32_const(b, 0);
+    wasm.op_local_set(b, 5);
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 5);
+        wasm.op_local_get(b, 1);
+        wasm.op_i32_ge_u(b);
+        wasm.op_br_if(b, 1);
+        wasm.op_local_get(b, 4);
+        wasm.op_local_get(b, 5);
+        wasm.op_i32_add(b);
+        wasm.op_local_get(b, 2);
+        wasm.op_local_get(b, 5);
+        wasm.op_i32_add(b);
+        wasm.op_i32_load8_u(b, 0);
+        wasm.op_i32_store8(b, 16);
+        wasm.op_local_get(b, 5);
+        wasm.op_i32_const(b, 1);
+        wasm.op_i32_add(b);
+        wasm.op_local_set(b, 5);
+        wasm.op_br(b, 0);
+    wasm.op_end(b);
+    wasm.op_end(b);
+
+    wasm.op_local_get(b, 3);
+    wasm.op_i64_extend_i32_u(b);
+    wasm.set_func_body(ctx.mod, ctx.fn_str_to_bytes, 5, 0, 0, b);
+}
+
+// rt_bytes_to_str(arr: i64) -> s: i64 (OBJ_STRING or 0/nil if invalid UTF-8)
+waza emit_rt_bytes_to_str(ctx: WasmCtx) -> unit {
+    // param 0: arr(i64)
+    // locals i32: 1=alen, 2=buf, 3=i, 4=b0, 5=b1, 6=b2, 7=b3, 8=dst
+    kaku b: []uint8 = [];
+    wasm.op_local_get(b, 0);
+    wasm.op_i64_eqz(b);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_i32_const(b, LIT_NIL_OFF);
+        wasm.op_i32_const(b, 19);
+        wasm.op_call(b, ctx.fn_trap);
+    wasm.op_end(b);
+
+    wasm.op_local_get(b, 0);
+    wasm.op_i32_wrap_i64(b);
+    wasm.op_i32_load(b, 16);
+    wasm.op_local_set(b, 1); // alen
+    wasm.op_local_get(b, 0);
+    wasm.op_i32_wrap_i64(b);
+    wasm.op_i32_load(b, 24);
+    wasm.op_local_set(b, 2); // buf
+
+    // RFC 3629 UTF-8 validation
+    wasm.op_i32_const(b, 0);
+    wasm.op_local_set(b, 3);
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 3);
+        wasm.op_local_get(b, 1);
+        wasm.op_i32_ge_u(b);
+        wasm.op_br_if(b, 1);
+        wasm.op_local_get(b, 2);
+        wasm.op_local_get(b, 3);
+        wasm.op_i32_add(b);
+        wasm.op_i32_load8_u(b, 16);
+        wasm.op_local_set(b, 4); // b0
+
+        // ASCII < 0x80
+        wasm.op_local_get(b, 4);
+        wasm.op_i32_const(b, 128);
+        wasm.op_i32_lt_u(b);
+        wasm.op_if(b, wasm.BLOCK_VOID);
+            wasm.op_local_get(b, 3);
+            wasm.op_i32_const(b, 1);
+            wasm.op_i32_add(b);
+            wasm.op_local_set(b, 3);
+            wasm.op_br(b, 1);
+        wasm.op_end(b);
+
+        // 2-byte: 0xC2..0xDF
+        wasm.op_local_get(b, 4);
+        wasm.op_i32_const(b, 194);
+        wasm.op_i32_ge_u(b);
+        wasm.op_local_get(b, 4);
+        wasm.op_i32_const(b, 223);
+        wasm.op_i32_le_u(b);
+        wasm.op_i32_and(b);
+        wasm.op_if(b, wasm.BLOCK_VOID);
+            wasm.op_local_get(b, 3);
+            wasm.op_i32_const(b, 1);
+            wasm.op_i32_add(b);
+            wasm.op_local_get(b, 1);
+            wasm.op_i32_ge_u(b);
+            wasm.op_if(b, wasm.BLOCK_VOID); wasm.op_i64_const(b, 0); wasm.op_return(b); wasm.op_end(b);
+            wasm.op_local_get(b, 2);
+            wasm.op_local_get(b, 3);
+            wasm.op_i32_add(b);
+            wasm.op_i32_load8_u(b, 17);
+            wasm.op_i32_const(b, 192);
+            wasm.op_i32_and(b);
+            wasm.op_i32_const(b, 128);
+            wasm.op_i32_ne(b);
+            wasm.op_if(b, wasm.BLOCK_VOID); wasm.op_i64_const(b, 0); wasm.op_return(b); wasm.op_end(b);
+            wasm.op_local_get(b, 3);
+            wasm.op_i32_const(b, 2);
+            wasm.op_i32_add(b);
+            wasm.op_local_set(b, 3);
+            wasm.op_br(b, 1);
+        wasm.op_end(b);
+
+        // 3-byte: 0xE0..0xEF
+        wasm.op_local_get(b, 4);
+        wasm.op_i32_const(b, 224);
+        wasm.op_i32_ge_u(b);
+        wasm.op_local_get(b, 4);
+        wasm.op_i32_const(b, 239);
+        wasm.op_i32_le_u(b);
+        wasm.op_i32_and(b);
+        wasm.op_if(b, wasm.BLOCK_VOID);
+            wasm.op_local_get(b, 3);
+            wasm.op_i32_const(b, 2);
+            wasm.op_i32_add(b);
+            wasm.op_local_get(b, 1);
+            wasm.op_i32_ge_u(b);
+            wasm.op_if(b, wasm.BLOCK_VOID); wasm.op_i64_const(b, 0); wasm.op_return(b); wasm.op_end(b);
+            wasm.op_local_get(b, 2);
+            wasm.op_local_get(b, 3);
+            wasm.op_i32_add(b);
+            wasm.op_i32_load8_u(b, 17);
+            wasm.op_local_set(b, 5);
+            wasm.op_local_get(b, 2);
+            wasm.op_local_get(b, 3);
+            wasm.op_i32_add(b);
+            wasm.op_i32_load8_u(b, 18);
+            wasm.op_local_set(b, 6);
+            // check continuation bytes
+            wasm.op_local_get(b, 5); wasm.op_i32_const(b, 192); wasm.op_i32_and(b); wasm.op_i32_const(b, 128); wasm.op_i32_ne(b);
+            wasm.op_local_get(b, 6); wasm.op_i32_const(b, 192); wasm.op_i32_and(b); wasm.op_i32_const(b, 128); wasm.op_i32_ne(b);
+            wasm.op_i32_or(b);
+            // overlong E0 with b1 < 0xA0, or surrogate ED with b1 >= 0xA0
+            wasm.op_local_get(b, 4); wasm.op_i32_const(b, 224); wasm.op_i32_eq(b);
+            wasm.op_local_get(b, 5); wasm.op_i32_const(b, 160); wasm.op_i32_lt_u(b);
+            wasm.op_i32_and(b);
+            wasm.op_i32_or(b);
+            wasm.op_local_get(b, 4); wasm.op_i32_const(b, 237); wasm.op_i32_eq(b);
+            wasm.op_local_get(b, 5); wasm.op_i32_const(b, 160); wasm.op_i32_ge_u(b);
+            wasm.op_i32_and(b);
+            wasm.op_i32_or(b);
+            wasm.op_if(b, wasm.BLOCK_VOID); wasm.op_i64_const(b, 0); wasm.op_return(b); wasm.op_end(b);
+            wasm.op_local_get(b, 3);
+            wasm.op_i32_const(b, 3);
+            wasm.op_i32_add(b);
+            wasm.op_local_set(b, 3);
+            wasm.op_br(b, 1);
+        wasm.op_end(b);
+
+        // 4-byte: 0xF0..0xF4
+        wasm.op_local_get(b, 4);
+        wasm.op_i32_const(b, 240);
+        wasm.op_i32_ge_u(b);
+        wasm.op_local_get(b, 4);
+        wasm.op_i32_const(b, 244);
+        wasm.op_i32_le_u(b);
+        wasm.op_i32_and(b);
+        wasm.op_if(b, wasm.BLOCK_VOID);
+            wasm.op_local_get(b, 3);
+            wasm.op_i32_const(b, 3);
+            wasm.op_i32_add(b);
+            wasm.op_local_get(b, 1);
+            wasm.op_i32_ge_u(b);
+            wasm.op_if(b, wasm.BLOCK_VOID); wasm.op_i64_const(b, 0); wasm.op_return(b); wasm.op_end(b);
+            wasm.op_local_get(b, 2); wasm.op_local_get(b, 3); wasm.op_i32_add(b); wasm.op_i32_load8_u(b, 17); wasm.op_local_set(b, 5);
+            wasm.op_local_get(b, 2); wasm.op_local_get(b, 3); wasm.op_i32_add(b); wasm.op_i32_load8_u(b, 18); wasm.op_local_set(b, 6);
+            wasm.op_local_get(b, 2); wasm.op_local_get(b, 3); wasm.op_i32_add(b); wasm.op_i32_load8_u(b, 19); wasm.op_local_set(b, 7);
+            wasm.op_local_get(b, 5); wasm.op_i32_const(b, 192); wasm.op_i32_and(b); wasm.op_i32_const(b, 128); wasm.op_i32_ne(b);
+            wasm.op_local_get(b, 6); wasm.op_i32_const(b, 192); wasm.op_i32_and(b); wasm.op_i32_const(b, 128); wasm.op_i32_ne(b);
+            wasm.op_i32_or(b);
+            wasm.op_local_get(b, 7); wasm.op_i32_const(b, 192); wasm.op_i32_and(b); wasm.op_i32_const(b, 128); wasm.op_i32_ne(b);
+            wasm.op_i32_or(b);
+            // F0 with b1 < 0x90, or F4 with b1 >= 0x90
+            wasm.op_local_get(b, 4); wasm.op_i32_const(b, 240); wasm.op_i32_eq(b);
+            wasm.op_local_get(b, 5); wasm.op_i32_const(b, 144); wasm.op_i32_lt_u(b);
+            wasm.op_i32_and(b);
+            wasm.op_i32_or(b);
+            wasm.op_local_get(b, 4); wasm.op_i32_const(b, 244); wasm.op_i32_eq(b);
+            wasm.op_local_get(b, 5); wasm.op_i32_const(b, 144); wasm.op_i32_ge_u(b);
+            wasm.op_i32_and(b);
+            wasm.op_i32_or(b);
+            wasm.op_if(b, wasm.BLOCK_VOID); wasm.op_i64_const(b, 0); wasm.op_return(b); wasm.op_end(b);
+            wasm.op_local_get(b, 3);
+            wasm.op_i32_const(b, 4);
+            wasm.op_i32_add(b);
+            wasm.op_local_set(b, 3);
+            wasm.op_br(b, 1);
+        wasm.op_end(b);
+
+        // Invalid leading byte
+        wasm.op_i64_const(b, 0);
+        wasm.op_return(b);
+    wasm.op_end(b);
+    wasm.op_end(b);
+
+    // Valid UTF-8: allocate OBJ_STRING and copy bytes
+    emit_shadow_push_local(b, ctx, 0);
+    wasm.op_i32_const(b, OBJ_STRING);
+    wasm.op_local_get(b, 1);
+    wasm.op_local_get(b, 1);
+    wasm.op_call(b, ctx.fn_alloc);
+    wasm.op_local_set(b, 8);
+    emit_shadow_pop(b, ctx, 1);
+
+    wasm.op_i32_const(b, 0);
+    wasm.op_local_set(b, 3);
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 3);
+        wasm.op_local_get(b, 1);
+        wasm.op_i32_ge_u(b);
+        wasm.op_br_if(b, 1);
+        wasm.op_local_get(b, 8);
+        wasm.op_local_get(b, 3);
+        wasm.op_i32_add(b);
+        wasm.op_local_get(b, 2);
+        wasm.op_local_get(b, 3);
+        wasm.op_i32_add(b);
+        wasm.op_i32_load8_u(b, 16);
+        wasm.op_i32_store8(b, 16);
+        wasm.op_local_get(b, 3);
+        wasm.op_i32_const(b, 1);
+        wasm.op_i32_add(b);
+        wasm.op_local_set(b, 3);
+        wasm.op_br(b, 0);
+    wasm.op_end(b);
+    wasm.op_end(b);
+
+    wasm.op_local_get(b, 8);
+    wasm.op_i64_extend_i32_u(b);
+    wasm.set_func_body(ctx.mod, ctx.fn_bytes_to_str, 8, 0, 0, b);
+}
+
+// --- chant() formatters ---
+
+// rt_chant_int(val: i64) -> void (signed decimal + '\n')
+waza emit_rt_chant_int(ctx: WasmCtx) -> unit {
+    // param 0: val(i64)
+    // locals i32: 1=pos, 2=neg; locals i64: 3=u
+    kaku b: []uint8 = [];
+    wasm.op_i32_const(b, MEM_FMT_BUF + 63);
+    wasm.op_local_set(b, 1);
+    // store trailing '\n'
+    wasm.op_local_get(b, 1);
+    wasm.op_i32_const(b, 10);
+    wasm.op_i32_store8(b, 0);
+
+    wasm.op_local_get(b, 0);
+    wasm.op_i64_const(b, 0);
+    wasm.op_i64_lt_s(b);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_i32_const(b, 1);
+        wasm.op_local_set(b, 2);
+        wasm.op_i64_const(b, 0);
+        wasm.op_local_get(b, 0);
+        wasm.op_i64_sub(b);
+        wasm.op_local_set(b, 3); // works even for INT64_MIN under unsigned div_u!
+    wasm.op_else(b);
+        wasm.op_i32_const(b, 0);
+        wasm.op_local_set(b, 2);
+        wasm.op_local_get(b, 0);
+        wasm.op_local_set(b, 3);
+    wasm.op_end(b);
+
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 1);
+        wasm.op_i32_const(b, 1);
+        wasm.op_i32_sub(b);
+        wasm.op_local_tee(b, 1);
+        wasm.op_local_get(b, 3);
+        wasm.op_i64_const(b, 10);
+        wasm.op_i64_rem_u(b);
+        wasm.op_i32_wrap_i64(b);
+        wasm.op_i32_const(b, 48);
+        wasm.op_i32_add(b);
+        wasm.op_i32_store8(b, 0);
+        wasm.op_local_get(b, 3);
+        wasm.op_i64_const(b, 10);
+        wasm.op_i64_div_u(b);
+        wasm.op_local_tee(b, 3);
+        wasm.op_i64_eqz(b);
+        wasm.op_br_if(b, 1);
+        wasm.op_br(b, 0);
+    wasm.op_end(b);
+    wasm.op_end(b);
+
+    wasm.op_local_get(b, 2);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 1);
+        wasm.op_i32_const(b, 1);
+        wasm.op_i32_sub(b);
+        wasm.op_local_tee(b, 1);
+        wasm.op_i32_const(b, 45); // '-'
+        wasm.op_i32_store8(b, 0);
+    wasm.op_end(b);
+
+    wasm.op_i32_const(b, 1); // stdout
+    wasm.op_local_get(b, 1);
+    wasm.op_i32_const(b, MEM_FMT_BUF + 64);
+    wasm.op_local_get(b, 1);
+    wasm.op_i32_sub(b);
+    wasm.op_call(b, ctx.fn_write_fd);
+    wasm.set_func_body(ctx.mod, ctx.fn_chant_int, 2, 1, 0, b);
+}
+
+// rt_chant_uint(val: i64) -> void (unsigned decimal + '\n')
+waza emit_rt_chant_uint(ctx: WasmCtx) -> unit {
+    // param 0: val(i64); locals i32: 1=pos; locals i64: 2=u
+    kaku b: []uint8 = [];
+    wasm.op_i32_const(b, MEM_FMT_BUF + 63);
+    wasm.op_local_set(b, 1);
+    wasm.op_local_get(b, 1);
+    wasm.op_i32_const(b, 10);
+    wasm.op_i32_store8(b, 0);
+    wasm.op_local_get(b, 0);
+    wasm.op_local_set(b, 2);
+
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 1);
+        wasm.op_i32_const(b, 1);
+        wasm.op_i32_sub(b);
+        wasm.op_local_tee(b, 1);
+        wasm.op_local_get(b, 2);
+        wasm.op_i64_const(b, 10);
+        wasm.op_i64_rem_u(b);
+        wasm.op_i32_wrap_i64(b);
+        wasm.op_i32_const(b, 48);
+        wasm.op_i32_add(b);
+        wasm.op_i32_store8(b, 0);
+        wasm.op_local_get(b, 2);
+        wasm.op_i64_const(b, 10);
+        wasm.op_i64_div_u(b);
+        wasm.op_local_tee(b, 2);
+        wasm.op_i64_eqz(b);
+        wasm.op_br_if(b, 1);
+        wasm.op_br(b, 0);
+    wasm.op_end(b);
+    wasm.op_end(b);
+
+    wasm.op_i32_const(b, 1);
+    wasm.op_local_get(b, 1);
+    wasm.op_i32_const(b, MEM_FMT_BUF + 64);
+    wasm.op_local_get(b, 1);
+    wasm.op_i32_sub(b);
+    wasm.op_call(b, ctx.fn_write_fd);
+    wasm.set_func_body(ctx.mod, ctx.fn_chant_uint, 1, 1, 0, b);
+}
+
+// rt_chant_bool(val: i64) -> void ("hai\n" or "iie\n")
+waza emit_rt_chant_bool(ctx: WasmCtx) -> unit {
+    kaku b: []uint8 = [];
+    wasm.op_i32_const(b, 1);
+    wasm.op_local_get(b, 0);
+    wasm.op_i64_eqz(b);
+    wasm.op_if(b, wasm.VAL_I32);
+        wasm.op_i32_const(b, LIT_IIE_OFF);
+    wasm.op_else(b);
+        wasm.op_i32_const(b, LIT_HAI_OFF);
+    wasm.op_end(b);
+    wasm.op_i32_const(b, 4);
+    wasm.op_call(b, ctx.fn_write_fd);
+    wasm.set_func_body(ctx.mod, ctx.fn_chant_bool, 0, 0, 0, b);
+}
+
+// rt_chant_nil() -> void ("mu\n")
+waza emit_rt_chant_nil(ctx: WasmCtx) -> unit {
+    kaku b: []uint8 = [];
+    wasm.op_i32_const(b, 1);
+    wasm.op_i32_const(b, LIT_MU_OFF);
+    wasm.op_i32_const(b, 3);
+    wasm.op_call(b, ctx.fn_write_fd);
+    wasm.set_func_body(ctx.mod, ctx.fn_chant_nil, 0, 0, 0, b);
+}
+
+// rt_chant_string(s: i64) -> void
+waza emit_rt_chant_string(ctx: WasmCtx) -> unit {
+    kaku b: []uint8 = [];
+    wasm.op_local_get(b, 0);
+    wasm.op_i64_eqz(b);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_call(b, ctx.fn_chant_nil);
+        wasm.op_return(b);
+    wasm.op_end(b);
+    wasm.op_i32_const(b, 1);
+    wasm.op_local_get(b, 0);
+    wasm.op_call(b, ctx.fn_str_ptr);
+    wasm.op_local_get(b, 0);
+    wasm.op_call(b, ctx.fn_str_len);
+    wasm.op_call(b, ctx.fn_write_fd);
+    wasm.op_i32_const(b, 1);
+    wasm.op_i32_const(b, LIT_NL_OFF);
+    wasm.op_i32_const(b, 1);
+    wasm.op_call(b, ctx.fn_write_fd);
+    wasm.set_func_body(ctx.mod, ctx.fn_chant_string, 0, 0, 0, b);
+}
