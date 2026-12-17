@@ -28,7 +28,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import examples_native
@@ -57,6 +59,8 @@ LINUX_PROFILES = {
 EXPECTED_HOST = {"linux-amd64": ("Linux", ("x86_64", "amd64")), "linux-arm64": ("Linux", ("aarch64", "arm64")), "darwin-amd64": ("Darwin", ("x86_64", "amd64")), "windows-arm64": ("Windows", ("arm64", "aarch64")), "darwin-arm64": ("Darwin", ("arm64", "aarch64")),
                  "windows-amd64": ("Windows", ("amd64", "x86_64"))}
 EXE = {"windows-amd64": ".exe", "windows-arm64": ".exe"}
+# macos-15 单 job 内部并行度：编译与独立 verify suite 共用，避免把 runner 打满。
+CI_INNER_WORKERS = 3
 
 
 def is_windows(target):
@@ -74,6 +78,17 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def parallel_map(fn, items, workers=CI_INNER_WORKERS):
+    """按输入顺序收集结果；单任务不建线程池。"""
+    items = list(items)
+    if not items:
+        return []
+    if len(items) == 1 or workers <= 1:
+        return [fn(item) for item in items]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(fn, items))
+
+
 class Report:
     def __init__(self, target, output, require_seed=False):
         self.target, self.output = target, Path(output).resolve()
@@ -81,6 +96,7 @@ class Report:
         self.logs = self.output / "logs"
         self.logs.mkdir(exist_ok=True)
         self.checks, self.hashes = [], {}
+        self._lock = threading.Lock()
         self.run_examples = False
         self.exec_prefix = []
         self.require_seed = require_seed
@@ -105,12 +121,17 @@ class Report:
     def check(self, name, status, engine, reason="", required=True, **extra):
         item = dict(name=name, status=status, engine=engine, required=required, reason=reason)
         item.update(extra)
-        self.checks.append(item)
-        print("%-15s %-34s %-10s %s" % (status, name, engine, reason), flush=True)
-        self.save()
+        with self._lock:
+            self.checks.append(item)
+            print("%-15s %-34s %-10s %s" % (status, name, engine, reason), flush=True)
+            self._write()
         return status == "PASS"
 
     def save(self):
+        with self._lock:
+            self._write()
+
+    def _write(self):
         failed = [c["name"] for c in self.checks if c["required"] and c["status"] != "PASS"]
         status = "FAIL" if failed else "PASS"
         if self.require_seed and self.data["seed"]["status"] != "PASS":
@@ -1039,29 +1060,38 @@ def darwin_thread_programs(report, cli, work):
     expected = {**module.PROGRAMS, **darwin_cases}
     Path(work).mkdir(parents=True, exist_ok=True)
     failures, passed = [], []
+    jobs = []
     for name in names:
         for label, extra in (("normal", ()), ("gc-stress", ("--gc-stress",))):
             if label == "gc-stress" and name not in stress:
                 continue
-            image = Path(work) / ("%s-%s" % (name, label))
-            ok, reason, _ = cli_build(report, "darwin-thread-programs-build-%s-%s" % (name, label), cli, str(ROOT / "tests/threads" / (name + ".mio")), "darwin-arm64", image, extra=extra)
-            if not ok:
-                failures.append("%s/%s: build failed: %s" % (name, label, brief(reason, 160)))
-                continue
-            repeats = 3 if label == "normal" else 1
-            if name == "creation_limit":
-                repeats = 5   # every run is recorded: a timing-dependent failure shows as a rate instead of the first failure
-            bad = []
-            for repeat in range(repeats):
-                code, out, err, seconds = run_sampled(report, "darwin-thread-programs-run-%s-%s-%d" % (name, label, repeat), [image], timeout=180, sample_after=20)
-                if code != 0 or out.encode() != expected[name]:
-                    bad.append("run %d: exit %s after %.1fs stdout %r stderr %s" % (repeat, code, seconds or 0, out[:80], brief(err, 80)))
-                    if name != "creation_limit":
-                        break
-            if bad:
-                failures.append("%s/%s: %d of %d runs failed (%s)" % (name, label, len(bad), repeats, "; ".join(bad)[:400]))
-            else:
-                passed.append("%s/%s" % (name, label))
+            jobs.append((name, label, extra, Path(work) / ("%s-%s" % (name, label))))
+
+    def build_one(job):
+        name, label, extra, image = job
+        ok, reason, _ = cli_build(report, "darwin-thread-programs-build-%s-%s" % (name, label), cli,
+                                  str(ROOT / "tests/threads" / (name + ".mio")), "darwin-arm64", image, extra=extra)
+        return name, label, image, ok, reason
+
+    # 38 次 mio build 互不依赖，编译阶段可并行；运行阶段串行以免 creation_limit 等时序用例误报。
+    for name, label, image, ok, reason in parallel_map(build_one, jobs):
+        if not ok:
+            failures.append("%s/%s: build failed: %s" % (name, label, brief(reason, 160)))
+            continue
+        repeats = 3 if label == "normal" else 1
+        if name == "creation_limit":
+            repeats = 5   # every run is recorded: a timing-dependent failure shows as a rate instead of the first failure
+        bad = []
+        for repeat in range(repeats):
+            code, out, err, seconds = run_sampled(report, "darwin-thread-programs-run-%s-%s-%d" % (name, label, repeat), [image], timeout=180, sample_after=20)
+            if code != 0 or out.encode() != expected[name]:
+                bad.append("run %d: exit %s after %.1fs stdout %r stderr %s" % (repeat, code, seconds or 0, out[:80], brief(err, 80)))
+                if name != "creation_limit":
+                    break
+        if bad:
+            failures.append("%s/%s: %d of %d runs failed (%s)" % (name, label, len(bad), repeats, "; ".join(bad)[:400]))
+        else:
+            passed.append("%s/%s" % (name, label))
     report.check("darwin-thread-programs", "FAIL" if failures else "PASS", "native", "; ".join(failures)[:900], passed=passed)
 
 
@@ -1767,11 +1797,40 @@ def formatter_checks(report, cli, work):
                  required=False, seconds=round(seconds, 1))
 
 
-def flight_recorder_check(report, cli, suite=""):
+DARWIN_FLIGHT_RECORDER_SUITES = (
+    "core", "priority", "publication", "writer", "seal", "handoff", "gc", "threads", "header", "geometry",
+    "reader", "records", "classes", "class-bounds", "producer", "class-checks", "checks", "inspect",
+    "inspect-v2", "listing-v2", "build", "options", "",
+)
+
+
+def flight_recorder_check(report, cli, suite="", work=None):
+    name, code, out, err, seconds = _flight_recorder_run(report, cli, suite, work)
+    report.check(name, "PASS" if code == 0 else "FAIL", "native", brief(err or out), seconds=round(seconds, 1))
+
+
+def _flight_recorder_run(report, cli, suite="", work=None):
     name = "flight-recorder-" + suite if suite else "darwin-flight-recorder"
     script = ROOT / "tests/runtime-flight-recorder" / suite / "verify.py"
-    code, out, err, seconds = run(report, name, [sys.executable, script, "--mio", cli], timeout=180 if suite else 420)
-    report.check(name, "PASS" if code == 0 else "FAIL", "native", brief(err or out), seconds=round(seconds, 1))
+    outdir = Path(work) if work else None
+    extra_env = None
+    if outdir is not None:
+        outdir.mkdir(parents=True, exist_ok=True)
+        extra_env = {"TMPDIR": str(outdir), "TMP": str(outdir), "TEMP": str(outdir)}
+    code, out, err, seconds = run(report, name, [sys.executable, script, "--mio", cli],
+                                  timeout=180 if suite else 420, env=extra_env)
+    return name, code, out, err, seconds
+
+
+def run_flight_recorder_suites(report, cli, work, suites):
+    """并行跑独立 verify suite；按 suites 原顺序写入 report.json。"""
+    base = Path(work) / "flight-recorder"
+
+    def one(suite):
+        return _flight_recorder_run(report, cli, suite, base / (suite or "e2e"))
+
+    for name, code, out, err, seconds in parallel_map(one, suites):
+        report.check(name, "PASS" if code == 0 else "FAIL", "native", brief(err or out), seconds=round(seconds, 1))
 
 
 def build_linux_cli(report, refvm, work, target, smoke_only):
@@ -2074,7 +2133,11 @@ def check_original_cross_build(report, target, work, stage_a_arg, expected):
 
 def skipped_darwin_thread_stress(report):
     reason = "opt-in with --run-thread-stress for local runs and scheduled Full CI"
-    for name in ("darwin-thread-phases-baseline", "darwin-thread-phases", "darwin-thread-start-repeat",
+    for name in ("observed-cli-build", "observed-self-build",
+                 "darwin-worker-baseline", "darwin-thread-probe", "darwin-thread-epochs",
+                 "darwin-thread-lockstress", "darwin-thread-alloc-wait", "darwin-thread-repro",
+                 "darwin-thread-bench",
+                 "darwin-thread-phases-baseline", "darwin-thread-phases", "darwin-thread-start-repeat",
                  "darwin-pthread-burst", "darwin-thread-observe"):
         report.check(name, "NOT_RUN", "native", reason, required=False)
 
@@ -2115,21 +2178,19 @@ def follower(args, target):
             check_original_cross_build(report, target, work, args.original_stage_a, args.original_sha256)
         smoke(report, cli, target, work)
         if target == "darwin-arm64":
-            for suite in ("core", "priority", "publication", "writer", "seal", "handoff", "gc", "threads", "header", "geometry", "reader", "records", "classes", "class-bounds", "producer", "class-checks", "checks", "inspect", "inspect-v2", "listing-v2", "build", "options"):
-                flight_recorder_check(report, cli, suite)
-            flight_recorder_check(report, cli)
-            darwin_profile(report, cli, work)
-            darwin_worker_baseline(report, cli, work / "worker-baseline")
+            run_flight_recorder_suites(report, cli, work, DARWIN_FLIGHT_RECORDER_SUITES)
             darwin_thread_core(report, cli, work / "thread-core")
-            darwin_thread_probe(report, cli, work / "thread-probe")
             darwin_thread_programs(report, cli, work / "thread-programs")
-            darwin_thread_epochs(report, cli, work / "thread-epochs")
-            darwin_thread_lockstress(report, cli, work / "thread-lockstress")
-            darwin_thread_alloc_wait(report, cli, work / "thread-alloc-wait")
             darwin_thread_faults(report, cli, work / "thread-faults")
-            darwin_thread_repro(report, cli, work / "thread-repro")
-            darwin_thread_bench(report, cli, work / "thread-bench")
             if args.run_thread_stress:
+                darwin_profile(report, cli, work)
+                darwin_worker_baseline(report, cli, work / "worker-baseline")
+                darwin_thread_probe(report, cli, work / "thread-probe")
+                darwin_thread_epochs(report, cli, work / "thread-epochs")
+                darwin_thread_lockstress(report, cli, work / "thread-lockstress")
+                darwin_thread_alloc_wait(report, cli, work / "thread-alloc-wait")
+                darwin_thread_repro(report, cli, work / "thread-repro")
+                darwin_thread_bench(report, cli, work / "thread-bench")
                 darwin_thread_phases(report, cli, work / "thread-phases")
                 darwin_thread_observe(report, cli, work / "thread-observe")
             else:
