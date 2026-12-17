@@ -39,7 +39,7 @@ from verify_pe import verify_winsock
 
 sys.path.insert(0, str(ROOT / "scripts/distribution"))
 from seed_evidence import NATIVE_V21, seed_identity
-from prepare import EMPTY
+from prepare import CORE_ACCESSORS, FULL_ACCESSORS, RESOURCE_API, RESOURCE_DATA, embed_bunko
 
 NATIVE_V21_SHA256 = seed_identity(NATIVE_V21).sha256
 
@@ -243,13 +243,37 @@ def cli_build(report, label, cli, entry, target, output, extra=(), cwd=ROOT, env
     return ok, reason, seconds
 
 
+def full_source(report, work):
+    """Give native CI a disposable Full tree while keeping local builds Core."""
+    if "distribution_input" in report.data:
+        return ROOT
+    if not hasattr(report, "full_source"):
+        source = Path(tempfile.mkdtemp(prefix="full-source-", dir=work))
+        shutil.copytree(ROOT / "selfhost", source / "selfhost",
+                        ignore=shutil.ignore_patterns(RESOURCE_DATA.name))
+        shutil.copytree(ROOT / "bunko", source / "bunko")
+        embed_bunko(source)
+        report.full_source = source
+    return report.full_source
+
+
+def copy_core_selfhost(source):
+    shutil.copytree(ROOT / "selfhost", source / "selfhost",
+                    ignore=shutil.ignore_patterns(RESOURCE_DATA.name))
+    api = source / RESOURCE_API
+    text = api.read_text(encoding="utf-8")
+    if FULL_ACCESSORS in text:
+        api.write_bytes(text.replace(FULL_ACCESSORS, CORE_ACCESSORS).encode("utf-8"))
+
+
 def cli_chain(report, first, target, work, engine="native", checks=False, validate_image=None):
     """first builds selfhost/cli -> B, B -> C, C -> D for `target`; requires B == C == D. Returns the path of B."""
     suffix = EXE.get(target, "")
+    source = full_source(report, work)
     paths = {"A": Path(first)}
     for previous, name in (("A", "B"), ("B", "C"), ("C", "D")):
         output = work / ("mio-%s%s" % (name, suffix))
-        ok, reason, seconds = cli_build(report, "cli-" + name, paths[previous], "selfhost/cli", target, output)
+        ok, reason, seconds = cli_build(report, "cli-" + name, paths[previous], "selfhost/cli", target, output, cwd=source)
         if not report.check("cli-stage-" + name, "PASS" if ok else "FAIL", engine,
                             "" if ok else "%s could not build stage %s: %s" % (previous, name, reason),
                             seconds=round(seconds, 1), built_by=previous, detail=reason if ok else ""):
@@ -321,13 +345,12 @@ def cli_checks(report, cli, target, work):
 
 
 def core_chain(report, full_cli, target, work, checks=False):
-    """Build the Core variant from an empty embedded table with the verified Full compiler.
+    """Build the Core variant with the external Bunko facade with the verified Full compiler.
     The source copy is disposable; Core must remain byte-identical across its own stages."""
     source = work / "core-source"
     if source.exists():
         shutil.rmtree(source)
-    shutil.copytree(ROOT / "selfhost", source / "selfhost")
-    (source / "selfhost/resources/bunko_data.mio").write_bytes(EMPTY.encode("utf-8"))
+    copy_core_selfhost(source)
     suffix = EXE.get(target, "")
     paths = {"full": Path(full_cli)}
     for previous, name in (("full", "B"), ("B", "C"), ("C", "D")):
@@ -421,6 +444,11 @@ chant(len(tcp.ipv4(uint8(127),uint8(0),uint8(0),uint8(1),0).octets));
     shutil.copytree(ROOT / "bunko", core_root / "bunko")
     code, out, err, _ = run(report, "core-adjacent", [core_cli, "check", math_source], cwd=cwd, env={"MIO_BUNKO": None})
     report.check("core-adjacent", "PASS" if code == 0 else "FAIL", "native", "" if code == 0 else brief(err or out))
+    (core_root / "bunko").rename(core_cli.parent / "bunko")
+    code, out, err, _ = run(report, "core-executable-sibling", [core_cli, "check", math_source], cwd=cwd,
+                            env={"MIO_BUNKO": None})
+    report.check("core-executable-sibling", "PASS" if code == 0 else "FAIL", "native",
+                 "" if code == 0 else brief(err or out))
     # An invalid explicit root must beat the embedded table and valid adjacent tree.
     code, out, err, _ = run(report, "explicit-root-precedence", [full_cli, "check", math_source, "--bunko-root", cwd / "missing"],
                             cwd=cwd, env={"MIO_BUNKO": ROOT / "bunko"})
@@ -1789,14 +1817,14 @@ def build_linux_cli(report, refvm, work, target, smoke_only):
     compiler_stage = "A" if smoke_only else "B"
     # CLI: compiler B builds selfhost/cli (CLI A); then the CLI builds itself A -> B -> C -> D
     cli_a = work / ("mio-A" + suffix)
+    full = full_source(report, work)
     if target in ("linux-arm64", "windows-arm64"):
         # These AArch64 bootstrap compilers have a 1 GiB arena. Build Core
         # first so the typed native frontend handles the Full resource table.
         # Full self-build fixed points and every subsequent check still run.
         source = Path(tempfile.mkdtemp(prefix="bootstrap-core-source-", dir=work))
-        shutil.copytree(ROOT / "selfhost", source / "selfhost")
+        copy_core_selfhost(source)
         shutil.copytree(ROOT / "bunko", source / "bunko")
-        (source / "selfhost/resources/bunko_data.mio").write_bytes(EMPTY.encode("utf-8"))
         core_bootstrap = work / ("mio-bootstrap-core" + suffix)
         code, out, err, seconds = run(report, "cli-core-bootstrap", [paths[compiler_stage]],
                                       stdin=("selfhost/cli\n%s\n" % core_bootstrap).encode(), cwd=source)
@@ -1806,10 +1834,10 @@ def build_linux_cli(report, refvm, work, target, smoke_only):
             return None
         os.chmod(core_bootstrap, 0o755)
         report.hashes["cli-core-bootstrap"] = sha256(core_bootstrap)
-        ok, reason, seconds = cli_build(report, "cli-A", core_bootstrap, "selfhost/cli", target, cli_a)
+        ok, reason, seconds = cli_build(report, "cli-A", core_bootstrap, "selfhost/cli", target, cli_a, cwd=full)
         built_by = "native-core-bootstrap"
     else:
-        code, out, err, seconds = run(report, "cli-A", [paths[compiler_stage]], stdin=("selfhost/cli\n%s\n" % cli_a).encode())
+        code, out, err, seconds = run(report, "cli-A", [paths[compiler_stage]], stdin=("selfhost/cli\n%s\n" % cli_a).encode(), cwd=full)
         ok = code == 0 and out == profile["tag"] + ": ok\n" and cli_a.is_file()
         reason = "exit %s: %s" % (code, brief(err or out))
         built_by = "compiler-" + compiler_stage
@@ -1940,11 +1968,12 @@ def cross_stage_a(report, cli, work, targets=CROSS_TARGETS):
     seeds = report.output / "stage-a"
     seeds.mkdir(exist_ok=True)
     manifest = {}
+    source = full_source(report, work)
     for target in targets:
         name = "mio-%s%s" % (target, EXE.get(target, ""))
         first, second = seeds / name, work / ("again-" + name)
-        ok1, reason1, _ = cli_build(report, "cross-" + target, cli, "selfhost/cli", target, first)
-        ok2, reason2, _ = cli_build(report, "cross-again-" + target, work / "mio-C", "selfhost/cli", target, second)
+        ok1, reason1, _ = cli_build(report, "cross-" + target, cli, "selfhost/cli", target, first, cwd=source)
+        ok2, reason2, _ = cli_build(report, "cross-again-" + target, work / "mio-C", "selfhost/cli", target, second, cwd=source)
         ok = ok1 and ok2 and sha256(first) == sha256(second)
         reason = "" if ok else (reason1 if not ok1 else reason2 if not ok2 else "generations B and C cross-build different images")
         if report.check("cross-stage-a " + target, "PASS" if ok else "FAIL", "native", reason, sha256=sha256(first) if ok1 else ""):
@@ -1970,8 +1999,8 @@ def cross_stage_a(report, cli, work, targets=CROSS_TARGETS):
 
 # ---------------------------------------------------------------------------------------------------- darwin / windows
 
-def start_from_stage_a(report, target, work, stage_a_arg, expected, smoke_only):
-    """Verify a Linux cross-built Stage A CLI and run B->C->D fixed points on the target host."""
+def verify_stage_a(report, target, stage_a_arg, expected, prefix=""):
+    """Verify a downloaded cross-built CLI against its manifest and producer output."""
     stage_a = Path(stage_a_arg).resolve()
     manifest_sha = ""
     try:
@@ -1980,9 +2009,17 @@ def start_from_stage_a(report, target, work, stage_a_arg, expected, smoke_only):
         pass
     actual = sha256(stage_a) if stage_a.is_file() else ""
     ok = bool(actual) and actual == expected == manifest_sha
-    if not report.check("stage-a-sha256", "PASS" if ok else "FAIL", "host",
-                        "" if ok else "downloaded %s, job output %s, manifest %s" % (actual or "missing", expected, manifest_sha or "missing"),
-                        sha256=actual, provenance="cross-built by the native linux-amd64 CLI of this run (go-hosted root)"):
+    if report.check(prefix + "stage-a-sha256", "PASS" if ok else "FAIL", "host",
+                    "" if ok else "downloaded %s, job output %s, manifest %s" % (actual or "missing", expected, manifest_sha or "missing"),
+                    sha256=actual, provenance="cross-built by the native linux-amd64 CLI of this run (go-hosted root)"):
+        return stage_a, actual
+    return None, actual
+
+
+def start_from_stage_a(report, target, work, stage_a_arg, expected, smoke_only):
+    """Verify a Linux cross-built Stage A CLI and run B->C->D fixed points on the target host."""
+    stage_a, actual = verify_stage_a(report, target, stage_a_arg, expected)
+    if stage_a is None:
         return None, finish(report)
     report.hashes["cli-A"] = actual
     first = work / stage_a.name
@@ -2003,6 +2040,57 @@ def check_cross_equals_native(report):
                  "" if same else "the Linux cross build (A) differs from this host's native build (B)")
 
 
+def check_original_cross_build(report, target, work, stage_a_arg, expected):
+    """Keep the original-source cross/native equality check when the suite uses candidate inputs."""
+    stage_a, actual = verify_stage_a(report, target, stage_a_arg, expected, prefix="original-")
+    if stage_a is None:
+        return
+    source = resolve_git_root(ROOT)
+    if source is None or source == ROOT or "distribution_input" not in report.data:
+        report.check("original-cross-equals-native", "FAIL", "native",
+                     "a prepared distribution checkout inside the original source tree is required")
+        return
+    build_source = source
+    if not (source / RESOURCE_DATA).is_file():
+        build_source = work / "original-full-source"
+        if build_source.exists():
+            shutil.rmtree(build_source)
+        shutil.copytree(source / "selfhost", build_source / "selfhost",
+                        ignore=shutil.ignore_patterns(RESOURCE_DATA.name))
+        shutil.copytree(source / "bunko", build_source / "bunko")
+        embed_bunko(build_source)
+    original_cli = work / "mio-original-A"
+    shutil.copyfile(stage_a, original_cli)
+    original_cli.chmod(0o755)
+    output = work / "mio-original-B"
+    ok, reason, seconds = cli_build(report, "original-cli-B", original_cli, "selfhost/cli", target, output,
+                                    cwd=build_source, env={"MIO_BUNKO": build_source / "bunko"})
+    rebuilt = sha256(output) if ok else ""
+    same = actual == rebuilt
+    report.check("original-cross-equals-native", "PASS" if same else "FAIL", "native",
+                 "" if same else ("the original Linux cross build differs from the native build" if ok else reason),
+                 A=actual, B=rebuilt, seconds=round(seconds, 1))
+
+
+def skipped_darwin_thread_stress(report):
+    reason = "opt-in with --run-thread-stress for local runs and scheduled Full CI"
+    for name in ("darwin-thread-phases-baseline", "darwin-thread-phases", "darwin-thread-start-repeat",
+                 "darwin-pthread-burst", "darwin-thread-observe"):
+        report.check(name, "NOT_RUN", "native", reason, required=False)
+
+
+PACKAGE_SUITE_REASON = ("package profile preserves fixed-point and embedded Bunko evidence; "
+                        "native runtime tests are in Native / required")
+
+
+def save_package_report(report, output):
+    """Record the package checks from the shared bootstrap under the package profile."""
+    package = Report(report.target, output)
+    package.data.update(report.data, profile="package", checks=package.checks)
+    package.checks.extend(report.checks)
+    package.check("comprehensive-native-suite", "NOT_RUN", "native", PACKAGE_SUITE_REASON, required=False)
+
+
 def follower(args, target):
     report = Report(target, args.output)
     report.data["profile"] = args.profile
@@ -2020,10 +2108,11 @@ def follower(args, target):
             embedded_checks(report, cli, core, target, work)
         check_cross_equals_native(report)
         if args.profile == "package":
-            report.check("comprehensive-native-suite", "NOT_RUN", "native",
-                         "package profile preserves fixed-point and embedded Bunko evidence; native runtime tests are in Native / required",
-                         required=False)
+            report.check("comprehensive-native-suite", "NOT_RUN", "native", PACKAGE_SUITE_REASON, required=False)
             return finish(report)
+        if target == "darwin-arm64" and args.package_report:
+            save_package_report(report, args.package_report)
+            check_original_cross_build(report, target, work, args.original_stage_a, args.original_sha256)
         smoke(report, cli, target, work)
         if target == "darwin-arm64":
             for suite in ("core", "publication", "writer", "seal", "handoff", "gc", "threads", "header", "geometry", "reader", "records", "classes", "class-bounds", "producer", "class-checks", "checks", "inspect", "inspect-v2", "listing-v2", "build", "options"):
@@ -2040,8 +2129,11 @@ def follower(args, target):
             darwin_thread_faults(report, cli, work / "thread-faults")
             darwin_thread_repro(report, cli, work / "thread-repro")
             darwin_thread_bench(report, cli, work / "thread-bench")
-            darwin_thread_phases(report, cli, work / "thread-phases")
-            darwin_thread_observe(report, cli, work / "thread-observe")
+            if args.run_thread_stress:
+                darwin_thread_phases(report, cli, work / "thread-phases")
+                darwin_thread_observe(report, cli, work / "thread-observe")
+            else:
+                skipped_darwin_thread_stress(report)
             darwin_c_abi(report, cli, work / "c-abi")
             darwin_dylib(report, cli)
             if core is not None:
@@ -2108,10 +2200,11 @@ def darwin_profile(report, cli, work):
     """Self-build of the CLI by an observation build of itself: the collector/memory counters, the time and peak RSS of
     a real compiler workload on this host, and (diagnostic only) a /usr/bin/sample leaf profile mapped through the
     build's symbol map. Observation must not change behaviour, so the output must equal B."""
+    source = full_source(report, work)
     observed = work / "mio-observed"
     symbols = work / "mio-observed.symbols"
     ok, reason, seconds = cli_build(report, "observed-build", cli, "selfhost/cli", "darwin-arm64", observed,
-                                    extra=("--observe", "--emit-symbols", str(symbols)))
+                                    extra=("--observe", "--emit-symbols", str(symbols)), cwd=source)
     if not report.check("observed-cli-build", "PASS" if ok else "FAIL", "native", "" if ok else reason, seconds=round(seconds, 1)):
         return
     output = work / "mio-from-observed"
@@ -2120,8 +2213,8 @@ def darwin_profile(report, cli, work):
     started = time.monotonic()
     with open(log, "wb") as stream:
         stream.write(("$ %s\n" % " ".join(argv)).encode())
-        child = subprocess.Popen(argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 env=dict(os.environ, MIO_BUNKO=str(ROOT / "bunko")))
+        child = subprocess.Popen(argv, cwd=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 env=dict(os.environ, MIO_BUNKO=str(source / "bunko")))
         sample_text = ""
         compiler = None
         for _ in range(50):
@@ -2328,6 +2421,13 @@ def main():
         p.add_argument("--output", required=True)
         p.add_argument("--profile", choices=("full", "package") if name == "darwin" else ("full", "package", "smoke"),
                        default="full")
+        if name == "darwin":
+            p.add_argument("--run-thread-stress", action="store_true",
+                           help="include heavyweight optional Darwin thread stress checks (full profile only)")
+            p.add_argument("--package-report", type=Path,
+                           help="also record package-profile evidence from the shared bootstrap")
+            p.add_argument("--original-stage-a", help="original-source Stage A for the shared bootstrap")
+            p.add_argument("--original-sha256", help="expected SHA-256 of the original-source Stage A")
     p = sub.add_parser("summary")
     p.add_argument("--reports", required=True)
     p.add_argument("--output", required=True)
@@ -2357,6 +2457,15 @@ def main():
         return summary(args)
     if args.command == "select-reports":
         return select_reports(args)
+    if args.command == "darwin":
+        if args.run_thread_stress and args.profile != "full":
+            parser.error("--run-thread-stress requires the full profile")
+        shared = (args.package_report, args.original_stage_a, args.original_sha256)
+        if any(shared) and (not all(shared) or args.profile != "full"):
+            parser.error("the shared bootstrap requires the full profile, --package-report, "
+                         "--original-stage-a and --original-sha256")
+        if args.package_report and args.package_report.resolve() == Path(args.output).resolve():
+            parser.error("--package-report must use a distinct output directory")
     return follower(args, TARGETS[args.command])
 
 

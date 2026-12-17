@@ -24,7 +24,7 @@ koukai waza commands() -> []Entry {
         Entry {name: "help", group: group_general, description: i18n.key_cmd_help, usage: "mio help [command]", options: ["lang", "color", "theme"]},
         Entry {name: "version", group: group_general, description: i18n.key_cmd_version, usage: "mio version", options: ["lang", "color", "theme"]},
         Entry {name: "build", group: group_compilation, description: i18n.key_cmd_build, usage: "mio build <source> [options]", options: ["output", "target", "kind", "export", "emit", "shared", "soname", "linker", "symbols", "gc_stress", "observe",
-            "record", "record_memory", "link", "library_path", "library", "framework_path", "framework", "rpath", "bunko", "format", "color", "theme", "lang", "verbose"]},
+            "record", "record_memory", "build_jobs", "incremental", "cache_dir", "link", "library_path", "library", "framework_path", "framework", "rpath", "bunko", "format", "color", "theme", "lang", "verbose"]},
         Entry {name: "check", group: group_compilation, description: i18n.key_cmd_check, usage: "mio check <source> [options]", options: ["bunko", "format", "color", "theme", "lang", "verbose"]},
         Entry {name: "run", group: group_execution, description: i18n.key_cmd_run, usage: "mio run <source> [-- <program arguments...>]", options: [
             "target", "gc_stress", "observe", "record", "record_memory", "bunko", "format", "color", "theme", "lang", "verbose", "program_args"]},
@@ -34,7 +34,8 @@ koukai waza commands() -> []Entry {
         Entry {name: "fmt", group: group_tools, description: i18n.key_cmd_fmt, usage: "mio fmt [--check] [--diff] [--no-organize-imports] <path>... | --stdin [--stdin-filepath <path>]", options: ["bunko"]},
         Entry {name: "lsp", group: group_tools, description: i18n.key_cmd_lsp, usage: "mio lsp [--stdio] [options]", options: ["stdio", "bunko"]},
         Entry {name: "trace", group: group_diagnostics, description: i18n.key_trace_command_help,
-            usage: "mio trace <inspect|stats|gc|scheduler|check> <file>", options: ["lang", "color", "theme"]}
+            usage: "mio trace <inspect|stats|gc|scheduler|check|perfetto> <file>", options: ["lang", "color", "theme"]},
+        Entry {name: "clean", group: group_tools, description: i18n.key_cmd_clean, usage: "mio clean --cache [--cache-dir <path>]", options: ["clean_cache", "cache_dir", "lang"]}
     ];
 }
 
@@ -65,6 +66,10 @@ waza option_table() -> []OptionInfo {
         OptionInfo {name: "framework_path", syntax: "-F <directory>", description: "Add a Darwin linker Framework search path."},
         OptionInfo {name: "framework", syntax: "-framework <name>", description: "Link a Darwin Framework."},
         OptionInfo {name: "rpath", syntax: "--rpath <path>", description: "Add a runtime library search path."},
+        OptionInfo {name: "build_jobs", syntax: "-j <N>, --jobs <N>", description: "Use up to N frontend workers for an executable build."},
+        OptionInfo {name: "incremental", syntax: "--incremental", description: i18n.key_opt_incremental},
+        OptionInfo {name: "cache_dir", syntax: "--cache-dir <path>", description: i18n.key_opt_cache_dir},
+        OptionInfo {name: "clean_cache", syntax: "--cache", description: i18n.key_opt_clean_cache},
         OptionInfo {name: "jobs", syntax: "-j <N>, --jobs <N>", description: i18n.key_opt_jobs},
         OptionInfo {name: "run_filter", syntax: "--run=<regexp>", description: i18n.key_opt_run_filter},
         OptionInfo {name: "stdio", syntax: "--stdio", description: i18n.key_opt_stdio},
@@ -240,14 +245,15 @@ waza command_syntaxes() -> []string {
     kaesu result;
 }
 waza examples(name: string) -> []string {
-    moshi (name == "build") { kaesu ["mio build main.mio", "mio build main.mio --target=linux-amd64 -o app"]; }
+    moshi (name == "clean") { kaesu ["mio clean --cache"]; }
+    moshi (name == "build") { kaesu ["mio build main.mio", "mio build main.mio --target=linux-amd64 -o app", "mio build main.mio --target=wasm32-wasi -o app.wasm"]; }
     moshi (name == "check") { kaesu ["mio check main.mio", "mio check main.mio --format=short"]; }
     moshi (name == "run") { kaesu ["mio run main.mio", "mio run main.mio -- --verbose", "mio run --record=runtime.mttd main.mio"]; }
     moshi (name == "exec") { kaesu ["mio exec app.mochi", "mio exec app.mochi -- input.txt"]; }
     moshi (name == "disasm") { kaesu ["mio disasm app.mochi"]; }
     moshi (name == "test") { kaesu ["mio test .", "mio test . --run=string --format=short"]; }
     moshi (name == "fmt") { kaesu ["mio fmt .", "mio fmt --check .", "mio fmt --diff ."]; }
-    moshi (name == "trace") { kaesu ["mio trace stats runtime.mttd", "mio trace check runtime.mttd"]; }
+    moshi (name == "trace") { kaesu ["mio trace stats runtime.mttd", "mio trace check runtime.mttd", "mio trace perfetto runtime.mttd -o runtime.json"]; }
     moshi (name == "lsp") { kaesu ["mio lsp --stdio"]; }
     moshi (name == "version") { kaesu ["mio version", "mio version --lang=ja-JP"]; }
     kaesu ["mio help", "mio help build"];
@@ -321,6 +327,10 @@ koukai waza command(language: string, name: string, theme_value: theme.Theme) ->
     line(output, "");
     section(output, theme_value, i18n.text(language, i18n.key_help_usage));
     line(output, string.concat(spaces(2), entry_value.usage));
+    moshi (name == "trace") {
+        entry(output, theme_value, "mio trace perfetto <input.mttd> [-o <output.json>]",
+            i18n.text(language, i18n.key_trace_perfetto_help), size, 12, "command");
+    }
     line(output, "");
     section(output, theme_value, i18n.text(language, i18n.key_help_options));
     kaku table = option_table(); kaku syntax_list = option_syntaxes(entry_value); kaku column = column_width(syntax_list, size);

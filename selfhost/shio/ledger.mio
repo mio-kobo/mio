@@ -1,0 +1,127 @@
+yobu "kiso/array";
+yobu "kiso/convert";
+yobu "kiso/encoding/json";
+yobu "kiso/fs";
+yobu "kiso/string";
+
+koukai kata BuildEntry {
+    unit_id: int64;
+    interface_hash: int64;
+    body_hash: int64;
+    est_ms: int64;
+    device_tag: uint8;
+    pipeline_tag: string;
+}
+
+koukai kata BuildLedger { entries: []BuildEntry; }
+
+koukai waza new_ledger() -> BuildLedger {
+    kaesu BuildLedger { entries: [] };
+}
+
+koukai waza can_early_cutoff(prev: BuildEntry, new_iface_hash: int64) -> bool {
+    kaesu prev.interface_hash == new_iface_hash;
+}
+
+koukai waza is_cache_hit(prev: BuildEntry, new_iface_hash: int64, new_body_hash: int64, current_tag: string) -> bool {
+    kaesu prev.pipeline_tag == current_tag && prev.body_hash == new_body_hash &&
+        can_early_cutoff(prev, new_iface_hash);
+}
+
+waza entry_position(ledger: BuildLedger, unit_id: int64) -> int64 {
+    kaku low = 0;
+    kaku high = len(ledger.entries);
+    aida (low < high) {
+        kaku mid = low + (high - low) / 2;
+        moshi (ledger.entries[mid].unit_id < unit_id) { low = mid + 1; }
+        sore { high = mid; }
+    }
+    kaesu low;
+}
+
+koukai waza find_entry(ledger: BuildLedger, unit_id: int64) -> BuildEntry? {
+    kaku at = entry_position(ledger, unit_id);
+    moshi (at == len(ledger.entries) || ledger.entries[at].unit_id != unit_id) { kaesu mu; }
+    kaesu ledger.entries[at];
+}
+
+koukai waza put_entry(ledger: BuildLedger, entry: BuildEntry) -> unit {
+    kaku at = entry_position(ledger, entry.unit_id);
+    moshi (at < len(ledger.entries) && ledger.entries[at].unit_id == entry.unit_id) {
+        ledger.entries[at] = entry;
+        kaesu;
+    }
+    array.push(ledger.entries, entry);
+    kaku end = len(ledger.entries) - 1;
+    aida (end > at) {
+        ledger.entries[end] = ledger.entries[end - 1];
+        end = end - 1;
+    }
+    ledger.entries[at] = entry;
+}
+
+koukai waza encode_ledger(ledger: BuildLedger) -> []uint8 {
+    kaku out = string.new_builder();
+    string.write_string(out, "[1");
+    kaku at = 0;
+    aida (at < len(ledger.entries)) {
+        kaku entry = ledger.entries[at];
+        kaku ints = [entry.unit_id, entry.interface_hash, entry.body_hash, entry.est_ms, int64(entry.device_tag)];
+        string.write_string(out, ",\n[");
+        kaku column = 0;
+        aida (column < len(ints)) {
+            string.write_string(out, convert.format_int(ints[column]));
+            string.write_string(out, ",");
+            column = column + 1;
+        }
+        string.write_string(out, json.quote(entry.pipeline_tag));
+        string.write_string(out, "]");
+        at = at + 1;
+    }
+    string.write_string(out, "]\n");
+    kaesu string.to_bytes(string.builder_string(out));
+}
+
+koukai waza decode_ledger(data: []uint8) -> BuildLedger? {
+    kaku doc = json.parse(data);
+    moshi (doc.error != "" || doc.root < 0) { kaesu mu; }
+    kaku root = doc.values[doc.root];
+    moshi (root.kind != 4 || len(root.children) == 0) { kaesu mu; }
+    kaku version = json.integer(doc, root.children[0]);
+    moshi (version == mu) { kaesu mu; }
+    moshi (version != 1) { kaesu mu; }
+    kaku ledger = new_ledger();
+    kaku at = 1;
+    aida (at < len(root.children)) {
+        kaku row = doc.values[root.children[at]];
+        moshi (row.kind != 4 || len(row.children) != 6) { kaesu mu; }
+        kaku id = json.integer(doc, row.children[0]);
+        kaku iface = json.integer(doc, row.children[1]);
+        kaku body = json.integer(doc, row.children[2]);
+        kaku ms = json.integer(doc, row.children[3]);
+        kaku device = json.integer(doc, row.children[4]);
+        moshi (id == mu) { kaesu mu; }
+        moshi (iface == mu) { kaesu mu; }
+        moshi (body == mu) { kaesu mu; }
+        moshi (ms == mu) { kaesu mu; }
+        moshi (device == mu) { kaesu mu; }
+        moshi (ms < 0 || device < 0 || device > 255 || doc.values[row.children[5]].kind != 3) { kaesu mu; }
+        moshi (at > 1 && id <= ledger.entries[at - 2].unit_id) { kaesu mu; }
+        array.push(ledger.entries, BuildEntry {
+            unit_id: id, interface_hash: iface, body_hash: body, est_ms: ms,
+            device_tag: uint8(device), pipeline_tag: json.text(doc, row.children[5])
+        });
+        at = at + 1;
+    }
+    kaesu ledger;
+}
+
+koukai waza read_ledger(path: string) -> BuildLedger? {
+    kaku file = fs.read_all(path);
+    moshi (file.error != mu) { kaesu mu; }
+    kaesu decode_ledger(file.data);
+}
+
+koukai waza write_ledger(path: string, ledger: BuildLedger) -> bool {
+    kaesu fs.write_all(path, encode_ledger(ledger)).error == mu;
+}

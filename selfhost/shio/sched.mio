@@ -1,0 +1,180 @@
+yobu "kiso/array";
+yobu "selfhost/ir";
+
+koukai teisu STAGE_FRONTEND: int64 = 0;
+koukai teisu STAGE_CODEGEN: int64 = 1;
+koukai teisu STAGE_LINK: int64 = 2;
+koukai teisu STAGE_TEST: int64 = 3;
+
+koukai kata CompileTask {
+    stage: int64;
+    deps: []int64;
+    est_ms: int64;
+    chunk: ir.FlatIRChunk;
+}
+
+koukai kata StageWorkerQuota {
+    frontend_workers: int64;
+    codegen_workers: int64;
+    link_workers: int64;
+    exec_workers: int64;
+}
+
+koukai waza compute_stage_quotas(cpu_cores: int64, is_windows: bool) -> StageWorkerQuota {
+    kaku cores = cpu_cores;
+    moshi (cores < 1) { cores = 1; }
+    kaku links = cores / 2;
+    moshi (links < 1) { links = 1; }
+    kaku executions = cores;
+    moshi (is_windows && executions > 2) { executions = 2; }
+    kaesu StageWorkerQuota {
+        frontend_workers: cores, codegen_workers: cores, link_workers: links, exec_workers: executions
+    };
+}
+
+koukai waza workers_for_stage(q: StageWorkerQuota, stage: int64) -> int64 {
+    moshi (stage == STAGE_FRONTEND) { kaesu q.frontend_workers; }
+    moshi (stage == STAGE_CODEGEN) { kaesu q.codegen_workers; }
+    moshi (stage == STAGE_LINK) { kaesu q.link_workers; }
+    moshi (stage == STAGE_TEST) { kaesu q.exec_workers; }
+    kaesu 0;
+}
+
+koukai kata ReadyHeap { indices: []int64; crit_weight: []int64; }
+
+koukai waza ready_heap(crit_weight: []int64) -> ReadyHeap {
+    kaesu ReadyHeap { indices: [], crit_weight: crit_weight };
+}
+
+waza precedes(heap: ReadyHeap, a: int64, b: int64) -> bool {
+    kaesu heap.crit_weight[a] > heap.crit_weight[b] ||
+        (heap.crit_weight[a] == heap.crit_weight[b] && a < b);
+}
+
+koukai waza push_ready(heap: ReadyHeap, task: int64) -> unit {
+    array.push(heap.indices, task);
+    kaku at = len(heap.indices) - 1;
+    aida (at > 0) {
+        kaku parent = (at - 1) / 2;
+        moshi (!precedes(heap, task, heap.indices[parent])) { nukeru; }
+        heap.indices[at] = heap.indices[parent];
+        at = parent;
+    }
+    heap.indices[at] = task;
+}
+
+koukai waza pop_ready(heap: ReadyHeap) -> int64 {
+    kaku size = len(heap.indices);
+    moshi (size == 0) { kaesu -1; }
+    kaku first = heap.indices[0];
+    kaku tail = heap.indices[size - 1];
+    size = size - 1;
+    array.truncate(heap.indices, size);
+    moshi (size == 0) { kaesu first; }
+    kaku at = 0;
+    aida (at * 2 + 1 < size) {
+        kaku child = at * 2 + 1;
+        moshi (child + 1 < size && precedes(heap, heap.indices[child + 1], heap.indices[child])) {
+            child = child + 1;
+        }
+        moshi (!precedes(heap, heap.indices[child], tail)) { nukeru; }
+        heap.indices[at] = heap.indices[child];
+        at = child;
+    }
+    heap.indices[at] = tail;
+    kaesu first;
+}
+
+koukai kata BuildPlan {
+    layers: [][]int64;
+    crit_weight: []int64;
+    error: string;
+}
+
+// A task's priority is its own estimated time plus the longest downstream path.
+koukai waza plan_tasks(tasks: []CompileTask) -> BuildPlan {
+    kaku count = len(tasks);
+    kaku pending = array.make[int64](count, 0);
+    kaku depth = array.make[int64](count, 0);
+    kaku weights = array.make[int64](count, 0);
+    kaku dependents: [][]int64 = [];
+    kaku order: []int64 = [];
+    kaku task = 0;
+    aida (task < count) {
+        kaku edges: []int64 = [];
+        array.push(dependents, edges);
+        task = task + 1;
+    }
+    task = 0;
+    aida (task < count) {
+        kaku deps = tasks[task].deps;
+        pending[task] = len(deps);
+        moshi (len(deps) == 0) { array.push(order, task); }
+        kaku at = 0;
+        aida (at < len(deps)) {
+            kaku dep = deps[at];
+            moshi (dep < 0 || dep >= count) {
+                kaesu BuildPlan { layers: [], crit_weight: [], error: "invalid task dependency" };
+            }
+            array.push(dependents[dep], task);
+            at = at + 1;
+        }
+        task = task + 1;
+    }
+    kaku head = 0;
+    kaku levels = 0;
+    aida (head < len(order)) {
+        task = order[head];
+        kaku next_depth = depth[task] + 1;
+        moshi (next_depth > levels) { levels = next_depth; }
+        kaku edges = dependents[task];
+        kaku at = 0;
+        aida (at < len(edges)) {
+            kaku child = edges[at];
+            moshi (next_depth > depth[child]) { depth[child] = next_depth; }
+            pending[child] = pending[child] - 1;
+            moshi (pending[child] == 0) { array.push(order, child); }
+            at = at + 1;
+        }
+        head = head + 1;
+    }
+    moshi (len(order) != count) {
+        kaesu BuildPlan { layers: [], crit_weight: [], error: "cyclic task dependencies" };
+    }
+    aida (head > 0) {
+        head = head - 1;
+        task = order[head];
+        kaku ms = tasks[task].est_ms;
+        moshi (ms < 1) { ms = 1; }
+        moshi (ms > 9223372036854775807 - weights[task]) { ms = 9223372036854775807 - weights[task]; }
+        weights[task] = weights[task] + ms;
+        kaku deps = tasks[task].deps;
+        kaku at = 0;
+        aida (at < len(deps)) {
+            kaku dep = deps[at];
+            moshi (weights[task] > weights[dep]) { weights[dep] = weights[task]; }
+            at = at + 1;
+        }
+    }
+    kaku queues: []ReadyHeap = [];
+    kaku level = 0;
+    aida (level < levels) {
+        array.push(queues, ready_heap(weights));
+        level = level + 1;
+    }
+    task = 0;
+    aida (task < count) {
+        push_ready(queues[depth[task]], task);
+        task = task + 1;
+    }
+    kaku layers: [][]int64 = [];
+    level = 0;
+    aida (level < levels) {
+        kaku layer: []int64 = [];
+        kaku queue = queues[level];
+        aida (len(queue.indices) > 0) { array.push(layer, pop_ready(queue)); }
+        array.push(layers, layer);
+        level = level + 1;
+    }
+    kaesu BuildPlan { layers: layers, crit_weight: weights, error: "" };
+}

@@ -206,7 +206,7 @@ waza validate_instructions(file: File, data: []uint8, function_index: int64) -> 
                     kaku capture = file.functions[first].captures[capture_index];
                     kaku limit = len(file.functions[function_index].captures);
                     moshi (capture.local) { limit = file.functions[function_index].local_count; }
-                    moshi (capture.index >= limit) {
+                    moshi (capture.index < 0 || capture.index >= limit) {
                         kaesu DecodeError {
                             kind: DecodeErrorKind.InvalidIndex(), offset: offset, detail: capture.index };
                     }
@@ -467,19 +467,31 @@ koukai waza decode(data: []uint8) -> DecodeResult {
     }
     kaku file = File { version: version, constants: constants, global_count: int64(globals.value),
         instructions: instruction_data.data, functions: functions };
-    kaku validation = validate_instructions(file, file.instructions, -1);
+    kaku validation = validate_file_instructions(file);
     moshi (validation != mu) { kaesu DecodeResult { value: mu, error: validation }; }
-    index = 0;
+    kaesu DecodeResult { value: file, error: mu };
+}
+
+// Validate instruction boundaries and operand references in an in-memory file.
+koukai waza validate_file_instructions(file: File) -> DecodeError? {
+    moshi (file.version < 1 || file.version > VERSION) {
+        kaesu DecodeError { kind: DecodeErrorKind.UnsupportedVersion(), offset: 5, detail: file.version };
+    }
+    kaku validation = validate_instructions(file, file.instructions, -1);
+    moshi (validation != mu) { kaesu validation; }
+    kaku index = 0;
     aida (index < len(file.functions)) {
         kaku f = file.functions[index];
         moshi (win64c.is_external(f.name)) {
-            moshi (win64c.validate(f.name, f.parameter_count, f.returns_value) != "" || len(f.instructions) != 0 || len(f.captures) != 0 || f.local_count != f.parameter_count) { kaesu failure(DecodeErrorKind.InvalidFunction(), index, 0); }
+            moshi (win64c.validate(f.name, f.parameter_count, f.returns_value) != "" || len(f.instructions) != 0 || len(f.captures) != 0 || f.local_count != f.parameter_count) {
+                kaesu DecodeError { kind: DecodeErrorKind.InvalidFunction(), offset: index, detail: 0 };
+            }
         }
-        validation = validate_instructions(file, file.functions[index].instructions, index);
-        moshi (validation != mu) { kaesu DecodeResult { value: mu, error: validation }; }
+        validation = validate_instructions(file, f.instructions, index);
+        moshi (validation != mu) { kaesu validation; }
         index = index + 1;
     }
-    kaesu DecodeResult { value: file, error: mu };
+    kaesu mu;
 }
 
 koukai waza error_code(error: DecodeError) -> int64 {
