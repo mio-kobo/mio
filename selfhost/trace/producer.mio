@@ -1,0 +1,128 @@
+yobu "kiso/array";
+yobu "kiso/encoding/mttd";
+
+koukai kata ProducerWindow {
+    issued: int64; generation: int64; cycle: int64;
+    classes: []ClassWindow; events: []ClassEvent;
+    duplicate_sequences: []int64; clock_regressions: []int64; metadata_invalid: int64;
+}
+
+waza invalid_producer_window() -> ProducerWindow {
+    kaesu ProducerWindow { issued: 0, generation: 0, cycle: 0, classes: [], events: [],
+        duplicate_sequences: [], clock_regressions: [], metadata_invalid: 1 };
+}
+
+// A damaged row cannot change the number of ordinals consumed by a known head.
+// An unreadable head or counter cannot prove a deficit, but a known subtotal can exceed issued.
+waza fits_issued(data: []uint8, header: mttd.V2Header, base: int64, issued: int64) -> bool {
+    kaku remainder = issued;
+    kaku known = hai;
+    kaku i = 0;
+    aida (i < mttd.v2_class_count) {
+        kaku meta = base + header.offsets[i];
+        // The head at 0 and filtered count at 16 are independently readable.
+        kaku field = 0;
+        aida (field < 2) {
+            kaku count = mttd.word(data, meta + field * 16);
+            moshi (!class_counter(count)) { known = iie; }
+            sore {
+                moshi (count > remainder) { kaesu iie; }
+                remainder = remainder - count;
+            }
+            field = field + 1;
+        }
+        i = i + 1;
+    }
+    kaesu !known || remainder == 0;
+}
+
+// Each overwritten event must precede its class's first retained row.
+// At each such deadline the free earlier ordinals must fit all losses due so far.
+// Once all deadlines fit, filters can occupy the remaining holes anywhere.
+waza fits_class_prefixes(classes: []ClassWindow, events: []ClassEvent) -> bool {
+    kaku due = 0;
+    kaku i = 0;
+    aida (i < len(events)) {
+        kaku e = events[i];
+        kaku c = classes[class_for_kind(e.kind) - 1];
+        moshi (e.class_seq == c.first) {
+            kaku holes = e.producer_seq - 1 - i;
+            moshi (holes < due || c.overwritten > holes - due) { kaesu iie; }
+            due = due + c.overwritten;
+        }
+        i = i + 1;
+    }
+    kaesu hai;
+}
+
+koukai waza read_producer(input: Input, slot: int64) -> ProducerWindow {
+    kaku header = validated_producer_header(input, slot);
+    moshi (header == mu) { kaesu invalid_producer_window(); }
+    kaesu read_validated_producer(input.data, header, slot);
+}
+
+waza read_validated_producer(data: []uint8, header: mttd.V2Header, slot: int64) -> ProducerWindow {
+    kaku base = mttd.v2_header_bytes + slot * header.stride;
+    kaku issued = mttd.word(data, base);
+    kaku generation = mttd.word(data, base + 8);
+    kaku cycle = mttd.word(data, base + 16);
+    kaku bad_meta = 0;
+    moshi (!class_counter(issued) || !class_counter(generation) || !class_counter(cycle) ||
+        (slot == 0 && generation != 0) || (header.sealed && cycle > issued) ||
+        !class_zero(data, base + 24, base + mttd.v2_producer_header_bytes)) { bad_meta = 1; }
+    kaku classes: []ClassWindow = [];
+    kaku clean = hai;
+    kaku retained = 0;
+    kaku i = 1;
+    aida (i <= mttd.v2_class_count) {
+        kaku c = read_validated_class(data, header, slot, i);
+        moshi (c.metadata_invalid != 0 || c.invalid != 0 || c.missing != 0) { clean = iie; }
+        retained = retained + len(c.events);
+        array.push(classes, c);
+        i = i + 1;
+    }
+    kaku events = array.with_capacity[ClassEvent](retained);
+    kaku duplicates: []int64 = [];
+    kaku clocks: []int64 = [];
+    kaku next = array.make[int64](mttd.v2_class_count, 0);
+    kaku last_tick = 0;
+    aida (hai) {
+        kaku lowest = mttd.max_sequence + 1;
+        kaku chosen = -1;
+        kaku count = 0;
+        i = 0;
+        aida (i < len(classes)) {
+            kaku rows = classes[i].events;
+            moshi (next[i] < len(rows)) {
+                kaku seq = rows[next[i]].producer_seq;
+                moshi (seq < lowest) { chosen = i; lowest = seq; count = 1; }
+                sore { moshi (seq == lowest) { count = count + 1; } }
+            }
+            i = i + 1;
+        }
+        moshi (chosen < 0) { nukeru; }
+        kaku event = classes[chosen].events[next[chosen]];
+        moshi (count > 1) {
+            array.push(duplicates, lowest);
+            i = 0;
+            aida (i < len(classes)) {
+                kaku rows = classes[i].events;
+                moshi (next[i] < len(rows) && rows[next[i]].producer_seq == lowest) { next[i] = next[i] + 1; }
+                i = i + 1;
+            }
+        } sore {
+            next[chosen] = next[chosen] + 1;
+            moshi (event.ticks < last_tick) { array.push(clocks, lowest); }
+            array.push(events, event);
+            last_tick = event.ticks;
+        }
+    }
+    moshi (header.sealed && class_counter(issued)) {
+        moshi (!fits_issued(data, header, base, issued)) { bad_meta = 1; }
+        sore {
+            moshi (clean && len(duplicates) == 0 && !fits_class_prefixes(classes, events)) { bad_meta = 1; }
+        }
+    }
+    kaesu ProducerWindow { issued: issued, generation: generation, cycle: cycle, classes: classes,
+        events: events, duplicate_sequences: duplicates, clock_regressions: clocks, metadata_invalid: bad_meta };
+}

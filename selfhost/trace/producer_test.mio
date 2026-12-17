@@ -1,0 +1,74 @@
+yobu "kiso/array";
+yobu "kiso/bytes";
+yobu "kiso/encoding/mttd";
+yobu "kiso/io";
+yobu "kiso/testing";
+
+// A one-slot producer with one row per class. Ordinals and clock ticks can be
+// varied independently so a clock reversal cannot masquerade as event order.
+waza merged_fixture(ordinals: []int64, ticks: []int64, issued: int64, filters: int64) -> Input {
+    kaku config = mttd.V2Config { producers: 1, budget: 960, capacities: [1, 1, 1, 1],
+        flags: 0, tick_hz: 1, runtime: "mio", build: "merge", sealed: hai };
+    kaku data = array.make[uint8](960, uint8(0));
+    bytes.copy(data, mttd.encode_v2_header(config).data);
+    mttd.put_word(data, 320, issued);
+    kaku kinds = [mttd.process_start, mttd.alloc, mttd.lock_acquire, mttd.wait_event];
+    kaku i = 0;
+    aida (i < 4) {
+        kaku meta = 384 + i * 144;
+        kaku row = meta + 64;
+        mttd.put_word(data, meta, 1);
+        mttd.put_word(data, meta + 24, ordinals[i]);
+        mttd.put_word(data, row, 1);
+        mttd.put_word(data, row + 8, ticks[i]);
+        mttd.put_word(data, row + 24, kinds[i]);
+        mttd.put_word(data, row + 56, ordinals[i]);
+        mttd.put_word(data, row + 64, 700 + i);
+        mttd.put_word(data, row + 72, mttd.checksum(data, row, 72));
+        i = i + 1;
+    }
+    mttd.put_word(data, 384 + 3 * 144 + 16, filters);
+    kaesu read_input(io.reader_from_bytes(data), hai);
+}
+
+waza test_producer_preserves_cross_class_order_and_site_identity() -> unit {
+    kaku input = merged_fixture([1, 4, 5, 2], [4, 6, 9, 6], 5, 1);
+    kaku producer = read_producer(input, 0);
+    testing.expect(producer.metadata_invalid == 0 && producer.issued == 5 && len(producer.classes) == 4,
+        "filtered issue belongs to the same producer");
+    testing.expect(len(producer.clock_regressions) == 0 && len(producer.duplicate_sequences) == 0,
+        "equal ticks can occur at distinct ordinals");
+    kaku expected_sites = [700, 703, 701, 702];
+    kaku expected_seq = [1, 2, 4, 5];
+    testing.expect(len(producer.events) == 4, "only committed rows enter the timeline");
+    moshi (len(producer.events) != 4) { kaesu; }
+    kaku i = 0;
+    aida (i < 4) {
+        kaku row = producer.events[i];
+        testing.expect(row.site_id == expected_sites[i] && row.producer_seq == expected_seq[i] &&
+            row.class_seq == 1, "preserve both ordinals and the originating site");
+        i = i + 1;
+    }
+}
+
+waza test_producer_excludes_all_ambiguous_ordinals() -> unit {
+    kaku input = merged_fixture([2, 2, 2, 4], [2, 2, 2, 4], 4, 0);
+    kaku producer = read_producer(input, 0);
+    testing.expect(len(producer.duplicate_sequences) == 1 && producer.duplicate_sequences[0] == 2,
+        "three classes share one conflicting ordinal");
+    testing.expect(len(producer.events) == 1 && producer.events[0].producer_seq == 4,
+        "no participant can stand in for the ambiguous group");
+}
+
+waza test_producer_records_clock_regression_without_reordering() -> unit {
+    kaku input = merged_fixture([1, 4, 3, 2], [1, 8, 7, 10], 5, 0);
+    kaku producer = read_producer(input, 0);
+    testing.expect(producer.metadata_invalid == 1, "issued exceeds all commits and filters");
+    testing.expect(len(producer.clock_regressions) == 1 && producer.clock_regressions[0] == 3,
+        "regression marks the later producer ordinal");
+    testing.expect(len(producer.events) == 4 && producer.events[2].kind == mttd.lock_acquire,
+        "the clock cannot replace producer order");
+    kaku absent = read_producer(input, 129);
+    testing.expect(absent.metadata_invalid == 1 && len(absent.classes) == 0 && len(absent.events) == 0,
+        "reject a slot outside verified geometry");
+}
