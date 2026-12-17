@@ -1,0 +1,233 @@
+yobu "kiso/aot/wasm";
+yobu "kiso/array";
+yobu "kiso/encoding/mochi";
+yobu "kiso/string";
+
+// Pure-Mio Mochi-to-WASM32 (WASI preview1) lowering context, memory map, and
+// heap object descriptors.
+//
+// Uniform 64-bit value representation (i64):
+//   - 0                        : nil (mu)
+//   - (val & 1) == 1           : static interned string ID = val >> 1
+//   - val > 0 && (val & 1) == 0: 8-byte aligned linear-memory heap object ptr
+//   - scalars (int/uint/bool/f32/f64): raw 64-bit payload (narrow signed ints
+//     sign-extended, narrow unsigned zero-extended, f32 in low 32 bits).
+
+teisu MAX_MEMORY_PAGES: int64 = 32767;
+teisu MAX_MEMORY_BYTES: int64 = MAX_MEMORY_PAGES * 65536;
+
+// Linear memory layout constants
+koukai teisu MEM_IOV: int64 = 256;          // 0x0100: WASI ciovec (8 bytes: ptr, len)
+teisu MEM_MARK_OVERFLOW: int64 = 280;
+koukai teisu MEM_NWRITTEN: int64 = 272;     // 0x0110: WASI nwritten (4 bytes)
+koukai teisu MEM_FMT_BUF: int64 = 512;      // 0x0200..0x03FF: 512-byte formatting scratch
+koukai teisu MEM_STR_LIT: int64 = 1024;     // 0x0400..0x0FFF: runtime static messages
+koukai teisu MEM_GLOBALS: int64 = 4096;     // 0x1000..0x10FFF: globals (up to 8192 globals)
+koukai teisu MEM_SHADOW_BASE: int64 = 69632;// 0x11000..0x50FFF: 256 KiB shadow root stack (32768 slots)
+koukai teisu MEM_MARK_BASE: int64 = 331776; // 0x51000..0x90FFF: 256 KiB GC mark worklist (65536 ptrs)
+koukai teisu MEM_MARK_END: int64 = 593920;  // 0x91000
+koukai teisu MEM_CONST_BASE: int64 = 593920;// 0x91000: interned string table + UTF-8 data
+
+// Heap object kind tags stored at [ptr + 0] (i32)
+koukai teisu OBJ_STRING: int64 = 1;
+koukai teisu OBJ_ARRAY: int64 = 2;
+koukai teisu OBJ_STRUCT: int64 = 3;
+koukai teisu OBJ_ENUM: int64 = 4;
+koukai teisu OBJ_CLOSURE: int64 = 5;
+koukai teisu OBJ_CELL: int64 = 6;
+koukai teisu OBJ_BOX: int64 = 7;
+koukai teisu OBJ_MAP: int64 = 8;
+koukai teisu OBJ_MAP_ENTRY: int64 = 9;
+koukai teisu OBJ_RAW_BUF: int64 = 10;
+
+// Static runtime string offsets inside MEM_STR_LIT (0x0400..)
+koukai teisu LIT_HAI_OFF: int64 = 1024;      // "hai\n" (4)
+koukai teisu LIT_IIE_OFF: int64 = 1032;      // "iie\n" (4)
+koukai teisu LIT_MU_OFF: int64 = 1040;       // "mu\n" (3)
+koukai teisu LIT_NAN_OFF: int64 = 1048;      // "NaN\n" (4)
+koukai teisu LIT_INF_OFF: int64 = 1056;      // "+Inf\n" (5)
+koukai teisu LIT_NINF_OFF: int64 = 1064;     // "-Inf\n" (5)
+koukai teisu LIT_TRAP_OFF: int64 = 1072;     // "mio: runtime error\n" (19)
+koukai teisu LIT_OOM_OFF: int64 = 1096;      // "mio: out of memory\n" (19)
+koukai teisu LIT_DIV0_OFF: int64 = 1120;     // "mio: division by zero\n" (22)
+koukai teisu LIT_IDX_OFF: int64 = 1144;      // "mio: index out of range\n" (24)
+koukai teisu LIT_NIL_OFF: int64 = 1176;      // "mio: nil reference\n" (19)
+koukai teisu LIT_NL_OFF: int64 = 1200;       // "\n" (1)
+
+koukai kata WasmBuildResult {
+    bytes: []uint8;
+    error: string;
+}
+
+// Holds all reserved WASM indices (globals, imports, runtime functions, user functions)
+koukai kata WasmCtx {
+    mod: wasm.Module;
+    gc_stress: bool;
+
+    // WASM Global indices
+    g_heap_ptr: int64;
+    g_gc_head: int64;
+    g_free_head: int64;
+    g_shadow_sp: int64;
+    g_alloc_bytes: int64;
+    g_gc_threshold: int64;
+    g_global_refs_base: int64;
+    g_global_count: int64;
+
+    // WASI imports
+    fn_fd_write: int64;
+    fn_proc_exit: int64;
+
+    // Runtime functions
+    fn_write_fd: int64;
+    fn_trap: int64;
+    fn_alloc: int64;
+    fn_gc_mark_val: int64;
+    fn_gc_collect: int64;
+    fn_gc_refill: int64;
+    fn_box: int64;
+    fn_unbox: int64;
+
+    fn_chant_int: int64;
+    fn_chant_uint: int64;
+    fn_chant_bool: int64;
+    fn_chant_nil: int64;
+    fn_chant_string: int64;
+    fn_chant_float64: int64;
+    fn_chant_float32: int64;
+
+    fn_float_big_compare: int64;
+    fn_float_big_mul: int64;
+    fn_float_big_sum: int64;
+    fn_float_big_shift: int64;
+    fn_float_digits: int64;
+    fn_float_format: int64;
+
+    fn_str_ptr: int64;
+    fn_str_len: int64;
+    fn_str_eq: int64;
+    fn_str_concat: int64;
+    fn_str_to_bytes: int64;
+    fn_bytes_to_str: int64;
+
+    fn_arr_new: int64;
+    fn_arr_make: int64;
+    fn_arr_get: int64;
+    fn_arr_set: int64;
+    fn_arr_push: int64;
+    fn_arr_reserve: int64;
+    fn_arr_clone: int64;
+    fn_arr_truncate: int64;
+    fn_arr_append_all: int64;
+
+    fn_map_new: int64;
+    fn_map_hash: int64;
+    fn_map_key_eq: int64;
+    fn_map_get: int64;
+    fn_map_set: int64;
+    fn_map_find: int64;
+    fn_map_grow: int64;
+
+    // Compiled Mochi function WASM indices and indirect-table slots
+    user_fn_idx: []int64;
+    user_table_slot: []int64;
+    fn_main: int64;
+
+    // Static string interning
+    string_ids: []int64;
+    heap_start: int64;
+}
+
+waza same_bytes(left: []uint8, right: []uint8) -> bool {
+    moshi (len(left) != len(right)) { kaesu iie; }
+    kaku i = 0;
+    aida (i < len(left)) {
+        moshi (left[i] != right[i]) { kaesu iie; }
+        i = i + 1;
+    }
+    kaesu hai;
+}
+
+waza put_u32_le_at(data: []uint8, at: int64, value: int64) -> unit {
+    data[at] = uint8(value - (value / 256) * 256);
+    data[at + 1] = uint8((value / 256) - (value / 65536) * 256);
+    data[at + 2] = uint8((value / 65536) - (value / 16777216) * 256);
+    data[at + 3] = uint8(value / 16777216);
+}
+
+waza intern_strings(constants: []mochi.Constant) -> []int64 {
+    kaku ids = array.make[int64](len(constants), -1);
+    kaku unique: []int64 = [];
+    kaku i = 0;
+    aida (i < len(constants)) {
+        moshi (constants[i].tag == uint8(2)) {
+            kaku id = 0;
+            aida (id < len(unique) && !same_bytes(constants[unique[id]].data, constants[i].data)) { id = id + 1; }
+            moshi (id == len(unique)) { array.push(unique, i); }
+            ids[i] = id;
+        }
+        i = i + 1;
+    }
+    kaesu ids;
+}
+
+waza build_constant_image(constants: []mochi.Constant, ids: []int64) -> []uint8 {
+    kaku unique = 0;
+    kaku i = 0;
+    aida (i < len(constants)) {
+        moshi (constants[i].tag == uint8(2)) {
+            moshi (ids[i] == unique) { unique = unique + 1; }
+        }
+        i = i + 1;
+    }
+    kaku output = array.make[uint8](unique * 8, uint8(0));
+    kaku cursor = unique * 8;
+    i = 0;
+    kaku next_id = 0;
+    aida (i < len(constants)) {
+        moshi (constants[i].tag == uint8(2)) {
+            kaku id = ids[i];
+            moshi (id == next_id) {
+                next_id = next_id + 1;
+                put_u32_le_at(output, id * 8, cursor);
+                put_u32_le_at(output, id * 8 + 4, len(constants[i].data));
+                array.append_all(output, constants[i].data);
+                cursor = cursor + len(constants[i].data);
+            }
+        }
+        i = i + 1;
+    }
+    kaesu output;
+}
+
+waza copy_literal(buf: []uint8, base: int64, offset: int64, text: string) -> unit {
+    kaku raw = string.to_bytes(text);
+    kaku i = 0;
+    aida (i < len(raw)) {
+        buf[offset - base + i] = raw[i];
+        i = i + 1;
+    }
+}
+
+waza build_runtime_literals() -> []uint8 {
+    kaku buf = array.make[uint8](256, uint8(0));
+    copy_literal(buf, MEM_STR_LIT, LIT_HAI_OFF, "hai\n");
+    copy_literal(buf, MEM_STR_LIT, LIT_IIE_OFF, "iie\n");
+    copy_literal(buf, MEM_STR_LIT, LIT_MU_OFF, "mu\n");
+    copy_literal(buf, MEM_STR_LIT, LIT_NAN_OFF, "NaN\n");
+    copy_literal(buf, MEM_STR_LIT, LIT_INF_OFF, "+Inf\n");
+    copy_literal(buf, MEM_STR_LIT, LIT_NINF_OFF, "-Inf\n");
+    copy_literal(buf, MEM_STR_LIT, LIT_TRAP_OFF, "mio: runtime error\n");
+    copy_literal(buf, MEM_STR_LIT, LIT_OOM_OFF, "mio: out of memory\n");
+    copy_literal(buf, MEM_STR_LIT, LIT_DIV0_OFF, "mio: division by zero\n");
+    copy_literal(buf, MEM_STR_LIT, LIT_IDX_OFF, "mio: index out of range\n");
+    copy_literal(buf, MEM_STR_LIT, LIT_NIL_OFF, "mio: nil reference\n");
+    copy_literal(buf, MEM_STR_LIT, LIT_NL_OFF, "\n");
+    kaesu buf;
+}
+
+waza align8(n: int64) -> int64 {
+    kaku rem = n - (n / 8) * 8;
+    moshi (rem == 0) { kaesu n; }
+    kaesu n + (8 - rem);
+}

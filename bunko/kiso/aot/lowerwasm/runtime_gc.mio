@@ -1,0 +1,887 @@
+yobu "kiso/aot/wasm";
+
+// Emits WASI preview1 I/O helpers, traps, linear-memory bump+freelist allocator,
+// exact mark-and-sweep GC (scanning globals + shadow root stack + worklist),
+// and nullable scalar box/unbox helpers.
+
+// rt_write_fd(fd: i32, ptr: i32, len: i32) -> void
+waza emit_rt_write_fd(ctx: WasmCtx) -> unit {
+    // Params: fd, buffer, remaining bytes. Local 3: bytes written.
+    kaku b: []uint8 = [];
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 2);
+        wasm.op_i32_eqz(b);
+        wasm.op_br_if(b, 1);
+        wasm.op_i32_const(b, MEM_IOV);
+        wasm.op_local_get(b, 1);
+        wasm.op_i32_store(b, 0);
+        wasm.op_i32_const(b, MEM_IOV);
+        wasm.op_local_get(b, 2);
+        wasm.op_i32_store(b, 4);
+        wasm.op_local_get(b, 0);
+        wasm.op_i32_const(b, MEM_IOV);
+        wasm.op_i32_const(b, 1);
+        wasm.op_i32_const(b, MEM_NWRITTEN);
+        wasm.op_call(b, ctx.fn_fd_write);
+        wasm.op_if(b, wasm.BLOCK_VOID);
+            wasm.op_i32_const(b, 1);
+            wasm.op_call(b, ctx.fn_proc_exit);
+            wasm.op_unreachable(b);
+        wasm.op_end(b);
+        wasm.op_i32_const(b, MEM_NWRITTEN);
+        wasm.op_i32_load(b, 0);
+        wasm.op_local_tee(b, 3);
+        wasm.op_i32_eqz(b);
+        wasm.op_if(b, wasm.BLOCK_VOID);
+            wasm.op_i32_const(b, 1);
+            wasm.op_call(b, ctx.fn_proc_exit);
+            wasm.op_unreachable(b);
+        wasm.op_end(b);
+        wasm.op_local_get(b, 1);
+        wasm.op_local_get(b, 3);
+        wasm.op_i32_add(b);
+        wasm.op_local_set(b, 1);
+        wasm.op_local_get(b, 2);
+        wasm.op_local_get(b, 3);
+        wasm.op_i32_sub(b);
+        wasm.op_local_set(b, 2);
+        wasm.op_br(b, 0);
+    wasm.op_end(b);
+    wasm.op_end(b);
+    wasm.set_func_body(ctx.mod, ctx.fn_write_fd, 1, 0, 0, b);
+}
+
+// rt_trap(msg_ptr: i32, msg_len: i32) -> void (never returns)
+waza emit_rt_trap(ctx: WasmCtx) -> unit {
+    kaku b: []uint8 = [];
+    wasm.op_i32_const(b, 2); // stderr
+    wasm.op_local_get(b, 0);
+    wasm.op_local_get(b, 1);
+    wasm.op_call(b, ctx.fn_write_fd);
+    wasm.op_i32_const(b, 1);
+    wasm.op_call(b, ctx.fn_proc_exit);
+    wasm.op_unreachable(b);
+    wasm.set_func_body(ctx.mod, ctx.fn_trap, 0, 0, 0, b);
+}
+
+// rt_gc_mark_val(val: i64, work_sp: i32) -> new_work_sp: i32
+// Checks if val is a live heap pointer (val > 0 && (val & 1) == 0). If unmarked,
+// marks bit 0 of [ptr+4] and pushes ptr onto the linear-memory mark worklist.
+waza emit_rt_gc_mark_val(ctx: WasmCtx) -> unit {
+    // params: 0=val(i64), 1=work_sp(i32)
+    // locals i32: 2=ptr, 3=flags
+    kaku b: []uint8 = [];
+    // if val == 0 or (val & 1) != 0 -> return work_sp
+    wasm.op_local_get(b, 0);
+    wasm.op_i64_eqz(b);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 1);
+        wasm.op_return(b);
+    wasm.op_end(b);
+
+    wasm.op_local_get(b, 0);
+    wasm.op_i64_const(b, 1);
+    wasm.op_i64_and(b);
+    wasm.op_i64_eqz(b);
+    wasm.op_i32_eqz(b);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 1);
+        wasm.op_return(b);
+    wasm.op_end(b);
+
+    // ptr = i32.wrap_i64(val)
+    wasm.op_local_get(b, 0);
+    wasm.op_i32_wrap_i64(b);
+    wasm.op_local_tee(b, 2);
+    // sanity: ptr >= heap_start
+    wasm.op_i32_const(b, ctx.heap_start);
+    wasm.op_i32_lt_u(b);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 1);
+        wasm.op_return(b);
+    wasm.op_end(b);
+
+    // flags = [ptr + 4]; if (flags & 1) != 0 return work_sp
+    wasm.op_local_get(b, 2);
+    wasm.op_i32_load(b, 4);
+    wasm.op_local_tee(b, 3);
+    wasm.op_i32_const(b, 1);
+    wasm.op_i32_and(b);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 1);
+        wasm.op_return(b);
+    wasm.op_end(b);
+
+    // [ptr + 4] = flags | 1
+    wasm.op_local_get(b, 2);
+    wasm.op_local_get(b, 3);
+    wasm.op_i32_const(b, 1);
+    wasm.op_i32_or(b);
+    wasm.op_i32_store(b, 4);
+
+    // push ptr if work_sp < MEM_MARK_END
+    wasm.op_local_get(b, 1);
+    wasm.op_i32_const(b, MEM_MARK_END);
+    wasm.op_i32_lt_u(b);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 1);
+        wasm.op_local_get(b, 2);
+        wasm.op_i32_store(b, 0);
+        wasm.op_local_get(b, 1);
+        wasm.op_i32_const(b, 4);
+        wasm.op_i32_add(b);
+        wasm.op_return(b);
+    wasm.op_end(b);
+
+    // Worklist full: defer tracing this object's children until a refill.
+    wasm.op_local_get(b, 2);
+    wasm.op_local_get(b, 3);
+    wasm.op_i32_const(b, 3);
+    wasm.op_i32_or(b);
+    wasm.op_i32_store(b, 4);
+    wasm.op_i32_const(b, MEM_MARK_OVERFLOW);
+    wasm.op_i32_const(b, 1);
+    wasm.op_i32_store(b, 0);
+    wasm.op_local_get(b, 1);
+    wasm.set_func_body(ctx.mod, ctx.fn_gc_mark_val, 2, 0, 0, b);
+}
+
+// Only executed if a mark step filled the worklist. A deferred object keeps
+// both its live bit and the pending bit until it can be queued for tracing.
+waza emit_rt_gc_refill(ctx: WasmCtx) -> unit {
+    // Locals: next worklist address, object pointer, object flags.
+    kaku b: []uint8 = [];
+    wasm.op_i32_const(b, MEM_MARK_BASE);
+    wasm.op_local_set(b, 0);
+    wasm.op_i32_const(b, MEM_MARK_OVERFLOW);
+    wasm.op_i32_load(b, 0);
+    wasm.op_i32_eqz(b);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 0);
+        wasm.op_return(b);
+    wasm.op_end(b);
+    wasm.op_i32_const(b, MEM_MARK_OVERFLOW);
+    wasm.op_i32_const(b, 0);
+    wasm.op_i32_store(b, 0);
+    wasm.op_global_get(b, ctx.g_gc_head);
+    wasm.op_local_set(b, 1);
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 1);
+        wasm.op_i32_eqz(b);
+        wasm.op_br_if(b, 1);
+        wasm.op_local_get(b, 1);
+        wasm.op_i32_load(b, 4);
+        wasm.op_local_tee(b, 2);
+        wasm.op_i32_const(b, 2);
+        wasm.op_i32_and(b);
+        wasm.op_if(b, wasm.BLOCK_VOID);
+            wasm.op_local_get(b, 0);
+            wasm.op_i32_const(b, MEM_MARK_END);
+            wasm.op_i32_eq(b);
+            wasm.op_if(b, wasm.BLOCK_VOID);
+                wasm.op_i32_const(b, MEM_MARK_OVERFLOW);
+                wasm.op_i32_const(b, 1);
+                wasm.op_i32_store(b, 0);
+                wasm.op_local_get(b, 0);
+                wasm.op_return(b);
+            wasm.op_end(b);
+            wasm.op_local_get(b, 1);
+            wasm.op_local_get(b, 2);
+            wasm.op_i32_const(b, -3);
+            wasm.op_i32_and(b);
+            wasm.op_i32_store(b, 4);
+            wasm.op_local_get(b, 0);
+            wasm.op_local_get(b, 1);
+            wasm.op_i32_store(b, 0);
+            wasm.op_local_get(b, 0);
+            wasm.op_i32_const(b, 4);
+            wasm.op_i32_add(b);
+            wasm.op_local_set(b, 0);
+        wasm.op_end(b);
+        wasm.op_local_get(b, 1);
+        wasm.op_i32_load(b, 8);
+        wasm.op_local_set(b, 1);
+        wasm.op_br(b, 0);
+    wasm.op_end(b);
+    wasm.op_end(b);
+    wasm.op_local_get(b, 0);
+    wasm.set_func_body(ctx.mod, ctx.fn_gc_refill, 3, 0, 0, b);
+}
+
+
+// rt_gc_collect() -> void
+// Exact mark-and-sweep collector:
+//   1. Scan reference globals
+//   2. Scan shadow root stack [MEM_SHADOW_BASE .. G_SHADOW_SP)
+//   3. Drain mark worklist tracing each object kind
+//   4. Sweep G_GC_HEAD, linking unmarked blocks into G_FREE_HEAD
+waza emit_rt_gc_collect(ctx: WasmCtx) -> unit {
+    // locals i32:
+    //   0=work_sp, 1=i, 2=limit, 3=ptr, 4=kind, 5=aux, 6=sub, 7=prev, 8=next, 9=flags, 10=live_bytes
+    kaku b: []uint8 = [];
+
+    wasm.op_i32_const(b, MEM_MARK_BASE);
+    wasm.op_local_set(b, 0);
+
+    // 1. Scan globals
+    wasm.op_i32_const(b, 0);
+    wasm.op_local_set(b, 1);
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 1);
+        wasm.op_global_get(b, ctx.g_global_count);
+        wasm.op_i32_ge_u(b);
+        wasm.op_br_if(b, 1);
+        // if byte[g_global_refs_base + i] != 0
+        wasm.op_global_get(b, ctx.g_global_refs_base);
+        wasm.op_local_get(b, 1);
+        wasm.op_i32_add(b);
+        wasm.op_i32_load8_u(b, 0);
+        wasm.op_if(b, wasm.BLOCK_VOID);
+            wasm.op_i32_const(b, MEM_GLOBALS);
+            wasm.op_local_get(b, 1);
+            wasm.op_i32_const(b, 3);
+            wasm.op_i32_shl(b);
+            wasm.op_i32_add(b);
+            wasm.op_i64_load(b, 0);
+            wasm.op_local_get(b, 0);
+            wasm.op_call(b, ctx.fn_gc_mark_val);
+            wasm.op_local_set(b, 0);
+        wasm.op_end(b);
+        wasm.op_local_get(b, 1);
+        wasm.op_i32_const(b, 1);
+        wasm.op_i32_add(b);
+        wasm.op_local_set(b, 1);
+        wasm.op_br(b, 0);
+    wasm.op_end(b);
+    wasm.op_end(b);
+
+    // 2. Scan shadow stack [MEM_SHADOW_BASE .. G_SHADOW_SP)
+    wasm.op_i32_const(b, MEM_SHADOW_BASE);
+    wasm.op_local_set(b, 1);
+    wasm.op_global_get(b, ctx.g_shadow_sp);
+    wasm.op_local_set(b, 2);
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 1);
+        wasm.op_local_get(b, 2);
+        wasm.op_i32_ge_u(b);
+        wasm.op_br_if(b, 1);
+        wasm.op_local_get(b, 1);
+        wasm.op_i64_load(b, 0);
+        wasm.op_local_get(b, 0);
+        wasm.op_call(b, ctx.fn_gc_mark_val);
+        wasm.op_local_set(b, 0);
+        wasm.op_local_get(b, 1);
+        wasm.op_i32_const(b, 8);
+        wasm.op_i32_add(b);
+        wasm.op_local_set(b, 1);
+        wasm.op_br(b, 0);
+    wasm.op_end(b);
+    wasm.op_end(b);
+
+    // 3. Drain the worklist, refilling it if objects were deferred.
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_block(b, wasm.BLOCK_VOID);
+        wasm.op_loop(b, wasm.BLOCK_VOID);
+            wasm.op_local_get(b, 0);
+            wasm.op_i32_const(b, MEM_MARK_BASE);
+            wasm.op_i32_le_u(b);
+            wasm.op_br_if(b, 1);
+            // pop ptr
+            wasm.op_local_get(b, 0);
+            wasm.op_i32_const(b, 4);
+            wasm.op_i32_sub(b);
+            wasm.op_local_tee(b, 0);
+            wasm.op_i32_load(b, 0);
+            wasm.op_local_set(b, 3);
+            wasm.op_local_get(b, 3);
+            wasm.op_i32_load(b, 0);
+            wasm.op_local_set(b, 4); // kind
+            wasm.op_local_get(b, 3);
+            wasm.op_i32_load(b, 12);
+            wasm.op_local_set(b, 5); // aux
+
+            // OBJ_ARRAY: mark data_ptr; if (aux & 1) mark all length i64 elements
+            wasm.op_local_get(b, 4);
+            wasm.op_i32_const(b, OBJ_ARRAY);
+            wasm.op_i32_eq(b);
+            wasm.op_if(b, wasm.BLOCK_VOID);
+                wasm.op_local_get(b, 3);
+                wasm.op_i32_load(b, 24); // data_ptr
+                wasm.op_local_tee(b, 6);
+                wasm.op_if(b, wasm.BLOCK_VOID);
+                    wasm.op_local_get(b, 6);
+                    wasm.op_i64_extend_i32_u(b);
+                    wasm.op_local_get(b, 0);
+                    wasm.op_call(b, ctx.fn_gc_mark_val);
+                    wasm.op_local_set(b, 0);
+                    // if elem_is_ref (aux & 1)
+                    wasm.op_local_get(b, 5);
+                    wasm.op_i32_const(b, 1);
+                    wasm.op_i32_and(b);
+                    wasm.op_if(b, wasm.BLOCK_VOID);
+                        wasm.op_i32_const(b, 0);
+                        wasm.op_local_set(b, 1);
+                        wasm.op_local_get(b, 3);
+                        wasm.op_i32_load(b, 16); // length
+                        wasm.op_local_set(b, 2);
+                        wasm.op_block(b, wasm.BLOCK_VOID);
+                        wasm.op_loop(b, wasm.BLOCK_VOID);
+                            wasm.op_local_get(b, 1);
+                            wasm.op_local_get(b, 2);
+                            wasm.op_i32_ge_u(b);
+                            wasm.op_br_if(b, 1);
+                            wasm.op_local_get(b, 6);
+                            wasm.op_local_get(b, 1);
+                            wasm.op_i32_const(b, 3);
+                            wasm.op_i32_shl(b);
+                            wasm.op_i32_add(b);
+                            wasm.op_i64_load(b, 16);
+                            wasm.op_local_get(b, 0);
+                            wasm.op_call(b, ctx.fn_gc_mark_val);
+                            wasm.op_local_set(b, 0);
+                            wasm.op_local_get(b, 1);
+                            wasm.op_i32_const(b, 1);
+                            wasm.op_i32_add(b);
+                            wasm.op_local_set(b, 1);
+                            wasm.op_br(b, 0);
+                        wasm.op_end(b);
+                        wasm.op_end(b);
+                    wasm.op_end(b);
+                wasm.op_end(b);
+            wasm.op_end(b);
+
+            // OBJ_STRUCT: aux=field_count; fields at [ptr+16+i*8], ref_bytes at [ptr+16+aux*8+i]
+            wasm.op_local_get(b, 4);
+            wasm.op_i32_const(b, OBJ_STRUCT);
+            wasm.op_i32_eq(b);
+            wasm.op_if(b, wasm.BLOCK_VOID);
+                wasm.op_i32_const(b, 0);
+                wasm.op_local_set(b, 1);
+                wasm.op_local_get(b, 3);
+                wasm.op_i32_const(b, 16);
+                wasm.op_i32_add(b);
+                wasm.op_local_get(b, 5);
+                wasm.op_i32_const(b, 3);
+                wasm.op_i32_shl(b);
+                wasm.op_i32_add(b);
+                wasm.op_local_set(b, 6); // ref_bytes base
+                wasm.op_block(b, wasm.BLOCK_VOID);
+                wasm.op_loop(b, wasm.BLOCK_VOID);
+                    wasm.op_local_get(b, 1);
+                    wasm.op_local_get(b, 5);
+                    wasm.op_i32_ge_u(b);
+                    wasm.op_br_if(b, 1);
+                    wasm.op_local_get(b, 6);
+                    wasm.op_local_get(b, 1);
+                    wasm.op_i32_add(b);
+                    wasm.op_i32_load8_u(b, 0);
+                    wasm.op_if(b, wasm.BLOCK_VOID);
+                        wasm.op_local_get(b, 3);
+                        wasm.op_local_get(b, 1);
+                        wasm.op_i32_const(b, 3);
+                        wasm.op_i32_shl(b);
+                        wasm.op_i32_add(b);
+                        wasm.op_i64_load(b, 16);
+                        wasm.op_local_get(b, 0);
+                        wasm.op_call(b, ctx.fn_gc_mark_val);
+                        wasm.op_local_set(b, 0);
+                    wasm.op_end(b);
+                    wasm.op_local_get(b, 1);
+                    wasm.op_i32_const(b, 1);
+                    wasm.op_i32_add(b);
+                    wasm.op_local_set(b, 1);
+                    wasm.op_br(b, 0);
+                wasm.op_end(b);
+                wasm.op_end(b);
+            wasm.op_end(b);
+
+            // OBJ_ENUM: aux=payload_count; payloads at [ptr+24+i*8], ref_bytes at [ptr+24+aux*8+i]
+            wasm.op_local_get(b, 4);
+            wasm.op_i32_const(b, OBJ_ENUM);
+            wasm.op_i32_eq(b);
+            wasm.op_if(b, wasm.BLOCK_VOID);
+                wasm.op_i32_const(b, 0);
+                wasm.op_local_set(b, 1);
+                wasm.op_local_get(b, 3);
+                wasm.op_i32_const(b, 24);
+                wasm.op_i32_add(b);
+                wasm.op_local_get(b, 5);
+                wasm.op_i32_const(b, 3);
+                wasm.op_i32_shl(b);
+                wasm.op_i32_add(b);
+                wasm.op_local_set(b, 6);
+                wasm.op_block(b, wasm.BLOCK_VOID);
+                wasm.op_loop(b, wasm.BLOCK_VOID);
+                    wasm.op_local_get(b, 1);
+                    wasm.op_local_get(b, 5);
+                    wasm.op_i32_ge_u(b);
+                    wasm.op_br_if(b, 1);
+                    wasm.op_local_get(b, 6);
+                    wasm.op_local_get(b, 1);
+                    wasm.op_i32_add(b);
+                    wasm.op_i32_load8_u(b, 0);
+                    wasm.op_if(b, wasm.BLOCK_VOID);
+                        wasm.op_local_get(b, 3);
+                        wasm.op_local_get(b, 1);
+                        wasm.op_i32_const(b, 3);
+                        wasm.op_i32_shl(b);
+                        wasm.op_i32_add(b);
+                        wasm.op_i64_load(b, 24);
+                        wasm.op_local_get(b, 0);
+                        wasm.op_call(b, ctx.fn_gc_mark_val);
+                        wasm.op_local_set(b, 0);
+                    wasm.op_end(b);
+                    wasm.op_local_get(b, 1);
+                    wasm.op_i32_const(b, 1);
+                    wasm.op_i32_add(b);
+                    wasm.op_local_set(b, 1);
+                    wasm.op_br(b, 0);
+                wasm.op_end(b);
+                wasm.op_end(b);
+            wasm.op_end(b);
+
+            // OBJ_CLOSURE: aux=capture_count; captures (all cell ptrs) at [ptr+24+i*8]
+            wasm.op_local_get(b, 4);
+            wasm.op_i32_const(b, OBJ_CLOSURE);
+            wasm.op_i32_eq(b);
+            wasm.op_if(b, wasm.BLOCK_VOID);
+                wasm.op_i32_const(b, 0);
+                wasm.op_local_set(b, 1);
+                wasm.op_block(b, wasm.BLOCK_VOID);
+                wasm.op_loop(b, wasm.BLOCK_VOID);
+                    wasm.op_local_get(b, 1);
+                    wasm.op_local_get(b, 5);
+                    wasm.op_i32_ge_u(b);
+                    wasm.op_br_if(b, 1);
+                    wasm.op_local_get(b, 3);
+                    wasm.op_local_get(b, 1);
+                    wasm.op_i32_const(b, 3);
+                    wasm.op_i32_shl(b);
+                    wasm.op_i32_add(b);
+                    wasm.op_i64_load(b, 24);
+                    wasm.op_local_get(b, 0);
+                    wasm.op_call(b, ctx.fn_gc_mark_val);
+                    wasm.op_local_set(b, 0);
+                    wasm.op_local_get(b, 1);
+                    wasm.op_i32_const(b, 1);
+                    wasm.op_i32_add(b);
+                    wasm.op_local_set(b, 1);
+                    wasm.op_br(b, 0);
+                wasm.op_end(b);
+                wasm.op_end(b);
+            wasm.op_end(b);
+
+            // OBJ_CELL: if aux != 0 mark [ptr+16]
+            wasm.op_local_get(b, 4);
+            wasm.op_i32_const(b, OBJ_CELL);
+            wasm.op_i32_eq(b);
+            wasm.op_if(b, wasm.BLOCK_VOID);
+                wasm.op_local_get(b, 5);
+                wasm.op_if(b, wasm.BLOCK_VOID);
+                    wasm.op_local_get(b, 3);
+                    wasm.op_i64_load(b, 16);
+                    wasm.op_local_get(b, 0);
+                    wasm.op_call(b, ctx.fn_gc_mark_val);
+                    wasm.op_local_set(b, 0);
+                wasm.op_end(b);
+            wasm.op_end(b);
+
+            // OBJ_MAP: mark buckets_ptr + every entry chain + ref keys/values
+            wasm.op_local_get(b, 4);
+            wasm.op_i32_const(b, OBJ_MAP);
+            wasm.op_i32_eq(b);
+            wasm.op_if(b, wasm.BLOCK_VOID);
+                wasm.op_local_get(b, 3);
+                wasm.op_i32_load(b, 24); // buckets_ptr
+                wasm.op_local_tee(b, 6);
+                wasm.op_if(b, wasm.BLOCK_VOID);
+                    wasm.op_local_get(b, 6);
+                    wasm.op_i64_extend_i32_u(b);
+                    wasm.op_local_get(b, 0);
+                    wasm.op_call(b, ctx.fn_gc_mark_val);
+                    wasm.op_local_set(b, 0);
+                    wasm.op_i32_const(b, 0);
+                    wasm.op_local_set(b, 1);
+                    wasm.op_local_get(b, 3);
+                    wasm.op_i32_load(b, 20); // bucket_cap
+                    wasm.op_local_set(b, 2);
+                    wasm.op_block(b, wasm.BLOCK_VOID);
+                    wasm.op_loop(b, wasm.BLOCK_VOID);
+                        wasm.op_local_get(b, 1);
+                        wasm.op_local_get(b, 2);
+                        wasm.op_i32_ge_u(b);
+                        wasm.op_br_if(b, 1);
+                        // walk entry chain at buckets_ptr + 16 + i*4
+                        wasm.op_local_get(b, 6);
+                        wasm.op_local_get(b, 1);
+                        wasm.op_i32_const(b, 2);
+                        wasm.op_i32_shl(b);
+                        wasm.op_i32_add(b);
+                        wasm.op_i32_load(b, 16);
+                        wasm.op_local_set(b, 8);
+                        wasm.op_block(b, wasm.BLOCK_VOID);
+                        wasm.op_loop(b, wasm.BLOCK_VOID);
+                            wasm.op_local_get(b, 8);
+                            wasm.op_i32_eqz(b);
+                            wasm.op_br_if(b, 1);
+                            // mark entry itself
+                            wasm.op_local_get(b, 8);
+                            wasm.op_i64_extend_i32_u(b);
+                            wasm.op_local_get(b, 0);
+                            wasm.op_call(b, ctx.fn_gc_mark_val);
+                            wasm.op_local_set(b, 0);
+                            // if key_is_ref (aux & 1)
+                            wasm.op_local_get(b, 5);
+                            wasm.op_i32_const(b, 1);
+                            wasm.op_i32_and(b);
+                            wasm.op_if(b, wasm.BLOCK_VOID);
+                                wasm.op_local_get(b, 8);
+                                wasm.op_i64_load(b, 16);
+                                wasm.op_local_get(b, 0);
+                                wasm.op_call(b, ctx.fn_gc_mark_val);
+                                wasm.op_local_set(b, 0);
+                            wasm.op_end(b);
+                            // if val_is_ref (aux & 2)
+                            wasm.op_local_get(b, 5);
+                            wasm.op_i32_const(b, 2);
+                            wasm.op_i32_and(b);
+                            wasm.op_if(b, wasm.BLOCK_VOID);
+                                wasm.op_local_get(b, 8);
+                                wasm.op_i64_load(b, 24);
+                                wasm.op_local_get(b, 0);
+                                wasm.op_call(b, ctx.fn_gc_mark_val);
+                                wasm.op_local_set(b, 0);
+                            wasm.op_end(b);
+                            wasm.op_local_get(b, 8);
+                            wasm.op_i32_load(b, 32); // next_entry
+                            wasm.op_local_set(b, 8);
+                            wasm.op_br(b, 0);
+                        wasm.op_end(b);
+                        wasm.op_end(b);
+                        wasm.op_local_get(b, 1);
+                        wasm.op_i32_const(b, 1);
+                        wasm.op_i32_add(b);
+                        wasm.op_local_set(b, 1);
+                        wasm.op_br(b, 0);
+                    wasm.op_end(b);
+                    wasm.op_end(b);
+                wasm.op_end(b);
+            wasm.op_end(b);
+
+            wasm.op_br(b, 0);
+        wasm.op_end(b);
+        wasm.op_end(b);
+        wasm.op_call(b, ctx.fn_gc_refill);
+        wasm.op_local_tee(b, 0);
+        wasm.op_i32_const(b, MEM_MARK_BASE);
+        wasm.op_i32_gt_u(b);
+        wasm.op_br_if(b, 0);
+    wasm.op_end(b);
+
+    // 4. Sweep G_GC_HEAD
+    wasm.op_i32_const(b, 0);
+    wasm.op_local_set(b, 7); // prev = 0
+    wasm.op_i32_const(b, 0);
+    wasm.op_local_set(b, 10); // live_bytes = 0
+    wasm.op_global_get(b, ctx.g_gc_head);
+    wasm.op_local_set(b, 3); // ptr
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 3);
+        wasm.op_i32_eqz(b);
+        wasm.op_br_if(b, 1);
+        wasm.op_local_get(b, 3);
+        wasm.op_i32_load(b, 8);
+        wasm.op_local_set(b, 8); // next
+        wasm.op_local_get(b, 3);
+        wasm.op_i32_load(b, 4);
+        wasm.op_local_tee(b, 9); // flags
+        wasm.op_i32_const(b, 1);
+        wasm.op_i32_and(b);
+        wasm.op_if(b, wasm.BLOCK_VOID);
+            // live: clear mark bit, add to live_bytes, advance prev
+            wasm.op_local_get(b, 3);
+            wasm.op_local_get(b, 9);
+            wasm.op_i32_const(b, -2); // ~1
+            wasm.op_i32_and(b);
+            wasm.op_local_tee(b, 9);
+            wasm.op_i32_store(b, 4);
+            wasm.op_local_get(b, 10);
+            wasm.op_local_get(b, 9);
+            wasm.op_i32_add(b);
+            wasm.op_local_set(b, 10);
+            wasm.op_local_get(b, 3);
+            wasm.op_local_set(b, 7);
+        wasm.op_else(b);
+            // dead: unlink from G_GC_HEAD
+            wasm.op_local_get(b, 7);
+            wasm.op_if(b, wasm.BLOCK_VOID);
+                wasm.op_local_get(b, 7);
+                wasm.op_local_get(b, 8);
+                wasm.op_i32_store(b, 8);
+            wasm.op_else(b);
+                wasm.op_local_get(b, 8);
+                wasm.op_global_set(b, ctx.g_gc_head);
+            wasm.op_end(b);
+            // push onto G_FREE_HEAD
+            wasm.op_local_get(b, 3);
+            wasm.op_global_get(b, ctx.g_free_head);
+            wasm.op_i32_store(b, 8);
+            wasm.op_local_get(b, 3);
+            wasm.op_global_set(b, ctx.g_free_head);
+        wasm.op_end(b);
+        wasm.op_local_get(b, 8);
+        wasm.op_local_set(b, 3);
+        wasm.op_br(b, 0);
+    wasm.op_end(b);
+    wasm.op_end(b);
+
+    // Reset alloc counter and adapt threshold (unless gc_stress)
+    wasm.op_i32_const(b, 0);
+    wasm.op_global_set(b, ctx.g_alloc_bytes);
+    moshi (!ctx.gc_stress) {
+        // threshold = max(1 MiB, live_bytes * 2)
+        wasm.op_local_get(b, 10);
+        wasm.op_i32_const(b, 1);
+        wasm.op_i32_shl(b);
+        wasm.op_local_tee(b, 10);
+        wasm.op_i32_const(b, 1048576);
+        wasm.op_i32_lt_u(b);
+        wasm.op_if(b, wasm.BLOCK_VOID);
+            wasm.op_i32_const(b, 1048576);
+            wasm.op_local_set(b, 10);
+        wasm.op_end(b);
+        wasm.op_local_get(b, 10);
+        wasm.op_global_set(b, ctx.g_gc_threshold);
+    }
+
+    wasm.set_func_body(ctx.mod, ctx.fn_gc_collect, 11, 0, 0, b);
+}
+
+// rt_alloc(kind: i32, payload_bytes: i32, aux: i32) -> ptr: i32
+// Allocates 16 + align8(payload_bytes) bytes, zeroing the payload and linking
+// into G_GC_HEAD. Reuses suitable blocks from G_FREE_HEAD before bumping/growing.
+waza emit_rt_alloc(ctx: WasmCtx) -> unit {
+    // params: 0=kind(i32), 1=payload_bytes(i32), 2=aux(i32)
+    // locals i32: 3=total, 4=ptr, 5=prev, 6=cur, 7=cur_size, 8=mem_end, 9=need_pages, 10=zi
+    kaku b: []uint8 = [];
+
+    wasm.op_local_get(b, 1);
+    wasm.op_i32_const(b, MAX_MEMORY_BYTES - 24);
+    wasm.op_i32_gt_u(b);
+    emit_collection_guard(b, ctx, LIT_OOM_OFF, 19);
+
+    // total = 16 + ((payload_bytes + 7) & ~7)
+    wasm.op_local_get(b, 1);
+    wasm.op_i32_const(b, 7);
+    wasm.op_i32_add(b);
+    wasm.op_i32_const(b, -8);
+    wasm.op_i32_and(b);
+    wasm.op_i32_const(b, 16);
+    wasm.op_i32_add(b);
+    wasm.op_local_set(b, 3);
+
+    // Check GC trigger
+    wasm.op_global_get(b, ctx.g_alloc_bytes);
+    wasm.op_local_get(b, 3);
+    wasm.op_i32_add(b);
+    wasm.op_global_set(b, ctx.g_alloc_bytes);
+    wasm.op_global_get(b, ctx.g_alloc_bytes);
+    wasm.op_global_get(b, ctx.g_gc_threshold);
+    wasm.op_i32_ge_u(b);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_call(b, ctx.fn_gc_collect);
+    wasm.op_end(b);
+
+    // First-fit search in G_FREE_HEAD (exact or within 2x size)
+    wasm.op_i32_const(b, 0);
+    wasm.op_local_set(b, 4); // ptr = 0
+    wasm.op_i32_const(b, 0);
+    wasm.op_local_set(b, 5); // prev = 0
+    wasm.op_global_get(b, ctx.g_free_head);
+    wasm.op_local_set(b, 6); // cur
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 6);
+        wasm.op_i32_eqz(b);
+        wasm.op_br_if(b, 1);
+        wasm.op_local_get(b, 6);
+        wasm.op_i32_load(b, 4);
+        wasm.op_local_tee(b, 7);
+        wasm.op_local_get(b, 3);
+        wasm.op_i32_ge_u(b);
+        wasm.op_if(b, wasm.BLOCK_VOID);
+            // Reuse if cur_size <= total * 2 + 64 (avoid huge fragmentation)
+            wasm.op_local_get(b, 7);
+            wasm.op_local_get(b, 3);
+            wasm.op_i32_const(b, 1);
+            wasm.op_i32_shl(b);
+            wasm.op_i32_const(b, 64);
+            wasm.op_i32_add(b);
+            wasm.op_i32_le_u(b);
+            wasm.op_if(b, wasm.BLOCK_VOID);
+                // Unlink cur from free list
+                wasm.op_local_get(b, 5);
+                wasm.op_if(b, wasm.BLOCK_VOID);
+                    wasm.op_local_get(b, 5);
+                    wasm.op_local_get(b, 6);
+                    wasm.op_i32_load(b, 8);
+                    wasm.op_i32_store(b, 8);
+                wasm.op_else(b);
+                    wasm.op_local_get(b, 6);
+                    wasm.op_i32_load(b, 8);
+                    wasm.op_global_set(b, ctx.g_free_head);
+                wasm.op_end(b);
+                wasm.op_local_get(b, 6);
+                wasm.op_local_set(b, 4);
+                wasm.op_local_get(b, 7);
+                wasm.op_local_set(b, 3); // preserve actual block capacity
+                wasm.op_br(b, 3);
+            wasm.op_end(b);
+        wasm.op_end(b);
+        wasm.op_local_get(b, 6);
+        wasm.op_local_set(b, 5);
+        wasm.op_local_get(b, 6);
+        wasm.op_i32_load(b, 8);
+        wasm.op_local_set(b, 6);
+        wasm.op_br(b, 0);
+    wasm.op_end(b);
+    wasm.op_end(b);
+
+    // If not found in free list, bump allocate (growing memory if needed)
+    wasm.op_local_get(b, 4);
+    wasm.op_i32_eqz(b);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_global_get(b, ctx.g_heap_ptr);
+        wasm.op_local_set(b, 4);
+        wasm.op_memory_size(b);
+        wasm.op_i32_const(b, 16);
+        wasm.op_i32_shl(b);
+        wasm.op_local_set(b, 8); // mem_end
+        wasm.op_local_get(b, 4);
+        wasm.op_local_get(b, 3);
+        wasm.op_i32_add(b);
+        wasm.op_local_get(b, 8);
+        wasm.op_i32_gt_u(b);
+        wasm.op_if(b, wasm.BLOCK_VOID);
+            // Use the exact page requirement near the upper memory bound.
+            wasm.op_local_get(b, 4);
+            wasm.op_local_get(b, 3);
+            wasm.op_i32_add(b);
+            wasm.op_i32_const(b, MAX_MEMORY_BYTES);
+            wasm.op_i32_gt_u(b);
+            emit_collection_guard(b, ctx, LIT_OOM_OFF, 19);
+            // need_pages = ((ptr + total - mem_end) + 65535) >> 16
+            wasm.op_local_get(b, 4);
+            wasm.op_local_get(b, 3);
+            wasm.op_i32_add(b);
+            wasm.op_local_get(b, 8);
+            wasm.op_i32_sub(b);
+            wasm.op_i32_const(b, 65535);
+            wasm.op_i32_add(b);
+            wasm.op_i32_const(b, 16);
+            wasm.op_i32_shr_u(b);
+            wasm.op_local_tee(b, 9);
+            wasm.op_i32_const(b, 16);
+            wasm.op_i32_lt_u(b);
+            wasm.op_local_get(b, 8);
+            wasm.op_i32_const(b, MAX_MEMORY_BYTES - 1048576);
+            wasm.op_i32_le_u(b);
+            wasm.op_i32_and(b);
+            wasm.op_if(b, wasm.BLOCK_VOID);
+                wasm.op_i32_const(b, 16);
+                wasm.op_local_set(b, 9);
+            wasm.op_end(b);
+            wasm.op_local_get(b, 9);
+            wasm.op_memory_grow(b);
+            wasm.op_i32_const(b, -1);
+            wasm.op_i32_eq(b);
+            wasm.op_if(b, wasm.BLOCK_VOID);
+                wasm.op_i32_const(b, LIT_OOM_OFF);
+                wasm.op_i32_const(b, 19);
+                wasm.op_call(b, ctx.fn_trap);
+            wasm.op_end(b);
+        wasm.op_end(b);
+        wasm.op_local_get(b, 4);
+        wasm.op_local_get(b, 3);
+        wasm.op_i32_add(b);
+        wasm.op_global_set(b, ctx.g_heap_ptr);
+    wasm.op_end(b);
+
+    // Initialize header
+    wasm.op_local_get(b, 4);
+    wasm.op_local_get(b, 0);
+    wasm.op_i32_store(b, 0); // kind
+    wasm.op_local_get(b, 4);
+    wasm.op_local_get(b, 3);
+    wasm.op_i32_store(b, 4); // size (mark=0)
+    wasm.op_local_get(b, 4);
+    wasm.op_global_get(b, ctx.g_gc_head);
+    wasm.op_i32_store(b, 8); // next_obj
+    wasm.op_local_get(b, 4);
+    wasm.op_local_get(b, 2);
+    wasm.op_i32_store(b, 12); // aux
+    wasm.op_local_get(b, 4);
+    wasm.op_global_set(b, ctx.g_gc_head);
+
+    // Zero payload [ptr+16 .. ptr+total) in 8-byte chunks
+    wasm.op_i32_const(b, 16);
+    wasm.op_local_set(b, 10);
+    wasm.op_block(b, wasm.BLOCK_VOID);
+    wasm.op_loop(b, wasm.BLOCK_VOID);
+        wasm.op_local_get(b, 10);
+        wasm.op_local_get(b, 3);
+        wasm.op_i32_ge_u(b);
+        wasm.op_br_if(b, 1);
+        wasm.op_local_get(b, 4);
+        wasm.op_local_get(b, 10);
+        wasm.op_i32_add(b);
+        wasm.op_i64_const(b, 0);
+        wasm.op_i64_store(b, 0);
+        wasm.op_local_get(b, 10);
+        wasm.op_i32_const(b, 8);
+        wasm.op_i32_add(b);
+        wasm.op_local_set(b, 10);
+        wasm.op_br(b, 0);
+    wasm.op_end(b);
+    wasm.op_end(b);
+
+    wasm.op_local_get(b, 4);
+    wasm.set_func_body(ctx.mod, ctx.fn_alloc, 8, 0, 0, b);
+}
+
+// rt_box(val: i64) -> box_ptr: i64
+waza emit_rt_box(ctx: WasmCtx) -> unit {
+    // param 0: val(i64); local i32: 1=ptr
+    kaku b: []uint8 = [];
+    wasm.op_i32_const(b, OBJ_BOX);
+    wasm.op_i32_const(b, 8);
+    wasm.op_i32_const(b, 0);
+    wasm.op_call(b, ctx.fn_alloc);
+    wasm.op_local_tee(b, 1);
+    wasm.op_local_get(b, 0);
+    wasm.op_i64_store(b, 16);
+    wasm.op_local_get(b, 1);
+    wasm.op_i64_extend_i32_u(b);
+    wasm.set_func_body(ctx.mod, ctx.fn_box, 1, 0, 0, b);
+}
+
+// rt_unbox(ptr: i64) -> val: i64 (traps on nil)
+waza emit_rt_unbox(ctx: WasmCtx) -> unit {
+    kaku b: []uint8 = [];
+    wasm.op_local_get(b, 0);
+    wasm.op_i64_eqz(b);
+    wasm.op_if(b, wasm.BLOCK_VOID);
+        wasm.op_i32_const(b, LIT_NIL_OFF);
+        wasm.op_i32_const(b, 19);
+        wasm.op_call(b, ctx.fn_trap);
+    wasm.op_end(b);
+    wasm.op_local_get(b, 0);
+    wasm.op_i32_wrap_i64(b);
+    wasm.op_i64_load(b, 16);
+    wasm.set_func_body(ctx.mod, ctx.fn_unbox, 0, 0, 0, b);
+}
