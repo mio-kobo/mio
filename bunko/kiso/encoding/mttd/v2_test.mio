@@ -1,0 +1,104 @@
+yobu "kiso/array";
+yobu "kiso/testing";
+
+waza v2_example(producers: int64, capacities: []int64, budget: int64) -> V2Config {
+    kaesu V2Config { producers: producers, budget: budget, capacities: capacities,
+        flags: 3, tick_hz: 24000000, runtime: "0123456789abcdef",
+        build: "abcdefghijklmnopqrstuvwx", sealed: hai };
+}
+
+waza test_v2_header_exposes_checked_class_offsets() -> unit {
+    kaku cfg = v2_example(129, [128, 128, 64, 64], v2_default_budget);
+    kaku encoded = encode_v2_header(cfg);
+    testing.expect(encoded.error == header_ok && len(encoded.data) == 320, "bounded header");
+    kaku parsed = decode_v2_header(encoded.data, len(encoded.data)).header;
+    moshi (parsed == mu) { testing.fail("decode a threaded recorder header"); kaesu; }
+    testing.expect(parsed.producers == 129 && parsed.stride == 31040 && parsed.total == 4004480,
+        "all worker and class headers count against the budget");
+    testing.expect(parsed.budget == cfg.budget && parsed.flags == 3 && parsed.tick_hz == cfg.tick_hz,
+        "preserve budget and observation configuration");
+    testing.expect(parsed.build == cfg.build && parsed.runtime == cfg.runtime && parsed.sealed,
+        "preserve full-width text and completion word");
+    kaku expected = [64, 10368, 20672, 25856];
+    kaku i = 0;
+    aida (i < 4) {
+        testing.expect(parsed.offsets[i] == expected[i] && parsed.capacities[i] == cfg.capacities[i],
+            "placement of each class header");
+        i = i + 1;
+    }
+}
+
+waza test_v2_encoding_and_decoding_own_their_storage() -> unit {
+    kaku caps = [1, 2, 4, 8];
+    kaku cfg = v2_example(1, caps, 1840);
+    kaku first = encode_v2_header(cfg);
+    kaku second = encode_v2_header(cfg);
+    moshi (first.error != header_ok || second.error != header_ok) {
+        testing.fail("exact fit for all class headers and rows"); kaesu;
+    }
+    kaku original = array.clone(first.data);
+    kaku left = decode_v2_header(first.data, 320).header;
+    kaku right = decode_v2_header(first.data, 320).header;
+    moshi (left == mu) { testing.fail("decode exact fit"); kaesu; }
+    moshi (right == mu) { testing.fail("decode exact fit again"); kaesu; }
+    kaku capacities = left.capacities;
+    kaku offsets = left.offsets;
+    capacities[0] = 99;
+    offsets[0] = 98;
+    kaku i = 0;
+    aida (i < len(original)) {
+        testing.expect(first.data[i] == original[i], "decoding leaves input bytes intact");
+        i = i + 1;
+    }
+    first.data[0] = uint8(0);
+    testing.expect(second.data[0] == uint8(77) && caps[0] == 1 && right.capacities[0] == 1 &&
+        right.offsets[0] == 64, "each result owns its buffers");
+}
+
+waza test_v2_encoding_refuses_unrepresentable_geometry() -> unit {
+    kaku caps = [1, 2, 4, 8];
+    kaku cases = [v2_example(1, caps, 1839), v2_example(1, caps, v2_max_budget + 1),
+        v2_example(2, caps, v2_default_budget), v2_example(1, [1, 2, 4], 1840),
+        v2_example(1, [1, 2, 4, 0], 1840), v2_example(1, [1, 2, 4, 7], 1840),
+        v2_example(129, [1, 1, 1, 4611686018427387904], v2_max_budget)];
+    kaku i = 0;
+    aida (i < len(cases)) {
+        kaku rejected = encode_v2_header(cases[i]);
+        testing.expect(rejected.error == header_invalid && len(rejected.data) == 0, "invalid geometry");
+        i = i + 1;
+    }
+}
+
+waza v2_metadata(runtime: string, build: string, flags: int64, hz: int64) -> V2Config {
+    kaesu V2Config { producers: 1, budget: v2_default_budget, capacities: [1, 1, 1, 1],
+        flags: flags, tick_hz: hz, runtime: runtime, build: build, sealed: iie };
+}
+
+waza test_v2_encoding_refuses_unrepresentable_metadata() -> unit {
+    kaku cases = [v2_metadata("0123456789abcdefg", "mio", 0, 1),
+        v2_metadata("mio", "embedded\ncontrol", 0, 1), v2_metadata("mio", "mio", 4, 1),
+        v2_metadata("mio", "mio", 0, 0), v2_metadata("", "mio", 0, 1)];
+    kaku i = 0;
+    aida (i < len(cases)) {
+        kaku result = encode_v2_header(cases[i]);
+        testing.expect(result.error == header_invalid && len(result.data) == 0, "invalid metadata");
+        i = i + 1;
+    }
+}
+
+waza test_v2_envelope_uses_only_available_input() -> unit {
+    kaku cfg = v2_metadata("mio", "mio", 0, 1);
+    kaku data = encode_v2_header(cfg).data;
+    moshi (len(data) != 320) { testing.fail("encode header"); kaesu; }
+    testing.expect(word(data, 120) == 0, "unsealed header");
+    testing.expect(decode_v2_header(data, 319).error == header_truncated, "short read");
+    testing.expect(decode_v2_header(data, 321).error == header_invalid, "length exceeds buffer");
+    testing.expect(decode_v2_header(data, -1).error == header_invalid, "negative length");
+    array.push(data, uint8(255));
+    kaku partial = decode_v2_header(data, 320);
+    testing.expect(partial.error == header_ok, "enough bytes for the header");
+    put_word(data, 8, 3);
+    kaku unknown = decode_v2_header(data, 320);
+    testing.expect(unknown.error == header_unknown_version && unknown.header == mu, "schema mismatch");
+    testing.expect(decode_header(data, 128).error == header_invalid_magic, "V1 and V2 magic differ");
+}

@@ -1,0 +1,162 @@
+yobu "kiso/array";
+yobu "kiso/string";
+
+koukai teisu v2_header_bytes = 320;
+koukai teisu v2_record_bytes = 80;
+koukai teisu v2_class_count = 4;
+koukai teisu v2_producer_header_bytes = 64;
+koukai teisu v2_class_header_bytes = 64;
+koukai teisu v2_default_budget = 16777216;
+koukai teisu v2_max_budget = 67108864;
+koukai teisu header_unsupported_capability = 5;
+
+koukai kata V2Config {
+    producers: int64; budget: int64; capacities: []int64;
+    flags: int64; tick_hz: int64; runtime: string; build: string; sealed: bool;
+}
+koukai kata V2Header {
+    producers: int64; total: int64; stride: int64; budget: int64;
+    capacities: []int64; offsets: []int64;
+    flags: int64; tick_hz: int64; runtime: string; build: string; sealed: bool;
+}
+koukai kata V2Encoding { error: int64; data: []uint8; }
+koukai kata V2HeaderResult { error: int64; header: V2Header?; }
+
+kata V2Geometry { stride: int64; total: int64; offsets: []int64; }
+
+waza v2_geometry(producers: int64, budget: int64, capacities: []int64) -> V2Geometry? {
+    moshi ((producers != 1 && producers != max_rings) || budget < v2_header_bytes ||
+        budget > v2_max_budget || len(capacities) != v2_class_count) { kaesu mu; }
+    kaku limit = (budget - v2_header_bytes) / producers;
+    kaku stride = v2_producer_header_bytes;
+    kaku offsets: []int64 = [];
+    kaku i = 0;
+    aida (i < len(capacities)) {
+        kaku cap = capacities[i];
+        kaku remaining = limit - stride - v2_class_header_bytes;
+        moshi (cap < 1 || remaining < 0 || cap > remaining / v2_record_bytes) { kaesu mu; }
+        // cap now fits in a bounded producer region, so doubling is safe.
+        kaku power = 1;
+        aida (power < cap) { power = power * 2; }
+        moshi (power != cap) { kaesu mu; }
+        array.push(offsets, stride);
+        stride = stride + v2_class_header_bytes + cap * v2_record_bytes;
+        i = i + 1;
+    }
+    kaesu V2Geometry { stride: stride, total: v2_header_bytes + producers * stride, offsets: offsets };
+}
+
+waza v2_printable(value: string, width: int64) -> bool {
+    kaku size = string.byte_len(value);
+    moshi (size == 0 || size > width) { kaesu iie; }
+    kaku bytes = string.to_bytes(value);
+    kaku i = 0;
+    aida (i < size) {
+        moshi (bytes[i] < uint8(32) || bytes[i] > uint8(126)) { kaesu iie; }
+        i = i + 1;
+    }
+    kaesu hai;
+}
+
+// Zero words participate in the recurrence at both the checksum and seal offsets.
+waza v2_checksum(data: []uint8) -> int64 {
+    kaku value = checksum_seed;
+    kaku at = 0;
+    aida (at < v2_header_bytes) {
+        kaku part = 0;
+        moshi (at < 112 || at >= 128) { part = u32(data, at); }
+        kaku mixed = value * checksum_multiplier + part;
+        value = mixed - (mixed / 4294967296) * 4294967296;
+        at = at + 4;
+    }
+    kaesu value;
+}
+
+koukai waza encode_v2_header(config: V2Config) -> V2Encoding {
+    kaku geometry = v2_geometry(config.producers, config.budget, config.capacities);
+    moshi (geometry == mu) { kaesu V2Encoding { error: header_invalid, data: [] }; }
+    moshi (config.flags < 0 || config.flags > 3 || config.tick_hz <= 0 ||
+        !v2_printable(config.runtime, 16) || !v2_printable(config.build, 24)) {
+        kaesu V2Encoding { error: header_invalid, data: [] };
+    }
+    kaku data = array.make[uint8](v2_header_bytes, uint8(0));
+    put_text(data, 0, 8, "MIOTTD02");
+    put_word(data, 8, 2);
+    put_word(data, 16, geometry.total);
+    put_word(data, 24, config.producers);
+    put_word(data, 32, v2_header_bytes);
+    put_word(data, 40, config.flags);
+    put_word(data, 48, config.tick_hz);
+    put_text(data, 56, 8, "darwin");
+    put_text(data, 64, 8, "arm64");
+    put_text(data, 72, 16, config.runtime);
+    put_text(data, 88, 24, config.build);
+    moshi (config.sealed) { put_word(data, 120, completed); }
+    put_word(data, 136, config.budget);
+    put_word(data, 144, v2_record_bytes);
+    put_word(data, 152, v2_producer_header_bytes);
+    put_word(data, 160, v2_class_header_bytes);
+    put_word(data, 168, v2_class_count);
+    put_word(data, 176, geometry.stride);
+    kaku i = 0;
+    aida (i < v2_class_count) {
+        kaku at = 192 + i * 32;
+        put_word(data, at, i + 1);
+        put_word(data, at + 8, config.capacities[i]);
+        put_word(data, at + 16, v2_record_bytes);
+        put_word(data, at + 24, geometry.offsets[i]);
+        i = i + 1;
+    }
+    put_word(data, 112, v2_checksum(data));
+    kaesu V2Encoding { error: header_ok, data: data };
+}
+
+waza v2_error(code: int64) -> V2HeaderResult {
+    kaesu V2HeaderResult { error: code, header: mu };
+}
+
+// available counts bytes read. Only the fixed header is needed to validate
+// every declared extent. The file reader checks truncation and trailing bytes.
+koukai waza decode_v2_header(data: []uint8, available: int64) -> V2HeaderResult {
+    moshi (available < 0 || available > len(data)) { kaesu v2_error(header_invalid); }
+    moshi (available < v2_header_bytes) { kaesu v2_error(header_truncated); }
+    moshi (header_text(data, 0, 8) != "MIOTTD02") { kaesu v2_error(header_invalid_magic); }
+    moshi (word(data, 8) != 2) { kaesu v2_error(header_unknown_version); }
+    moshi (word(data, 112) != v2_checksum(data)) { kaesu v2_error(header_invalid); }
+    moshi (word(data, 128) != 0) { kaesu v2_error(header_unsupported_capability); }
+
+    kaku flags = word(data, 40);
+    kaku hz = word(data, 48);
+    kaku seal = word(data, 120);
+    moshi (word(data, 32) != v2_header_bytes || flags < 0 || flags > 3 || hz <= 0 ||
+        (seal != 0 && seal != completed) || word(data, 144) != v2_record_bytes ||
+        word(data, 152) != v2_producer_header_bytes || word(data, 160) != v2_class_header_bytes ||
+        word(data, 168) != v2_class_count || word(data, 184) != 0) { kaesu v2_error(header_invalid); }
+    kaku runtime = header_text(data, 72, 16);
+    kaku build = header_text(data, 88, 24);
+    moshi (header_text(data, 56, 8) != "darwin" || header_text(data, 64, 8) != "arm64" ||
+        runtime == "" || build == "") { kaesu v2_error(header_invalid); }
+
+    kaku producers = word(data, 24);
+    kaku budget = word(data, 136);
+    kaku caps: []int64 = [];
+    kaku i = 0;
+    aida (i < v2_class_count) {
+        kaku at = 192 + i * 32;
+        moshi (word(data, at) != i + 1 || word(data, at + 16) != v2_record_bytes) { kaesu v2_error(header_invalid); }
+        array.push(caps, word(data, at + 8));
+        i = i + 1;
+    }
+    kaku geometry = v2_geometry(producers, budget, caps);
+    moshi (geometry == mu) { kaesu v2_error(header_invalid); }
+    moshi (word(data, 16) != geometry.total || word(data, 176) != geometry.stride) { kaesu v2_error(header_invalid); }
+    i = 0;
+    aida (i < v2_class_count) {
+        moshi (word(data, 192 + i * 32 + 24) != geometry.offsets[i]) { kaesu v2_error(header_invalid); }
+        i = i + 1;
+    }
+    kaku header = V2Header { producers: producers, total: geometry.total, stride: geometry.stride, budget: budget,
+        capacities: caps, offsets: geometry.offsets, flags: flags, tick_hz: hz, runtime: runtime, build: build,
+        sealed: seal == completed };
+    kaesu V2HeaderResult { error: header_ok, header: header };
+}
