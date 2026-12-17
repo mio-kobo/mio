@@ -1,4 +1,5 @@
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import stat
@@ -35,6 +36,10 @@ class DarwinQuickEvidenceTests(unittest.TestCase):
         native_platforms.skipped_darwin_thread_stress(report)
         checks = report.checks[1:]
         self.assertEqual({item["name"] for item in checks}, {
+            "observed-cli-build", "observed-self-build",
+            "darwin-worker-baseline", "darwin-thread-probe", "darwin-thread-epochs",
+            "darwin-thread-lockstress", "darwin-thread-alloc-wait", "darwin-thread-repro",
+            "darwin-thread-bench",
             "darwin-thread-phases-baseline", "darwin-thread-phases", "darwin-thread-start-repeat",
             "darwin-pthread-burst", "darwin-thread-observe",
         })
@@ -92,6 +97,41 @@ class DarwinQuickEvidenceTests(unittest.TestCase):
                     native_platforms.check_original_cross_build(report, "darwin-arm64", work, stage, expected)
                 self.assertEqual(compiler.call_count, int(expected == digest))
                 self.assertEqual(report.data["failed_required"], failed)
+
+    def test_report_concurrent_checks_write_complete_json(self):
+        report = native_platforms.Report("darwin-arm64", self.root / "concurrent")
+
+        def worker(i):
+            report.check("n%d" % i, "PASS", "native", required=False)
+
+        with ThreadPoolExecutor(max_workers=native_platforms.CI_INNER_WORKERS) as pool:
+            list(pool.map(worker, range(40)))
+        data = json.loads((report.output / "report.json").read_text())
+        self.assertEqual(len(data["checks"]), 40)
+        self.assertEqual({item["name"] for item in data["checks"]}, {"n%d" % i for i in range(40)})
+        self.assertEqual(data["status"], "PASS")
+        self.assertEqual(native_platforms.CI_INNER_WORKERS, 3)
+
+    def test_flight_recorder_suites_cover_pr_required_set(self):
+        self.assertEqual(len(native_platforms.DARWIN_FLIGHT_RECORDER_SUITES), 23)
+        self.assertEqual(native_platforms.DARWIN_FLIGHT_RECORDER_SUITES[-1], "")
+
+    def test_darwin_thread_programs_compiles_thirty_eight_images(self):
+        report = native_platforms.Report("darwin-arm64", self.root / "programs")
+        work = self.root / "thread-programs"
+        builds = []
+
+        def fake_build(rep, label, cli, entry, target, output, extra=(), **kwargs):
+            Path(output).parent.mkdir(parents=True, exist_ok=True)
+            Path(output).write_bytes(b"ok")
+            builds.append(label)
+            return True, "", 0
+
+        with (patch.object(native_platforms, "cli_build", side_effect=fake_build),
+              patch.object(native_platforms, "run_sampled", return_value=(0, "", "", 0.1))):
+            native_platforms.darwin_thread_programs(report, "mio", work)
+        self.assertEqual(len(builds), 38)
+        self.assertEqual(len(set(builds)), 38)
 
 
 def make_repo(root: Path, include_kiso: bool = True) -> tuple[Path, str]:
