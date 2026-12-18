@@ -1,15 +1,30 @@
+yobu "kiso/convert";
 yobu "kiso/fs";
-yobu "selfhost/parser";
 yobu "kiso/os";
 yobu "kiso/path";
 yobu "kiso/string";
-yobu "kiso/convert";
 yobu "kiso/testing";
+
 yobu "selfhost/ir";
+yobu "selfhost/parser";
 
 waza test_ledger_round_trip_and_invalidation() -> unit {
-    kaku first = BuildEntry { unit_id: 3, interface_hash: -42, body_hash: 71, est_ms: 6, device_tag: ir.DEVICE_CPU, pipeline_tag: "tag\n\"quoted\"" };
-    kaku second = BuildEntry { unit_id: -2, interface_hash: 17, body_hash: 11, est_ms: 1, device_tag: ir.DEVICE_GPU, pipeline_tag: "other" };
+    kaku first = BuildEntry {
+        unit_id:        3,
+        interface_hash: -42,
+        body_hash:      71,
+        est_ms:         6,
+        device_tag:     ir.DEVICE_CPU,
+        pipeline_tag:   "tag\n\"quoted\""
+    };
+    kaku second = BuildEntry {
+        unit_id:        -2,
+        interface_hash: 17,
+        body_hash:      11,
+        est_ms:         1,
+        device_tag:     ir.DEVICE_GPU,
+        pipeline_tag:   "other"
+    };
     kaku ledger = new_ledger();
     put_entry(ledger, first);
     put_entry(ledger, second);
@@ -17,7 +32,10 @@ waza test_ledger_round_trip_and_invalidation() -> unit {
     kaku parent = "/tmp";
     moshi (!fs.is_dir(parent)) { parent = os.getenv("TEMP"); }
     moshi (!fs.is_dir(parent)) { testing.skip("no test scratch directory"); kaesu; }
-    kaku dir = path.join(parent, string.concat("mio-shio-ledger-test-", convert.format_int(os.pid())));
+    kaku dir = path.join(
+        parent,
+        string.concat("mio-shio-ledger-test-", convert.format_int(os.pid()))
+    );
     moshi (fs.create_dir(dir).error != mu) { testing.fail("test directory"); kaesu; }
     kaku file = string.concat(dir, "/.shio_log");
     kaku written = write_ledger(file, ledger);
@@ -26,11 +44,20 @@ waza test_ledger_round_trip_and_invalidation() -> unit {
     os.remove_dir(dir);
     moshi (!written) { testing.fail("ledger round trip"); kaesu; }
     moshi (restored == mu) { testing.fail("ledger decode"); kaesu; }
-    testing.expect(len(restored.entries) == 2 && restored.entries[0].unit_id == -2, "sorted unique entries");
+    testing.expect(
+        len(restored.entries) == 2 && restored.entries[0].unit_id == -2,
+        "sorted unique entries"
+    );
     kaku entry = find_entry(restored, 3);
     moshi (entry == mu) { testing.fail("missing entry"); kaesu; }
-    testing.expect(entry.est_ms == 6 && entry.device_tag == ir.DEVICE_CPU, "stored estimate and device");
-    testing.expect(can_early_cutoff(entry, -42) && !can_early_cutoff(entry, 42), "interface cutoff");
+    testing.expect(
+        entry.est_ms == 6 && entry.device_tag == ir.DEVICE_CPU,
+        "stored estimate and device"
+    );
+    testing.expect(
+        can_early_cutoff(entry, -42) && !can_early_cutoff(entry, 42),
+        "interface cutoff"
+    );
     testing.expect(is_cache_hit(entry, -42, 71, first.pipeline_tag), "identical inputs");
     testing.expect(!is_cache_hit(entry, -42, 72, first.pipeline_tag), "body changes");
     testing.expect(!is_cache_hit(entry, -42, 71, "v2.3.0"), "pipeline changes");
@@ -38,31 +65,83 @@ waza test_ledger_round_trip_and_invalidation() -> unit {
 }
 
 waza test_critical_path_and_heap_order() -> unit {
-    kaku chunk = ir.FlatIRChunk { cgu_id: 0, opcodes: [], operands: [], constants: [], batchable: iie };
+    kaku chunk = ir.FlatIRChunk {
+        cgu_id:    0,
+        opcodes:   [],
+        operands:  [],
+        constants: [],
+        batchable: iie
+    };
     kaku tasks = [
-        CompileTask { stage: STAGE_FRONTEND, deps: [], est_ms: 4, chunk: chunk },
-        CompileTask { stage: STAGE_FRONTEND, deps: [], est_ms: 7, chunk: chunk },
-        CompileTask { stage: STAGE_CODEGEN, deps: [0], est_ms: 9, chunk: chunk },
-        CompileTask { stage: STAGE_LINK, deps: [1, 2], est_ms: 2, chunk: chunk }
+        CompileTask {
+            stage:  STAGE_FRONTEND,
+            deps:   [],
+            est_ms: 4,
+            chunk:  chunk
+        },
+        CompileTask {
+            stage:  STAGE_FRONTEND,
+            deps:   [],
+            est_ms: 7,
+            chunk:  chunk
+        },
+        CompileTask {
+            stage:  STAGE_CODEGEN,
+            deps:   [0],
+            est_ms: 9,
+            chunk:  chunk
+        },
+        CompileTask {
+            stage:  STAGE_LINK,
+            deps:   [1, 2],
+            est_ms: 2,
+            chunk:  chunk
+        }
     ];
     kaku plan = plan_tasks(tasks);
     testing.expect(plan.error == "" && len(plan.layers) == 3, "three topological levels");
-    testing.expect(plan.crit_weight[0] == 15 && plan.crit_weight[1] == 9 && plan.crit_weight[2] == 11, "downstream estimates");
-    testing.expect(plan.layers[0][0] == 0 && plan.layers[0][1] == 1 && plan.layers[2][0] == 3, "critical path takes priority");
+    testing.expect(
+        plan.crit_weight[0] == 15 && plan.crit_weight[1] == 9 && plan.crit_weight[2] == 11,
+        "downstream estimates"
+    );
+    testing.expect(
+        plan.layers[0][0] == 0 && plan.layers[0][1] == 1 && plan.layers[2][0] == 3,
+        "critical path takes priority"
+    );
     kaku heap = ready_heap([4, 9, 4, 7]);
     push_ready(heap, 2); push_ready(heap, 3); push_ready(heap, 0); push_ready(heap, 1);
-    testing.expect(pop_ready(heap) == 1 && pop_ready(heap) == 3 && pop_ready(heap) == 0 && pop_ready(heap) == 2 && pop_ready(heap) == -1, "descending weight with deterministic ties");
-    testing.expect(plan_tasks([CompileTask { stage: STAGE_LINK, deps: [0], est_ms: 1, chunk: chunk }]).error != "", "reject cycle");
+    testing.expect(
+        pop_ready(heap) == 1 && pop_ready(heap) == 3 && pop_ready(heap) == 0 && pop_ready(heap) == 2 && pop_ready(heap) == -1,
+        "descending weight with deterministic ties"
+    );
+    testing.expect(plan_tasks([CompileTask {
+        stage:  STAGE_LINK,
+        deps:   [0],
+        est_ms: 1,
+        chunk:  chunk
+    }]).error != "", "reject cycle");
 }
 
 waza test_stage_quotas() -> unit {
     kaku unix = compute_stage_quotas(9, iie);
     kaku windows = compute_stage_quotas(9, hai);
-    testing.expect(workers_for_stage(unix, STAGE_FRONTEND) == 9 && workers_for_stage(unix, STAGE_CODEGEN) == 9, "parallel compilation");
-    testing.expect(workers_for_stage(unix, STAGE_LINK) == 4 && workers_for_stage(unix, STAGE_TEST) == 9, "Unix quotas");
-    testing.expect(workers_for_stage(windows, STAGE_LINK) == 4 && workers_for_stage(windows, STAGE_TEST) == 2, "Windows quotas");
+    testing.expect(
+        workers_for_stage(unix, STAGE_FRONTEND) == 9 && workers_for_stage(unix, STAGE_CODEGEN) == 9,
+        "parallel compilation"
+    );
+    testing.expect(
+        workers_for_stage(unix, STAGE_LINK) == 4 && workers_for_stage(unix, STAGE_TEST) == 9,
+        "Unix quotas"
+    );
+    testing.expect(
+        workers_for_stage(windows, STAGE_LINK) == 4 && workers_for_stage(windows, STAGE_TEST) == 2,
+        "Windows quotas"
+    );
     kaku serial = compute_stage_quotas(0, hai);
-    testing.expect(workers_for_stage(serial, STAGE_LINK) == 1 && workers_for_stage(serial, STAGE_TEST) == 1, "minimum quota");
+    testing.expect(
+        workers_for_stage(serial, STAGE_LINK) == 1 && workers_for_stage(serial, STAGE_TEST) == 1,
+        "minimum quota"
+    );
 }
 
 waza test_ast_transfer_and_body_only_interface() -> unit {
@@ -72,34 +151,76 @@ waza test_ast_transfer_and_body_only_interface() -> unit {
     kaku initial = parser.parse(before);
     kaku restored = decode_ast(encode_ast(initial));
     moshi (restored == mu) { testing.fail("AST was not transferred"); kaesu; }
-    testing.expect(digest(encode_ast(initial)) == digest(encode_ast(restored)), "AST wire round trip");
+    testing.expect(
+        digest(encode_ast(initial)) == digest(encode_ast(restored)),
+        "AST wire round trip"
+    );
     kaku a = summarize("unit.mio", before, initial);
     kaku b = summarize("unit.mio", after, parser.parse(after));
     kaku c = summarize("unit.mio", different, parser.parse(different));
-    testing.expect(a.body != b.body && a.iface == b.iface && a.iface != c.iface, "separate interface and body changes");
+    testing.expect(
+        a.body != b.body && a.iface == b.iface && a.iface != c.iface,
+        "separate interface and body changes"
+    );
 }
 
 waza test_system_cache_paths_and_overrides() -> unit {
     kaku env = CacheEnvironment {
-        mio_cache: "", home: "/Users/name", xdg_cache_home: "/custom/xdg",
-        local_app_data: "C:\\Users\\name\\Local", user_profile: "D:\\Users\\name"
+        mio_cache:      "",
+        home:           "/Users/name",
+        xdg_cache_home: "/custom/xdg",
+        local_app_data: "C:\\Users\\name\\Local",
+        user_profile:   "D:\\Users\\name"
     };
-    testing.expect(resolve_cache_root("", "darwin-arm64", env) == "/Users/name/Library/Caches/mio/shio", "macOS default");
-    testing.expect(resolve_cache_root("", "linux-amd64", env) == "/custom/xdg/mio/shio", "Linux XDG cache");
-    testing.expect(resolve_cache_root("", "windows-amd64", env) == "C:/Users/name/Local/mio/shio", "Windows LOCALAPPDATA cache");
+    testing.expect(
+        resolve_cache_root("", "darwin-arm64", env) == "/Users/name/Library/Caches/mio/shio",
+        "macOS default"
+    );
+    testing.expect(
+        resolve_cache_root("", "linux-amd64", env) == "/custom/xdg/mio/shio",
+        "Linux XDG cache"
+    );
+    testing.expect(
+        resolve_cache_root("", "windows-amd64", env) == "C:/Users/name/Local/mio/shio",
+        "Windows LOCALAPPDATA cache"
+    );
     kaku fallback = CacheEnvironment {
-        mio_cache: "", home: "/home/name", xdg_cache_home: "relative-xdg",
-        local_app_data: "", user_profile: "D:\\Users\\name"
+        mio_cache:      "",
+        home:           "/home/name",
+        xdg_cache_home: "relative-xdg",
+        local_app_data: "",
+        user_profile:   "D:\\Users\\name"
     };
-    testing.expect(resolve_cache_root("", "linux-arm64", fallback) == "/home/name/.cache/mio/shio", "Linux home fallback");
-    testing.expect(resolve_cache_root("", "windows-arm64", fallback) == "D:/Users/name/AppData/Local/mio/shio", "Windows profile fallback");
+    testing.expect(
+        resolve_cache_root("", "linux-arm64", fallback) == "/home/name/.cache/mio/shio",
+        "Linux home fallback"
+    );
+    testing.expect(
+        resolve_cache_root("", "windows-arm64", fallback) == "D:/Users/name/AppData/Local/mio/shio",
+        "Windows profile fallback"
+    );
     kaku override = CacheEnvironment {
-        mio_cache: "/custom/mio-cache", home: "/Users/name", xdg_cache_home: "/custom/xdg",
-        local_app_data: "", user_profile: ""
+        mio_cache:      "/custom/mio-cache",
+        home:           "/Users/name",
+        xdg_cache_home: "/custom/xdg",
+        local_app_data: "",
+        user_profile:   ""
     };
-    testing.expect(resolve_cache_root("", "darwin-amd64", override) == "/custom/mio-cache", "MIO_CACHE overrides the platform default");
-    testing.expect(resolve_cache_root("/explicit", "darwin-amd64", override) == "/explicit", "explicit path overrides MIO_CACHE");
-    kaku absent = CacheEnvironment { mio_cache: "", home: "", xdg_cache_home: "", local_app_data: "", user_profile: "" };
+    testing.expect(
+        resolve_cache_root("", "darwin-amd64", override) == "/custom/mio-cache",
+        "MIO_CACHE overrides the platform default"
+    );
+    testing.expect(
+        resolve_cache_root("/explicit", "darwin-amd64", override) == "/explicit",
+        "explicit path overrides MIO_CACHE"
+    );
+    kaku absent = CacheEnvironment {
+        mio_cache:      "",
+        home:           "",
+        xdg_cache_home: "",
+        local_app_data: "",
+        user_profile:   ""
+    };
     testing.expect(resolve_cache_root("", "windows-amd64", absent) == "" &&
         resolve_cache_root("", "linux-amd64", absent) == "" &&
         resolve_cache_root("", "darwin-arm64", absent) == "", "no project-local fallback");
@@ -109,11 +230,17 @@ waza test_cleanup_preserves_foreign_buckets_and_files() -> unit {
     kaku parent = "/tmp";
     moshi (!fs.is_dir(parent)) { parent = os.getenv("TEMP"); }
     moshi (!fs.is_dir(parent)) { testing.skip("no test scratch directory"); kaesu; }
-    kaku root = path.join(windows_separators(parent), string.concat("mio-shio-clean-test-", convert.format_int(os.pid())));
+    kaku root = path.join(
+        windows_separators(parent),
+        string.concat("mio-shio-clean-test-", convert.format_int(os.pid()))
+    );
     moshi (fs.create_dir(root).error != mu) { testing.fail("cache scratch directory"); kaesu; }
     kaku user_file = path.join(root, "keep");
     fs.write_all(user_file, [uint8(42)]);
-    testing.expect(cache_bucket(user_file, "not a directory") == "", "unusable roots disable caching");
+    testing.expect(
+        cache_bucket(user_file, "not a directory") == "",
+        "unusable roots disable caching"
+    );
     kaku bucket = cache_bucket(root, "owned");
     kaku hash = digest(string.to_bytes("foreign"));
     kaku prefix = path.join(root, string.concat("builds/", hash_prefix(hash)));
@@ -124,9 +251,31 @@ waza test_cleanup_preserves_foreign_buckets_and_files() -> unit {
     fs.write_all(foreign_file, [uint8(13)]);
     kaku stamp = snapshot([], "owned");
     store_artifact(bucket, "native", stamp, [uint8(8)]);
-    testing.expect(len(artifact_hit(bucket, "native", stamp)) == 1, "owned bucket can store artifacts");
+    testing.expect(
+        len(artifact_hit(bucket, "native", stamp)) == 1,
+        "owned bucket can store artifacts"
+    );
     testing.expect(clean_cache(root) && clean_cache(root), "clean succeeds twice");
-    testing.expect(!fs.exists(bucket) && fs.is_file(user_file) && fs.is_file(foreign_file), "only owned buckets were removed");
+    testing.expect(
+        !fs.exists(bucket) && fs.is_file(user_file) && fs.is_file(foreign_file),
+        "only owned buckets were removed"
+    );
     os.remove(foreign_file); os.remove_dir(foreign); os.remove_dir(prefix);
     os.remove_dir(path.join(root, "builds")); os.remove(user_file); os.remove_dir(root);
+}
+
+koukai waza test_worker_dir_uniqueness_and_error_exit() -> unit {
+    kaku root = "/tmp/mio-shio-worker-test";
+    fs.create_dir(root);
+    kaku first = create_unique_worker_dir(root);
+    kaku second = create_unique_worker_dir(root);
+    testing.expect(
+        first != "" && second != "" && first != second,
+        "consecutive worker dirs are unique"
+    );
+    os.remove_dir(first);
+    os.remove_dir(second);
+    os.remove_dir(root);
+    testing.expect(parse_worker(["mio", "__shio-parse-worker", "/nonexistent", "0", "1", "1"]) == 2,
+        "missing input file exits with non-zero code");
 }
