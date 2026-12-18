@@ -1,4 +1,5 @@
 yobu "kiso/convert";
+yobu "kiso/encoding/json";
 yobu "kiso/fs";
 yobu "kiso/os";
 yobu "kiso/path";
@@ -278,4 +279,67 @@ koukai waza test_worker_dir_uniqueness_and_error_exit() -> unit {
     os.remove_dir(root);
     testing.expect(parse_worker(["mio", "__shio-parse-worker", "/nonexistent", "0", "1", "1"]) == 2,
         "missing input file exits with non-zero code");
+}
+
+waza test_fast_native_hit_manifest_guards() -> unit {
+    kaku parent = "/tmp";
+    moshi (!fs.is_dir(parent)) { parent = os.getenv("TEMP"); }
+    moshi (!fs.is_dir(parent)) { testing.skip("no test scratch directory"); kaesu; }
+    kaku raw_root = path.join(
+        windows_separators(parent),
+        string.concat("mio-shio-manifest-test-", convert.format_int(os.pid()))
+    );
+    moshi (fs.create_dir(raw_root).error != mu) { testing.fail("manifest scratch directory"); kaesu; }
+    kaku root_opt = os.canonical_path(raw_root);
+    moshi (root_opt == mu) { testing.fail("canonical scratch directory"); kaesu; }
+    kaku root: string = root_opt;
+    kaku bucket = cache_bucket(root, "owned");
+    kaku stamp = snapshot([], "owned");
+    store_artifact(bucket, "native", stamp, [uint8(8)]);
+
+    // 1. 空清单绝不能命中陈旧 native 产物。
+    kaku empty_manifest = string.concat(
+        "[1,\"owned\",",
+        string.concat(json.quote(stamp.key), ",[],[]]\n")
+    );
+    fs.write_all(cache_child(bucket, ".shio_sources"), string.to_bytes(empty_manifest));
+    testing.expect(len(fast_native_hit(bucket, "owned")) == 0, "empty manifest must not hit");
+    testing.expect(!source_manifest_matches(bucket, "owned", stamp.key), "empty manifest is rejected");
+
+    // 2. 合法清单应正常命中且不留 .shio_sources.tmp.* 残留文件。
+    kaku src_dir = path.join(root, "src");
+    moshi (fs.create_dir(src_dir).error != mu) { testing.fail("src directory"); kaesu; }
+    kaku main_file = path.join(src_dir, "main.mio");
+    kaku main_bytes = string.to_bytes("waza main() -> int64 { kaesu 0; }\n");
+    fs.write_all(main_file, main_bytes);
+    kaku summaries = [SourceSummary { path: main_file, body: digest(main_bytes), iface: digest([]) }];
+    store_source_manifest(bucket, "owned", stamp.key, [main_file], summaries);
+
+    kaku listing = fs.read_dir(bucket);
+    kaku has_tmp = iie;
+    kaku li = 0;
+    aida (li < len(listing.entries)) {
+        moshi (string.has_prefix(listing.entries[li].name, ".shio_sources.tmp.")) { has_tmp = hai; }
+        li = li + 1;
+    }
+    testing.expect(!has_tmp, "store_source_manifest leaves no .shio_sources.tmp.*");
+    testing.expect(source_manifest_matches(bucket, "owned", stamp.key), "stored manifest matches");
+    testing.expect(len(fast_native_hit(bucket, "owned")) == 1, "valid manifest hits native artifact");
+
+    // 3. 篡改源码内容或增删目录内 .mio 文件后必须失效。
+    fs.write_all(main_file, string.to_bytes("waza main() -> int64 { kaesu 1; }\n"));
+    testing.expect(len(fast_native_hit(bucket, "owned")) == 0, "modified source invalidates fast_native_hit");
+
+    fs.write_all(main_file, main_bytes);
+    testing.expect(len(fast_native_hit(bucket, "owned")) == 1, "restored source hits again");
+    kaku extra_file = path.join(src_dir, "extra.mio");
+    fs.write_all(extra_file, string.to_bytes("waza helper() -> int64 { kaesu 2; }\n"));
+    testing.expect(len(fast_native_hit(bucket, "owned")) == 0, "added .mio file invalidates fast_native_hit");
+
+    os.remove(extra_file);
+    os.remove(main_file);
+    os.remove_dir(src_dir);
+    clean_cache(root);
+    os.remove_dir(path.join(root, "builds"));
+    os.remove_dir(root);
 }
