@@ -70,6 +70,10 @@ class DarwinQuickEvidenceTests(unittest.TestCase):
     def test_original_cross_check_requires_matching_manifest_and_native_image(self):
         original = self.root / "original"
         prepared = original / "build/distribution-source"
+        # 在原始源码树中创建 RESOURCE_DATA 占位文件，覆盖直连路径
+        resource_data = original / native_platforms.RESOURCE_DATA
+        resource_data.parent.mkdir(parents=True, exist_ok=True)
+        resource_data.write_text("// stub resource data\n", encoding="utf-8")
         work = self.root / "work"
         work.mkdir()
         stage = self.root / "mio-darwin-arm64"
@@ -97,6 +101,41 @@ class DarwinQuickEvidenceTests(unittest.TestCase):
                     native_platforms.check_original_cross_build(report, "darwin-arm64", work, stage, expected)
                 self.assertEqual(compiler.call_count, int(expected == digest))
                 self.assertEqual(report.data["failed_required"], failed)
+
+    def test_original_cross_check_generates_fallback_source_when_resource_data_missing(self):
+        # 当原始源码树缺少 RESOURCE_DATA 时，验证回退复制 selfhost/bunko 并调用 embed_bunko 的路径
+        original = self.root / "original"
+        prepared = original / "build/distribution-source"
+        (original / "selfhost" / "cli").mkdir(parents=True)
+        (original / "selfhost" / "cli" / "main.mio").write_text('chant("ok");\n', encoding="utf-8")
+        (original / "bunko" / "kiso").mkdir(parents=True)
+        (original / "bunko" / "kiso" / "mod.mio").write_text("// kiso\n", encoding="utf-8")
+        work = self.root / "work"
+        work.mkdir()
+        stage = self.root / "mio-darwin-arm64"
+        stage.write_bytes(b"original")
+        digest = native_platforms.sha256(stage)
+        (self.root / "manifest.json").write_text(json.dumps({"darwin-arm64": {"sha256": digest}}))
+        fallback_source = work / "original-full-source"
+
+        def build(report, label, compiler, entry, target, output, *, cwd, env):
+            self.assertEqual(compiler.read_bytes(), b"original")
+            self.assertEqual((cwd, env["MIO_BUNKO"]), (fallback_source, fallback_source / "bunko"))
+            self.assertTrue((fallback_source / "selfhost" / "cli" / "main.mio").is_file())
+            self.assertTrue((fallback_source / "bunko" / "kiso" / "mod.mio").is_file())
+            output.write_bytes(b"original")
+            return True, "", 1
+
+        report = native_platforms.Report("darwin-arm64", self.root / "report-fallback")
+        report.data["distribution_input"] = {"version": "2.2.0-pr.test"}
+        with (patch.object(native_platforms, "ROOT", prepared),
+              patch.object(native_platforms, "resolve_git_root", return_value=original),
+              patch.object(native_platforms, "embed_bunko") as embed_mock,
+              patch.object(native_platforms, "cli_build", side_effect=build) as compiler):
+            native_platforms.check_original_cross_build(report, "darwin-arm64", work, stage, digest)
+        embed_mock.assert_called_once_with(fallback_source)
+        self.assertEqual(compiler.call_count, 1)
+        self.assertEqual(report.data["failed_required"], [])
 
     def test_report_concurrent_checks_write_complete_json(self):
         report = native_platforms.Report("darwin-arm64", self.root / "concurrent")
