@@ -281,6 +281,14 @@ koukai waza test_worker_dir_uniqueness_and_error_exit() -> unit {
         "missing input file exits with non-zero code");
 }
 
+waza reject_manifest(bucket: string, key: string, dirs: string, files: string, reason: string) -> unit {
+    kaku rows = string.concat(dirs, string.concat("],[", files));
+    kaku data = string.concat("[1,\"owned\",", string.concat(json.quote(key), string.concat(",[", string.concat(rows, "]]"))));
+    fs.write_all(cache_child(bucket, ".shio_sources"), string.to_bytes(data));
+    testing.expect(!source_manifest_matches(bucket, "owned", key), reason);
+    testing.expect(len(fast_native_hit(bucket, "owned")) == 0, reason);
+}
+
 waza test_fast_native_hit_manifest_guards() -> unit {
     kaku parent = "/tmp";
     moshi (!fs.is_dir(parent)) { parent = os.getenv("TEMP"); }
@@ -336,7 +344,20 @@ waza test_fast_native_hit_manifest_guards() -> unit {
     fs.write_all(extra_file, string.to_bytes("waza helper() -> int64 { kaesu 2; }\n"));
     testing.expect(len(fast_native_hit(bucket, "owned")) == 0, "added .mio file invalidates fast_native_hit");
 
+    // 解析后新增文件时不能发布旧输入，也不能用重复行补齐数量。
+    kaku manifest = cache_child(bucket, ".shio_sources");
+    os.remove(manifest);
+    store_source_manifest(bucket, "owned", stamp.key, [main_file], summaries);
+    testing.expect(!fs.exists(manifest), "skip incomplete source snapshot");
+    kaku dir = string.concat("[", string.concat(json.quote(src_dir), ",2]"));
+    kaku file = string.concat("[", string.concat(json.quote(main_file), string.concat(",", string.concat(json.quote(digest(main_bytes)), "]"))));
+    reject_manifest(bucket, stamp.key, dir, file, "missing source");
+    reject_manifest(bucket, stamp.key, dir, string.concat(file, string.concat(",", file)), "duplicate source");
     os.remove(extra_file);
+    dir = string.concat("[", string.concat(json.quote(src_dir), ",1]"));
+    reject_manifest(bucket, stamp.key, string.concat(dir, string.concat(",", dir)), file, "duplicate directory");
+    reject_manifest(bucket, stamp.key, dir, "[\"\",\"\"]", "empty source path");
+    reject_manifest(bucket, stamp.key, dir, "[0]", "invalid source row");
     os.remove(main_file);
     os.remove_dir(src_dir);
     clean_cache(root);

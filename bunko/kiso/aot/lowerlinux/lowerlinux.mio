@@ -461,7 +461,14 @@ waza emit_block(code: x86_64.Assembler, file: mochi.File, analysis: types.TypeAn
             x86_64.cvtts2si(code, opcode == 29, x86_64.rax, 0);
             x86_64.mov_ri(code, x86_64.rcx, -9223372036854775807 - 1);
             x86_64.cmp_rr(code, x86_64.rax, x86_64.rcx);
-            x86_64.jcc(code, x86_64.cc_e, "rt.trap.convert");
+            // cvtts2si 的失败值也可能是合法的 -2^63，回比原值并排除 NaN。
+            kaku done = block_label(string.concat(prefix, ".convert"), offset);
+            x86_64.jcc(code, x86_64.cc_ne, done);
+            x86_64.cvtsi2s(code, opcode == 29, 1, x86_64.rax);
+            x86_64.ucomis(code, opcode == 29, 0, 1);
+            x86_64.jcc(code, x86_64.cc_b, "rt.trap.convert");
+            x86_64.jcc(code, x86_64.cc_ne, "rt.trap.convert");
+            x86_64.label(code, done);
             push(code, x86_64.rax);
         }
         moshi (opcode == 52) {

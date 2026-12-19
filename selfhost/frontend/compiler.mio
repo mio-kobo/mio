@@ -31,6 +31,7 @@ koukai kata ShioBuild {
     context: string;
     stamp: []shio.Snapshot;
     source_paths: []string;
+    manifest_allowed: []bool;
     summaries: []shio.SourceSummary;
 }
 
@@ -127,6 +128,18 @@ koukai waza absolute_identity(value: string) -> bool {
     moshi(path.is_abs(value)){kaesu hai;}
     kaesu drive_absolute(value) && host_is_windows();
 }
+// 在入口和依赖被归一化前检查逻辑路径，避免清单丢失符号链接。
+koukai waza source_is_alias(root: string, requested: string, bunko: string) -> bool {
+    kaku file = path.clean(requested);
+    moshi (string.has_prefix(requested, "kiso/")) {
+        moshi (bunko == "") { kaesu iie; }
+        file = path.join(bunko, requested);
+    }
+    sore { moshi (!absolute_identity(file)) { file = path.join(root, file); } }
+    moshi (!absolute_identity(file)) { file = path.join(source_identity("."), file); }
+    kaesu file != source_identity(file);
+}
+
 koukai waza package_identity(root: string, requested: string) -> string {
     moshi(string.has_prefix(requested,"kiso/") || string.has_prefix(requested,"mio/")){kaesu path.clean(requested);}
     moshi(absolute_identity(requested)){kaesu source_identity(requested);}kaesu source_identity(path.join(root,requested));
@@ -342,6 +355,7 @@ waza load_package(state: PackageState, root: string, requested: string) -> unit 
         }
         moshi (parsed.root < 0 || parsed.root >= len(parsed.ast.nodes)) { index = index + 1; tsuzuku; }
         moshi (len(state.shio_build) != 0 && state.shio_build[0].cache_path != "") {
+            moshi (!embedded && file_path != path.join(directory, names[index])) { state.shio_build[0].manifest_allowed[0] = iie; }
             array.push(state.shio_build[0].source_paths, file_path);
             array.push(state.summaries, shio.summarize(string.concat(json.quote(package_path), json.quote(file_path)), data, parsed));
         }
@@ -358,6 +372,9 @@ waza load_package(state: PackageState, root: string, requested: string) -> unit 
                 parsed.ast.nodes[node_id] = node;
             }
             moshi(parser.node_kind_code(node.kind)==1 && !string.has_prefix(node.text,"mio/")){
+                moshi (len(state.shio_build) != 0 && source_is_alias(root, node.text, state.bunko_root)) {
+                    state.shio_build[0].manifest_allowed[0] = iie;
+                }
                 kaku normalized=source_package_identity(root, node.text, state.bunko_root);
                 node=parser.Node {kind:node.kind,text:normalized,extra:node.extra,integer:node.integer,flag:node.flag,operator:node.operator,children:node.children,span:node.span};parsed.ast.nodes[node_id]=node;
             }
@@ -687,11 +704,7 @@ waza compile_state(state: PackageState, root: string, entry: string, allow_c: bo
         }
         package_index = package_index + 1;
     }
-    moshi (testing_runtime) {
-        array.push(natives, codegen.NativeFunctionLayout { package_path: "mio/testing/runtime", name: "report",
-            binding_key: "$mma::mio/testing/runtime::report::153aff314d46bf25303f5c7917c019f53894e31277e171f138611964b6a5d967",
-            parameter_count: 2, returns_value: iie });
-    }
+    moshi (testing_runtime) { codegen.add_report_layout(natives); }
     moshi (thread_runtime) {
         array.push(natives, codegen.NativeFunctionLayout { package_path: "mio/thread/runtime", name: "start",
             binding_key: "$mma::mio/thread/runtime::start::a3d1240461811d5cb81abc2a8540289381e974014b9673e90fde86ab68e0b5a0", parameter_count: 1, returns_value: hai });

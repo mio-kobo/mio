@@ -169,17 +169,17 @@ class MacOSQuotaTests(unittest.TestCase):
         self.assertEqual(triggers(full)['schedule'], [{'cron': '19 19 * * 0'}])
         self.assertIs(full['jobs']['native']['with']['comprehensive'], True)
         self.assertEqual(full['jobs']['native']['with']['run_thread_stress'],
-                         "${{ github.event_name == 'schedule' }}")
+                         "${{ github.event_name == 'schedule' || inputs.run_thread_stress == true }}")
         native = load('native.yml')
         self.assertNotIn('run_thread_stress', triggers(native)['workflow_dispatch']['inputs'])
         self.assertIs(triggers(native)['workflow_call']['inputs']['run_thread_stress']['default'], False)
-        self.assertIn("github.event_name == 'schedule' && inputs.run_thread_stress",
-                      native['jobs']['platforms']['with']['run_thread_stress'])
+        self.assertEqual(native['jobs']['platforms']['with']['run_thread_stress'],
+                         "${{ inputs.run_thread_stress || false }}")
         platforms = load('native-platforms.yml')
         self.assertIs(triggers(platforms)['workflow_call']['inputs']['run_thread_stress']['default'], False)
         follower = platforms['jobs']['follower']['steps']
         declaration = next(step['run'] for step in follower if '--run-thread-stress' in step.get('run', ''))
-        self.assertIn("github.event_name == 'schedule' && inputs.run_thread_stress && matrix.command == 'darwin'",
+        self.assertIn("${{ inputs.run_thread_stress && matrix.command == 'darwin' && '--run-thread-stress' || '' }}",
                       declaration)
 
     def test_darwin_candidates_reuse_the_full_bootstrap_only_when_both_are_in_scope(self):

@@ -1,4 +1,4 @@
-# Installing Mio 2.1
+# Installing Mio 2.2
 
 Package manager publication is **not enabled yet**. The commands below apply only
 after maintainers publish a verified stable Release and approve the distribution
