@@ -213,7 +213,8 @@ waza clean_owned_bucket(directory: string, hash: string) -> CleanBucketResult {
         kaku entry = listing.entries[at];
         moshi (entry.name != ".shio-owner") {
             kaku file = cache_child(directory, entry.name);
-            moshi ((cache_artifact_name(entry.name) || entry.name == ".shio_sources") && entry.is_file && canonical_match(file)) {
+            moshi ((cache_artifact_name(entry.name) || entry.name == ".shio_sources" ||
+                string.has_prefix(entry.name, ".shio_sources.tmp.")) && entry.is_file && canonical_match(file)) {
                 moshi (os.remove(file) != 0 && fs.exists(file)) { success = iie; }
             }
             sore { untouched = hai; }
@@ -421,6 +422,13 @@ waza count_package_mio_files(dir: string) -> int64 {
     kaesu count;
 }
 
+// kiso/fs 与 kiso/os 目前均无 rename API，而 mio/os/runtime.replace_file 仅支持 Darwin
+// （lowerlinux/lowerwinrt 会触发 rt.os_unsupported，且 v2.1.0 seed 不支持在 shio 中引入）；
+// 因此此处退回同步 write_all，并在读取端通过 JSON 结构与摘要校验防撕裂、命中 artifact_hit 时自愈补写。
+waza write_source_manifest_file(directory: string, data: []uint8) -> unit {
+    fs.write_all(cache_child(directory, ".shio_sources"), data);
+}
+
 // 记录源码目录文件数与文件内容摘要，供热构建跳过全量解析直接校验缓存。
 koukai waza store_source_manifest(directory: string, context: string, stamp_key: string,
     source_paths: []string, sources: []SourceSummary) -> unit {
@@ -437,6 +445,7 @@ koukai waza store_source_manifest(directory: string, context: string, stamp_key:
         }
         at = at + 1;
     }
+    moshi (len(dirs) == 0) { kaesu; }
     kaku out = string.new_builder();
     string.write_string(out, "[1,");
     string.write_string(out, json.quote(context));
@@ -460,7 +469,7 @@ koukai waza store_source_manifest(directory: string, context: string, stamp_key:
     kaku first_file = hai;
     aida (at < len(sources)) {
         kaku fpath = source_paths[at];
-        moshi (!string.has_prefix(fpath, "<embedded>/")) {
+        moshi (fpath != "" && !string.has_prefix(fpath, "<embedded>/")) {
             moshi (!first_file) { string.write_string(out, ","); }
             first_file = iie;
             string.write_string(out, "[");
@@ -471,15 +480,40 @@ koukai waza store_source_manifest(directory: string, context: string, stamp_key:
         }
         at = at + 1;
     }
+    moshi (first_file) { kaesu; }
     string.write_string(out, "]]\n");
-    fs.write_all(cache_child(directory, ".shio_sources"), string.to_bytes(string.builder_string(out)));
+    write_source_manifest_file(directory, string.to_bytes(string.builder_string(out)));
+}
+
+// 校验 .shio_sources 是否存在、完整且与当前 context / stamp_key 匹配。
+koukai waza source_manifest_matches(directory: string, context: string, stamp_key: string) -> bool {
+    moshi (directory == "" || !owned_cache_bucket(directory, path.base(directory))) { kaesu iie; }
+    kaku manifest_path = cache_child(directory, ".shio_sources");
+    moshi (!canonical_match(manifest_path) || !fs.is_file(manifest_path) || fs.is_dir(manifest_path) ||
+        fs.is_character_device(manifest_path)) { kaesu iie; }
+    kaku raw = fs.read_all(manifest_path);
+    moshi (raw.error != mu) { kaesu iie; }
+    kaku doc = json.parse(raw.data);
+    moshi (doc.error != "" || doc.root < 0) { kaesu iie; }
+    kaku root = doc.values[doc.root];
+    moshi (root.kind != 4 || len(root.children) != 5) { kaesu iie; }
+    kaku version = json.integer(doc, root.children[0]);
+    moshi (version == mu) { kaesu iie; }
+    moshi (version != 1) { kaesu iie; }
+    moshi (doc.values[root.children[1]].kind != 3 || doc.values[root.children[2]].kind != 3) { kaesu iie; }
+    moshi (json.text(doc, root.children[1]) != context || json.text(doc, root.children[2]) != stamp_key) { kaesu iie; }
+    kaku dirs = doc.values[root.children[3]];
+    kaku files = doc.values[root.children[4]];
+    moshi (dirs.kind != 4 || files.kind != 4) { kaesu iie; }
+    kaesu len(dirs.children) > 0 && len(files.children) > 0;
 }
 
 // 热构建快路径：仅校验源码目录文件数与原始文件 SHA-256，全部一致时直接命中 native 产物。
 koukai waza fast_native_hit(directory: string, context: string) -> []uint8 {
     moshi (directory == "" || !owned_cache_bucket(directory, path.base(directory))) { kaesu []; }
     kaku manifest_path = cache_child(directory, ".shio_sources");
-    moshi (!canonical_match(manifest_path)) { kaesu []; }
+    moshi (!canonical_match(manifest_path) || !fs.is_file(manifest_path) || fs.is_dir(manifest_path) ||
+        fs.is_character_device(manifest_path)) { kaesu []; }
     kaku raw = fs.read_all(manifest_path);
     moshi (raw.error != mu) { kaesu []; }
     kaku doc = json.parse(raw.data);
@@ -496,14 +530,36 @@ koukai waza fast_native_hit(directory: string, context: string) -> []uint8 {
     kaku dirs = doc.values[root.children[3]];
     kaku files = doc.values[root.children[4]];
     moshi (dirs.kind != 4 || files.kind != 4) { kaesu []; }
+    moshi (len(dirs.children) == 0 || len(files.children) == 0) { kaesu []; }
+    kaku valid_dirs = Map[string, bool]();
+    kaku regular_entries = Map[string, bool]();
     kaku di = 0;
     aida (di < len(dirs.children)) {
         kaku row = doc.values[dirs.children[di]];
         moshi (row.kind != 4 || len(row.children) != 2) { kaesu []; }
         moshi (doc.values[row.children[0]].kind != 3) { kaesu []; }
+        kaku dir_path = json.text(doc, row.children[0]);
+        moshi (dir_path == "" || string.has_prefix(dir_path, "<embedded>/") ||
+            !canonical_match(dir_path) || !fs.is_dir(dir_path)) { kaesu []; }
         kaku expected = json.integer(doc, row.children[1]);
         moshi (expected == mu) { kaesu []; }
-        moshi (count_package_mio_files(json.text(doc, row.children[0])) != expected) { kaesu []; }
+        kaku listing = fs.read_dir(dir_path);
+        moshi (listing.error != mu) { kaesu []; }
+        kaku count = 0;
+        kaku ei = 0;
+        aida (ei < len(listing.entries)) {
+            kaku entry = listing.entries[ei];
+            moshi (!entry.is_dir && string.has_suffix(entry.name, ".mio") && !string.has_suffix(entry.name, "_test.mio")) {
+                count = count + 1;
+            }
+            moshi (entry.is_file && !entry.is_dir) {
+                kaku entry_key = string.concat(dir_path, string.concat("\n", entry.name));
+                regular_entries[entry_key] = hai;
+            }
+            ei = ei + 1;
+        }
+        moshi (count != expected) { kaesu []; }
+        valid_dirs[dir_path] = hai;
         di = di + 1;
     }
     kaku fi = 0;
@@ -511,7 +567,16 @@ koukai waza fast_native_hit(directory: string, context: string) -> []uint8 {
         kaku row = doc.values[files.children[fi]];
         moshi (row.kind != 4 || len(row.children) != 2) { kaesu []; }
         moshi (doc.values[row.children[0]].kind != 3 || doc.values[row.children[1]].kind != 3) { kaesu []; }
-        kaku src = fs.read_all(json.text(doc, row.children[0]));
+        kaku file_path = json.text(doc, row.children[0]);
+        moshi (file_path == "" || string.has_prefix(file_path, "<embedded>/")) { kaesu []; }
+        kaku parent_dir = path.dir(file_path);
+        moshi (parent_dir == "" || valid_dirs[parent_dir] == mu) { kaesu []; }
+        // fs.stat/is_file 不区分 FIFO，因此结合 read_dir 的 DT_REG (entry.is_file) 拒绝 FIFO/设备/符号链接。
+        moshi (!canonical_match(file_path) || !fs.is_file(file_path) || fs.is_dir(file_path) ||
+            fs.is_character_device(file_path)) { kaesu []; }
+        kaku file_key = string.concat(parent_dir, string.concat("\n", path.base(file_path)));
+        moshi (regular_entries[file_key] == mu) { kaesu []; }
+        kaku src = fs.read_all(file_path);
         moshi (src.error != mu || digest(src.data) != json.text(doc, row.children[1])) { kaesu []; }
         fi = fi + 1;
     }
