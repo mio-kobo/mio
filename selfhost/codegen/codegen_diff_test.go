@@ -12,8 +12,10 @@ import (
 	"time"
 
 	miolang "Mio"
+	"Mio/internal/compiler"
 	"Mio/internal/stdlib"
 	"Mio/internal/tester"
+	"Mio/mma"
 )
 
 func codegenRoot(t testing.TB) string {
@@ -367,6 +369,16 @@ testing.expect(hai, "pure codegen testing runtime");
 			fmt.Fprintf(&source, "array.push(natives, codegen.NativeFunctionLayout { package_path: %s, name: %s, binding_key: %s, parameter_count: %d, returns_value: %v });\n", strconv.Quote(module), strconv.Quote(function.ID.Name), strconv.Quote(function.BindingKey), len(function.Signature.Parameters), map[bool]string{true: "hai", false: "iie"}[returnsValue])
 		}
 	}
+	for _, name := range []string{"stdin_ready", "stdin_wait"} {
+		const module = "mio/os/runtime"
+		qualified := module + "::" + name
+		signature, ok := compiler.NativeStdinSignature(qualified)
+		if !ok {
+			t.Fatalf("missing native signature for %s", qualified)
+		}
+		key := "$mma::" + qualified + "::" + mma.SignatureFingerprint(signature)
+		fmt.Fprintf(&source, "array.push(natives, codegen.NativeFunctionLayout { package_path: %q, name: %q, binding_key: %q, parameter_count: %d, returns_value: hai });\n", module, name, key, len(signature.Parameters))
+	}
 	fmt.Fprintf(&source, "kaku compiled = codegen.compile_modules_with_natives(packages, checks, natives); chant(compiled.success); chant(len(compiled.errors)); chant(len(compiled.bytes)); chant(len(compiled.layout.constants)); chant(len(compiled.layout.functions)); chant(compiled.layout.global_count); kaku error_index = 0; aida (error_index < len(compiled.errors)) { chant(compiled.errors[error_index].detail); error_index = error_index + 1; } fs.write_all(%s, compiled.bytes);\n", strconv.Quote(artifact))
 	return source.String()
 }
@@ -389,7 +401,8 @@ func TestCodegenSelfAndBunkoSources(t *testing.T) {
 		{path: "kiso/encoding/binary", directory: "bunko/kiso/encoding/binary", dependencies: []string{"kiso/array"}},
 		{path: "kiso/encoding/win64c", directory: "bunko/kiso/encoding/win64c", dependencies: []string{"kiso/array", "kiso/string"}},
 		{path: "kiso/testing", directory: "bunko/kiso/testing"},
-		{path: "selfhost/progress", directory: "selfhost/progress"},
+		{path: "kiso/encoding/json", directory: "bunko/kiso/encoding/json", dependencies: []string{"kiso/array", "kiso/convert", "kiso/string", "kiso/utf8"}},
+		{path: "selfhost/progress", directory: "selfhost/progress", dependencies: []string{"kiso/array", "kiso/convert", "kiso/encoding/json", "kiso/fs", "kiso/string", "kiso/utf8"}},
 		{path: "selfhost/lexer", directory: "selfhost/lexer", dependencies: []string{"kiso/array", "kiso/string", "kiso/utf8", "selfhost/progress"}},
 		{path: "kiso/aot/cabi", directory: "bunko/kiso/aot/cabi", dependencies: []string{"kiso/array", "kiso/string"}},
 		{path: "selfhost/parser", directory: "selfhost/parser", dependencies: []string{"kiso/aot/cabi", "kiso/encoding/win64c", "kiso/array", "kiso/convert", "kiso/string", "kiso/utf8", "selfhost/lexer", "selfhost/progress"}},

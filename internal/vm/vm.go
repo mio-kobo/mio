@@ -1530,7 +1530,20 @@ func (v *VM) bindNativeFunctions() error {
 			return fmt.Errorf("invalid native function stub %q", function.Name)
 		}
 		registered, ok := v.registry.Resolve(id)
-		if !ok || !registered.Public {
+		if !ok {
+			name := id.Module + "::" + id.Name
+			if signature, nativeStdin := compiler.NativeStdinSignature(name); nativeStdin {
+				// An unattached progress context never calls these AOT stubs.
+				// Defer the unsupported-operation error until a call is attempted.
+				registered = mma.RegisteredFunction{
+					Public: true, Signature: signature,
+					Function: func(*mma.CallContext) error {
+						return fmt.Errorf("native operation %s is unsupported by the reference VM", name)
+					},
+				}
+			}
+		}
+		if !registered.Public {
 			return fmt.Errorf("missing native binding %q.%s", id.Module, id.Name)
 		}
 		if mma.SignatureFingerprint(registered.Signature) != fingerprint ||
