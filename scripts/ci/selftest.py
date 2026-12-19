@@ -1199,25 +1199,42 @@ exit "$result"
         self.assertRegex(before_scaling, r'x86_64\.cmp_ri\(code, x86_64\.rdi, 65536 / 8\);\s*'
                          r'x86_64\.jcc\(code, x86_64\.cc_a, "rt\.words_new\.toobig"\);')
 
+    def test_linux_arm64_threads_run_the_native_suites(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = native.Report("linux-arm64", root / "report")
+            cli = Path("mio")
+            work = root / "work"
+            with patch.object(native, "darwin_thread_core") as core, \
+                 patch.object(native, "darwin_thread_programs") as programs, \
+                 patch.object(native, "darwin_thread_faults") as faults, \
+                 patch.object(native, "run") as run:
+                native.thread_checks(report, cli, report.target, work)
+            core.assert_called_once_with(report, cli, work / "core", target="linux-arm64")
+            programs.assert_called_once_with(report, cli, work / "programs", target="linux-arm64")
+            faults.assert_called_once_with(report, cli, work / "faults", target="linux-arm64")
+            run.assert_not_called()
+
     def test_unsupported_thread_target_requires_explicit_compiler_diagnostic(self):
         diagnostic = "error[E0401]: E_LOWER UNSUPPORTED_THREADS_TARGET"
-        for exit_code, stderr, artifact, expected in (
-            (1, diagnostic, False, "PASS"),
-            (1, diagnostic, True, "FAIL"),
-            (1, "cannot read source", False, "FAIL"),
-            (None, "", False, "FAIL"),
-            (0, "", True, "FAIL"),
-        ):
-            with self.subTest(exit_code=exit_code, stderr=stderr, artifact=artifact), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                report = native.Report("linux-arm64", root / "report")
-                work = root / "work"
-                if artifact:
-                    work.mkdir()
-                    (work / "thread-program").touch()
-                with patch.object(native, "run", return_value=(exit_code, "", stderr, 0)):
-                    native.thread_checks(report, Path("mio"), report.target, work)
-                self.assertEqual(report.checks[-1]["status"], expected)
+        for target in ("darwin-amd64", "windows-amd64", "windows-arm64"):
+            for exit_code, stderr, artifact, expected in (
+                (1, diagnostic, False, "PASS"),
+                (1, diagnostic, True, "FAIL"),
+                (1, "cannot read source", False, "FAIL"),
+                (None, "", False, "FAIL"),
+                (0, "", True, "FAIL"),
+            ):
+                with self.subTest(target=target, exit_code=exit_code, stderr=stderr, artifact=artifact), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    report = native.Report(target, root / "report")
+                    work = root / "work"
+                    if artifact:
+                        work.mkdir()
+                        (work / ("thread-program" + native.EXE.get(target, ""))).touch()
+                    with patch.object(native, "run", return_value=(exit_code, "", stderr, 0)):
+                        native.thread_checks(report, Path("mio"), report.target, work)
+                    self.assertEqual(report.checks[-1]["status"], expected)
 
     def test_parity_matrix_is_complete_and_honest(self):
         """docs/parity/matrix.json has one entry per platform and feature, and VALIDATED_BY_CI always cites passing checks."""

@@ -79,9 +79,15 @@ waza align(value: int64, boundary: int64) -> int64 {
 
 waza image_failed(message: string) -> elf.ImageResult { kaesu elf.ImageResult { bytes: [], error: message }; }
 
-koukai waza image(spec: macho.ImageSpec) -> elf.ImageResult {
+koukai waza image(spec: macho.ImageSpec) -> elf.ImageResult { kaesu image_with_runtime(spec, 0); }
+
+// Runtime storage follows the program's data in BSS and has its own word limit.
+koukai waza image_with_runtime(spec: macho.ImageSpec, runtime_words: int64) -> elf.ImageResult {
     moshi (len(spec.words) == 0) { kaesu image_failed("EMPTY_TEXT"); }
-    moshi (spec.globals < 0 || spec.globals > maximum_globals) { kaesu image_failed("TOO_MANY_GLOBALS"); }
+    moshi (spec.globals < 0 || spec.globals > maximum_globals || runtime_words < 0 || runtime_words > 1048576) {
+        kaesu image_failed("TOO_MANY_GLOBALS");
+    }
+    kaku data_bytes = (spec.globals + runtime_words) * 8;
     moshi (len(spec.words) > maximum_image_size / 4 || len(spec.constants) > maximum_image_size) { kaesu image_failed("IMAGE_TOO_LARGE"); }
     kaku code_base = elf.image_base + elf.code_offset;
     kaku const_offset = align(len(spec.words) * 4, 8);
@@ -99,7 +105,7 @@ koukai waza image(spec: macho.ImageSpec) -> elf.ImageResult {
             target = code_base + const_offset + patch.target_offset;
         }
         moshi (patch.target.kind == 2) {
-            moshi (patch.target_offset >= spec.globals * 8) { kaesu image_failed("INVALID_PATCH"); }
+            moshi (patch.target_offset >= data_bytes) { kaesu image_failed("INVALID_PATCH"); }
             target = elf.data_base + patch.target_offset;
         }
         kaku encoded = arm64.adrp_offset(patch.register, code_base + patch.at_word * 4, target);
@@ -132,5 +138,5 @@ koukai waza image(spec: macho.ImageSpec) -> elf.ImageResult {
         push_word(code, sequence[index].word);
         index = index + 1;
     }
-    kaesu elf.executable_aarch64(elf.ImageSpec { code: code, entry_offset: start, bss_size: spec.globals * 8 });
+    kaesu elf.executable_aarch64(elf.ImageSpec { code: code, entry_offset: start, bss_size: data_bytes });
 }
