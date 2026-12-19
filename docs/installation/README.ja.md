@@ -1,8 +1,6 @@
 # Mio 2.2 のインストール
 
-パッケージマネージャーへの公開はまだ有効になっていません。以下のコマンドは、
-検証済みの安定版と配布リポジトリの PR が承認された後に使用できます。
-`2.1.1-pr.<sha>` は候補ビルドです。
+検証済みの安定版は [GitHub Releases](https://github.com/mio-kobo/mio/releases) から取得するか、配布リポジトリの更新後に以下の対応パッケージマネージャー経由でインストールできます。
 
 Full は完全な Bunko 標準ライブラリーを組み込んだ単一の自己完結型ネイティブ
 コンパイラーで、統合 CLI ツールを備え、オフラインで開発できます。Core は
@@ -21,26 +19,6 @@ brew uninstall mio
 ```
 
 両方とも `mio` を提供するため競合します。切り替える前に元のパッケージを削除してください。
-
-## Windows AMD64：WinGet
-
-```powershell
-winget install --id MioKobo.Mio --exact
-mio version
-winget upgrade --id MioKobo.Mio --exact
-winget uninstall --id MioKobo.Mio --exact
-# Core:
-winget install --id MioKobo.Mio.Core --exact
-mio-core version
-```
-
-Full のコマンドは `mio`、Core は `mio-core` です。インストール先は独立しています。
-Core の更新・削除には `MioKobo.Mio.Core` を指定します。
-自己完結型の Inno インストーラーは実際の bin をユーザー PATH に追加します。
-Full は Bunko を内蔵するため外部ディレクトリーは不要です。Core は外部 Bunko を
-必要とします。Windows Runner でファイル一覧とコマンドを検証します。
-アンインストール時はこの PATH 項目を削除します。
-Microsoft のコミュニティーリポジトリへの初回提出は手動レビューが必要です。
 
 ## Windows AMD64：Chocolatey
 
@@ -61,7 +39,7 @@ mio-core version
 Full と Core は異なるコマンドで共存できます。検証済みの公式 ZIP を Chocolatey の
 `lib` 配下に配置し、`bin` のプロセス Shim から実際のコンパイラーを起動します。
 Full は Bunko を内蔵するため隣接ディレクトリーを必要としません。
-Chocolatey 導入後は端末を開き直して PATH を更新してください。同じ種類を WinGet と Chocolatey の両方で導入しないでください。
+Chocolatey 導入後は端末を開き直して PATH を更新してください。
 Full は導入後にオフラインで開発でき、Core は外部 Bunko が必要です。
 プロジェクトと設定はパッケージディレクトリーの外に保存してください。更新時には
 内容を置換し、削除時にはこのディレクトリーを削除します。
