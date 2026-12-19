@@ -444,10 +444,67 @@ koukai waza select(explicit: string) -> string {
     kaesu default_language;
 }
 
-// {0}..{n} placeholders, independent of translated word order. An out-of-range
-// or malformed placeholder is preserved literally instead of corrupting output.
-koukai waza format(language: string, key: string, arguments: []string) -> string {
-    kaku template = string.to_bytes(text(language, key));
+// 可选傲娇文案模式环境变量，默认关闭，仅作用于 zh-CN 与 ja-JP。
+koukai teisu tsundere_env = "MIO_TSUNDERE";
+
+waza parse_tsundere_flag(value: string) -> bool {
+    kaku raw = string.to_bytes(string.trim_space(value));
+    kaku normalized: []uint8 = [];
+    kaku at = 0;
+    aida (at < len(raw)) {
+        array.push(normalized, lower_byte(raw[at]));
+        at = at + 1;
+    }
+    kaku flag = segment_string(normalized);
+    kaesu flag == "1" || flag == "true" || flag == "yes" || flag == "on";
+}
+
+koukai waza tsundere_enabled() -> bool {
+    kaesu parse_tsundere_flag(os.getenv(tsundere_env));
+}
+
+waza tsundere_zh_cn(key: string) -> string {
+    moshi (key == key_help_tagline) { kaesu "才、才不是专门为你准备的 Mio 语言 Native AOT 编译器与工具链呢！"; }
+    moshi (key == key_help_more) { kaesu "想要详情的话，自己运行 'mio help <命令>' 不就好了嘛。"; }
+    moshi (key == key_check_passed) { kaesu "哼，检查通过了，别以为我会夸你。"; }
+    moshi (key == key_test_pass) { kaesu "勉强通过"; }
+    moshi (key == key_test_fail) { kaesu "笨蛋，失败了"; }
+    moshi (key == key_test_summary) { kaesu "测试完成了：{0} 个通过，{1} 个失败，别得意忘形！"; }
+    moshi (key == key_err_unknown_command) { kaesu "连命令都能打错吗？未知命令：{0}"; }
+    moshi (key == key_err_unknown_option) { kaesu "这是什么奇怪选项啊：{0}"; }
+    moshi (key == key_err_missing_value) { kaesu "选项 {0} 的值忘填了啦，笨蛋！"; }
+    moshi (key == key_err_analysis) { kaesu "源码分析失败了，快点修好啦！"; }
+    kaesu "";
+}
+
+waza tsundere_ja_jp(key: string) -> string {
+    moshi (key == key_help_tagline) { kaesu "べ、別にあなたのために用意した Mio 言語の Native AOT コンパイラとツールチェーンじゃないんだからね！"; }
+    moshi (key == key_help_more) { kaesu "詳細が知りたければ、自分で 'mio help <コマンド>' を実行すればいいじゃない。"; }
+    moshi (key == key_check_passed) { kaesu "ふん、チェックは通ったわよ。褒めてあげないんだから。"; }
+    moshi (key == key_test_pass) { kaesu "まあ、合格"; }
+    moshi (key == key_test_fail) { kaesu "バカ、失敗よ"; }
+    moshi (key == key_test_summary) { kaesu "テスト完了よ：{0} 件成功、{1} 件失敗。調子に乗らないでよね！"; }
+    moshi (key == key_err_unknown_command) { kaesu "コマンドくらいちゃんと打ちなさいよ！未知のコマンド：{0}"; }
+    moshi (key == key_err_unknown_option) { kaesu "なによこの変なオプション：{0}"; }
+    moshi (key == key_err_missing_value) { kaesu "オプション {0} の値が抜けてるじゃない、バカ！"; }
+    moshi (key == key_err_analysis) { kaesu "ソースの解析に失敗したわよ、さっさと直しなさいよね！"; }
+    kaesu "";
+}
+
+// 按指定模式获取文案；傲娇模式仅覆写 zh-CN 与 ja-JP 的已映射键，不影响 en-US 与默认输出。
+koukai waza text_with_mode(language: string, key: string, tsundere: bool) -> string {
+    moshi (tsundere) {
+        kaku tag = resolve(language);
+        kaku override = "";
+        moshi (tag == "zh-CN") { override = tsundere_zh_cn(key); }
+        sore { moshi (tag == "ja-JP") { override = tsundere_ja_jp(key); } }
+        moshi (override != "") { kaesu override; }
+    }
+    kaesu text(language, key);
+}
+
+waza format_template(raw: string, arguments: []string) -> string {
+    kaku template = string.to_bytes(raw);
     kaku output: []uint8 = [];
     kaku at = 0;
     aida (at < len(template)) {
@@ -481,6 +538,16 @@ koukai waza format(language: string, key: string, arguments: []string) -> string
         kaesu "";
     }
     kaesu result;
+}
+
+// {0}..{n} placeholders, independent of translated word order. An out-of-range
+// or malformed placeholder is preserved literally instead of corrupting output.
+koukai waza format_with_mode(language: string, key: string, arguments: []string, tsundere: bool) -> string {
+    kaesu format_template(text_with_mode(language, key, tsundere), arguments);
+}
+
+koukai waza format(language: string, key: string, arguments: []string) -> string {
+    kaesu format_with_mode(language, key, arguments, tsundere_enabled());
 }
 
 koukai waza is_rtl(language: string) -> bool { kaesu direction(language) == "rtl"; }
