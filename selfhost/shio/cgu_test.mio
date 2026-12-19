@@ -1,0 +1,179 @@
+yobu "kiso/convert";
+yobu "kiso/fs";
+yobu "kiso/os";
+yobu "kiso/path";
+yobu "kiso/string";
+yobu "kiso/testing";
+yobu "selfhost/ir";
+
+waza make_test_cgu_spec(unit_id: int64, name: string, iface_hex: string, body_hex: string,
+    est_ms: int64, deps: []int64) -> CguSpec {
+    kaesu CguSpec {
+        unit_id: unit_id,
+        name: name,
+        context: "darwin-arm64",
+        interface_hash: iface_hex,
+        body_hash: body_hex,
+        pipeline_tag: "v2.2.0-cpu-aot",
+        device_tag: ir.DEVICE_CPU,
+        est_ms: est_ms,
+        deps: deps
+    };
+}
+
+waza test_cgu_key_determinism_and_sensitivity() -> unit {
+    kaku h1 = digest(string.to_bytes("iface-1"));
+    kaku h2 = digest(string.to_bytes("body-1"));
+    kaku h3 = digest(string.to_bytes("iface-2"));
+    kaku h4 = digest(string.to_bytes("body-2"));
+    kaku base = make_test_cgu_spec(1, "mod_a", h1, h2, 10, []);
+    kaku key = compute_cgu_key(base);
+    testing.expect(cgu_hex_name(key, 64), "cgu key is 64-char lowercase hex");
+    testing.expect(key == compute_cgu_key(base), "cgu key is deterministic");
+
+    kaku re_est = make_test_cgu_spec(1, "mod_a", h1, h2, 999, [42]);
+    testing.expect(key == compute_cgu_key(re_est), "est_ms and deps do not affect cgu key");
+
+    kaku diff_ctx = CguSpec {
+        unit_id: 1, name: "mod_a", context: "linux-amd64",
+        interface_hash: h1, body_hash: h2, pipeline_tag: "v2.2.0-cpu-aot",
+        device_tag: ir.DEVICE_CPU, est_ms: 10, deps: []
+    };
+    kaku diff_name = make_test_cgu_spec(1, "mod_b", h1, h2, 10, []);
+    kaku diff_iface = make_test_cgu_spec(1, "mod_a", h3, h2, 10, []);
+    kaku diff_body = make_test_cgu_spec(1, "mod_a", h1, h4, 10, []);
+    kaku diff_tag = CguSpec {
+        unit_id: 1, name: "mod_a", context: "darwin-arm64",
+        interface_hash: h1, body_hash: h2, pipeline_tag: "v2.3.0-gpu",
+        device_tag: ir.DEVICE_CPU, est_ms: 10, deps: []
+    };
+    kaku diff_dev = CguSpec {
+        unit_id: 1, name: "mod_a", context: "darwin-arm64",
+        interface_hash: h1, body_hash: h2, pipeline_tag: "v2.2.0-cpu-aot",
+        device_tag: ir.DEVICE_GPU, est_ms: 10, deps: []
+    };
+    testing.expect(key != compute_cgu_key(diff_ctx), "context changes key");
+    testing.expect(key != compute_cgu_key(diff_name), "name changes key");
+    testing.expect(key != compute_cgu_key(diff_iface), "interface_hash changes key");
+    testing.expect(key != compute_cgu_key(diff_body), "body_hash changes key");
+    testing.expect(key != compute_cgu_key(diff_tag), "pipeline_tag changes key");
+    testing.expect(key != compute_cgu_key(diff_dev), "device_tag changes key");
+
+    kaku bad_hex = make_test_cgu_spec(1, "mod_a", "ABCDEF", h2, 10, []);
+    kaku empty_tag = CguSpec {
+        unit_id: 1, name: "mod_a", context: "darwin-arm64",
+        interface_hash: h1, body_hash: h2, pipeline_tag: "",
+        device_tag: ir.DEVICE_CPU, est_ms: 10, deps: []
+    };
+    testing.expect(compute_cgu_key(bad_hex) == "", "invalid hex rejected");
+    testing.expect(compute_cgu_key(empty_tag) == "", "empty pipeline_tag rejected");
+}
+
+waza test_object_rel_path_and_invalid_key() -> unit {
+    kaku key = digest(string.to_bytes("cgu-path"));
+    kaku rel = object_rel_path(key);
+    testing.expect(
+        string.has_prefix(rel, "objects/") && string.has_suffix(rel, string.concat(key, ".o")),
+        "relative path uses objects/<shard>/<key>.o"
+    );
+    testing.expect(object_rel_path("../bad") == "", "traversal key rejected");
+    testing.expect(object_rel_path("short") == "", "short key rejected");
+    testing.expect(object_file_path("", key) == "", "empty root rejected");
+}
+
+waza test_object_store_hit_and_integrity_guards() -> unit {
+    kaku parent = "/tmp";
+    moshi (!fs.is_dir(parent)) { parent = os.getenv("TEMP"); }
+    moshi (!fs.is_dir(parent)) { testing.skip("no test scratch directory"); kaesu; }
+    kaku raw_root = path.join(
+        parent,
+        string.concat("mio-shio-cgu-test-", convert.format_int(os.pid()))
+    );
+    moshi (fs.create_dir(raw_root).error != mu) { testing.fail("cgu scratch directory"); kaesu; }
+    kaku root_opt = os.canonical_path(raw_root);
+    moshi (root_opt == mu) { testing.fail("canonical scratch directory"); kaesu; }
+    kaku root: string = root_opt;
+
+    kaku key = digest(string.to_bytes("cgu-obj-1"));
+    kaku payload = string.to_bytes("fake-macho-object-bytes");
+    testing.expect(!store_object(root, key, []), "empty payload rejected");
+    testing.expect(store_object(root, key, payload), "store_object succeeds");
+    kaku hit = object_hit(root, key);
+    testing.expect(len(hit) == len(payload) && hit[0] == payload[0], "object_hit returns exact payload");
+
+    kaku obj_path = object_file_path(root, key);
+    kaku shard_dir = path.dir(obj_path);
+    kaku owner_path = cgu_owner_file(shard_dir, key);
+
+    // 截断文件（模拟撕裂写入）必须 miss。
+    fs.write_all(obj_path, string.to_bytes("short"));
+    testing.expect(len(object_hit(root, key)) == 0, "truncated object misses");
+
+    // 恢复后篡改 owner 必须 miss。
+    testing.expect(store_object(root, key, payload), "restore object");
+    fs.write_all(owner_path, string.to_bytes("foreign-owner"));
+    testing.expect(len(object_hit(root, key)) == 0, "tampered owner misses");
+
+    // 外部无 owner 文件不可命中且拒绝覆盖。
+    kaku foreign_key = digest(string.to_bytes("cgu-foreign"));
+    kaku foreign_obj = object_file_path(root, foreign_key);
+    kaku foreign_dir = path.dir(foreign_obj);
+    cgu_ensure_dir(foreign_dir);
+    fs.write_all(foreign_obj, string.to_bytes("keep-foreign"));
+    testing.expect(len(object_hit(root, foreign_key)) == 0, "foreign object misses");
+    testing.expect(!store_object(root, foreign_key, payload), "refuse to overwrite foreign object");
+    kaku kept = fs.read_all(foreign_obj);
+    testing.expect(kept.error == mu && len(kept.data) == len(string.to_bytes("keep-foreign")), "foreign bytes intact");
+
+    os.remove(foreign_obj);
+    os.remove_dir(foreign_dir);
+    os.remove(obj_path);
+    os.remove(owner_path);
+    os.remove_dir(shard_dir);
+    os.remove_dir(path.join(root, "objects"));
+    os.remove_dir(root);
+}
+
+waza test_build_cgu_plan_dag_and_errors() -> unit {
+    kaku iface = digest(string.to_bytes("iface"));
+    kaku body = digest(string.to_bytes("body"));
+    kaku specs = [
+        make_test_cgu_spec(10, "a", iface, body, 5, []),
+        make_test_cgu_spec(20, "b", iface, body, 3, []),
+        make_test_cgu_spec(30, "c", iface, body, 7, [10])
+    ];
+    kaku built = build_cgu_plan(specs, 2);
+    testing.expect(built.plan.error == "", "valid DAG builds");
+    testing.expect(len(built.tasks) == 4 && built.link_task_index == 3, "3 codegen + 1 link task");
+    testing.expect(built.tasks[3].stage == STAGE_LINK, "final task is link");
+    kaku last_layer = built.plan.layers[len(built.plan.layers) - 1];
+    testing.expect(len(last_layer) == 1 && last_layer[0] == 3, "link task sits alone in final layer");
+    testing.expect(built.plan.crit_weight[0] == 14 && built.plan.crit_weight[2] == 9, "critical path propagated");
+
+    testing.expect(build_cgu_plan([], 1).plan.error != "", "reject empty specs");
+    testing.expect(build_cgu_plan([
+        make_test_cgu_spec(1, "a", iface, body, 1, []),
+        make_test_cgu_spec(1, "b", iface, body, 1, [])
+    ], 1).plan.error != "", "reject duplicate unit_id");
+    testing.expect(build_cgu_plan([
+        make_test_cgu_spec(1, "a", iface, body, 1, [99])
+    ], 1).plan.error != "", "reject unknown dependency");
+    testing.expect(build_cgu_plan([
+        make_test_cgu_spec(1, "a", iface, body, 1, [2]),
+        make_test_cgu_spec(2, "b", iface, body, 1, [1])
+    ], 1).plan.error != "", "reject cycle");
+}
+
+waza test_early_cutoff_helpers() -> unit {
+    testing.expect(should_rebuild_cgu(mu, 1, 2, "v2.2.0-cpu-aot"), "cold build rebuilds");
+    testing.expect(downstream_affected(mu, 1), "cold build affects downstream");
+    kaku prev = BuildEntry {
+        unit_id: 1, interface_hash: 100, body_hash: 200,
+        est_ms: 5, device_tag: ir.DEVICE_CPU, pipeline_tag: "v2.2.0-cpu-aot"
+    };
+    testing.expect(!should_rebuild_cgu(prev, 100, 200, "v2.2.0-cpu-aot"), "exact hit skips rebuild");
+    testing.expect(should_rebuild_cgu(prev, 100, 201, "v2.2.0-cpu-aot"), "body change rebuilds");
+    testing.expect(!downstream_affected(prev, 100), "body-only change cuts off downstream");
+    testing.expect(downstream_affected(prev, 101), "interface change affects downstream");
+    testing.expect(should_rebuild_cgu(prev, 100, 200, "v2.3.0-gpu"), "pipeline change rebuilds");
+}

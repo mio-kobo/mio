@@ -1,0 +1,293 @@
+yobu "kiso/array";
+yobu "kiso/convert";
+yobu "kiso/encoding/json";
+yobu "kiso/fs";
+yobu "kiso/os";
+yobu "kiso/string";
+yobu "selfhost/ir";
+
+koukai teisu CGU_BUCKET_MARKER_PREFIX: string = "mio-shio-object-v1\n";
+
+koukai kata CguSpec {
+    unit_id: int64;
+    name: string;
+    context: string;
+    interface_hash: string;
+    body_hash: string;
+    pipeline_tag: string;
+    device_tag: uint8;
+    est_ms: int64;
+    deps: []int64;
+}
+
+koukai kata CguPlan {
+    cgu_keys: []string;
+    object_paths: []string;
+    tasks: []CompileTask;
+    link_task_index: int64;
+    plan: BuildPlan;
+}
+
+waza cgu_child(parent: string, name: string) -> string {
+    moshi (string.has_suffix(parent, "/")) { kaesu string.concat(parent, name); }
+    kaesu string.concat(parent, string.concat("/", name));
+}
+
+waza cgu_parent(directory: string) -> string {
+    kaku bytes = string.to_bytes(directory);
+    kaku end = len(bytes) - 1;
+    aida (end >= 0 && bytes[end] == uint8(47)) { end = end - 1; }
+    aida (end >= 0 && bytes[end] != uint8(47)) { end = end - 1; }
+    moshi (end < 0) { kaesu "."; }
+    kaku parent: []uint8 = [];
+    kaku at = 0;
+    aida (at <= end) { array.push(parent, bytes[at]); at = at + 1; }
+    kaku name = string.from_utf8(parent);
+    moshi (name == mu) { kaesu ""; }
+    kaesu name;
+}
+
+waza cgu_ensure_dir(directory: string) -> bool {
+    moshi (directory == "") { kaesu iie; }
+    moshi (fs.is_dir(directory)) { kaesu hai; }
+    kaku parent = cgu_parent(directory);
+    moshi (parent == directory || !cgu_ensure_dir(parent)) { kaesu iie; }
+    kaesu fs.create_dir(directory).error == mu || fs.is_dir(directory);
+}
+
+waza cgu_canonical_match(file: string) -> bool {
+    kaku physical = os.canonical_path(file);
+    moshi (physical == mu) { kaesu iie; }
+    kaesu physical == file;
+}
+
+waza cgu_hex_name(name: string, length: int64) -> bool {
+    kaku bytes = string.to_bytes(name);
+    moshi (len(bytes) != length) { kaesu iie; }
+    kaku at = 0;
+    aida (at < length) {
+        kaku digit = int64(bytes[at]);
+        moshi (!(digit >= 48 && digit <= 57) && !(digit >= 97 && digit <= 102)) { kaesu iie; }
+        at = at + 1;
+    }
+    kaesu hai;
+}
+
+waza cgu_hash_prefix(hash: string) -> string {
+    kaku bytes = string.to_bytes(hash);
+    kaku prefix = string.from_utf8([bytes[0], bytes[1]]);
+    moshi (prefix == mu) { kaesu ""; }
+    kaesu prefix;
+}
+
+waza cgu_owner_marker(cgu_key: string) -> string {
+    kaesu string.concat(CGU_BUCKET_MARKER_PREFIX, cgu_key);
+}
+
+waza cgu_owner_file(dir: string, cgu_key: string) -> string {
+    kaesu cgu_child(dir, string.concat(cgu_key, ".shio-owner"));
+}
+
+waza cgu_owned_object(dir: string, cgu_key: string) -> bool {
+    moshi (!fs.is_dir(dir) || !cgu_canonical_match(dir)) { kaesu iie; }
+    kaku marker = cgu_owner_file(dir, cgu_key);
+    moshi (!fs.is_file(marker) || !cgu_canonical_match(marker)) { kaesu iie; }
+    kaku data = fs.read_all(marker);
+    moshi (data.error != mu) { kaesu iie; }
+    kaku value = string.from_utf8(data.data);
+    moshi (value == mu) { kaesu iie; }
+    kaesu value == cgu_owner_marker(cgu_key);
+}
+
+waza cgu_writable_entry(dir: string, name: string) -> bool {
+    kaku file = cgu_child(dir, name);
+    moshi (fs.exists(file)) { kaesu fs.is_file(file) && cgu_canonical_match(file); }
+    kaku listing = fs.read_dir(dir);
+    moshi (listing.error != mu) { kaesu iie; }
+    kaku at = 0;
+    aida (at < len(listing.entries)) {
+        kaku entry = listing.entries[at];
+        moshi (entry.name == name) {
+            kaesu entry.is_file && cgu_canonical_match(file);
+        }
+        at = at + 1;
+    }
+    kaesu hai;
+}
+
+// 计算单个 CGU 的确定性 64 位 SHA-256 缓存键；est_ms 与 deps 不参与键计算。
+koukai waza compute_cgu_key(spec: CguSpec) -> string {
+    moshi (!cgu_hex_name(spec.interface_hash, 64) || !cgu_hex_name(spec.body_hash, 64)) { kaesu ""; }
+    moshi (spec.pipeline_tag == "") { kaesu ""; }
+    kaku out = string.new_builder();
+    string.write_string(out, "[1,");
+    string.write_string(out, json.quote(spec.context));
+    string.write_string(out, ",");
+    string.write_string(out, json.quote(spec.name));
+    string.write_string(out, ",");
+    string.write_string(out, json.quote(spec.interface_hash));
+    string.write_string(out, ",");
+    string.write_string(out, json.quote(spec.body_hash));
+    string.write_string(out, ",");
+    string.write_string(out, json.quote(spec.pipeline_tag));
+    string.write_string(out, ",");
+    string.write_string(out, convert.format_int(int64(spec.device_tag)));
+    string.write_string(out, "]");
+    kaesu digest(string.to_bytes(string.builder_string(out)));
+}
+
+koukai waza object_rel_path(cgu_key: string) -> string {
+    moshi (!cgu_hex_name(cgu_key, 64)) { kaesu ""; }
+    kaku shard = cgu_hash_prefix(cgu_key);
+    kaesu string.concat("objects/", string.concat(shard, string.concat("/", string.concat(cgu_key, ".o"))));
+}
+
+koukai waza object_file_path(root: string, cgu_key: string) -> string {
+    moshi (root == "") { kaesu ""; }
+    kaku rel = object_rel_path(cgu_key);
+    moshi (rel == "") { kaesu ""; }
+    kaesu cgu_child(root, rel);
+}
+
+// 校验 .shio-owner 归属、canonical_path、64B key 与 64B SHA-256；任一不符返回空切片。
+koukai waza object_hit(root: string, cgu_key: string) -> []uint8 {
+    moshi (root == "" || !cgu_hex_name(cgu_key, 64)) { kaesu []; }
+    kaku physical = os.canonical_path(root);
+    moshi (physical == mu) { kaesu []; }
+    kaku objects_dir = cgu_child(physical, "objects");
+    moshi (!fs.is_dir(objects_dir) || !cgu_canonical_match(objects_dir)) { kaesu []; }
+    kaku shard_dir = cgu_child(objects_dir, cgu_hash_prefix(cgu_key));
+    moshi (!cgu_owned_object(shard_dir, cgu_key)) { kaesu []; }
+    kaku file = cgu_child(shard_dir, string.concat(cgu_key, ".o"));
+    moshi (!fs.is_file(file) || !cgu_canonical_match(file)) { kaesu []; }
+    kaku record = fs.read_all(file);
+    moshi (record.error != mu || len(record.data) <= 128) { kaesu []; }
+    kaku key_bytes = string.to_bytes(cgu_key);
+    kaku at = 0;
+    aida (at < 64) {
+        moshi (record.data[at] != key_bytes[at]) { kaesu []; }
+        at = at + 1;
+    }
+    kaku payload = array.with_capacity[uint8](len(record.data) - 128);
+    at = 128;
+    aida (at < len(record.data)) { array.push(payload, record.data[at]); at = at + 1; }
+    kaku hash_bytes = string.to_bytes(digest(payload));
+    at = 0;
+    aida (at < 64) {
+        moshi (record.data[64 + at] != hash_bytes[at]) { kaesu []; }
+        at = at + 1;
+    }
+    kaesu payload;
+}
+
+// 写入 per-CGU 目标文件到 objects/<shard>/<key>.o；拒绝空 payload 与覆盖外部同名文件。
+koukai waza store_object(root: string, cgu_key: string, payload: []uint8) -> bool {
+    moshi (root == "" || !cgu_hex_name(cgu_key, 64) || len(payload) == 0) { kaesu iie; }
+    moshi (!cgu_ensure_dir(root)) { kaesu iie; }
+    kaku physical = os.canonical_path(root);
+    moshi (physical == mu) { kaesu iie; }
+    kaku objects_dir = cgu_child(physical, "objects");
+    moshi (!fs.is_dir(objects_dir)) { fs.create_dir(objects_dir); }
+    moshi (!fs.is_dir(objects_dir) || !cgu_canonical_match(objects_dir)) { kaesu iie; }
+    kaku shard_dir = cgu_child(objects_dir, cgu_hash_prefix(cgu_key));
+    moshi (!fs.is_dir(shard_dir)) { fs.create_dir(shard_dir); }
+    moshi (!fs.is_dir(shard_dir) || !cgu_canonical_match(shard_dir)) { kaesu iie; }
+    kaku obj_name = string.concat(cgu_key, ".o");
+    kaku owner_name = string.concat(cgu_key, ".shio-owner");
+    kaku obj_path = cgu_child(shard_dir, obj_name);
+    kaku owner_path = cgu_child(shard_dir, owner_name);
+    // 已存在目标文件但没有合法 .shio-owner 时视为外部文件，拒绝覆盖。
+    moshi (fs.exists(obj_path) && !cgu_owned_object(shard_dir, cgu_key)) { kaesu iie; }
+    moshi (!cgu_writable_entry(shard_dir, obj_name) || !cgu_writable_entry(shard_dir, owner_name)) { kaesu iie; }
+    kaku record = string.to_bytes(string.concat(cgu_key, digest(payload)));
+    array.append_all(record, payload);
+    moshi (fs.write_all(obj_path, record).error != mu) { kaesu iie; }
+    kaesu fs.write_all(owner_path, string.to_bytes(cgu_owner_marker(cgu_key))).error == mu;
+}
+
+waza find_cgu_index(specs: []CguSpec, unit_id: int64) -> int64 {
+    kaku at = 0;
+    aida (at < len(specs)) {
+        moshi (specs[at].unit_id == unit_id) { kaesu at; }
+        at = at + 1;
+    }
+    kaesu -1;
+}
+
+waza empty_cgu_plan(message: string) -> CguPlan {
+    kaesu CguPlan {
+        cgu_keys: [],
+        object_paths: [],
+        tasks: [],
+        link_task_index: -1,
+        plan: BuildPlan { layers: [], crit_weight: [], error: message }
+    };
+}
+
+// 构建 STAGE_CODEGEN -> STAGE_LINK 调度图与对应的 objects/ 缓存路径清单。
+koukai waza build_cgu_plan(specs: []CguSpec, link_est_ms: int64) -> CguPlan {
+    kaku count = len(specs);
+    moshi (count == 0) { kaesu empty_cgu_plan("empty cgu specs"); }
+    kaku keys: []string = [];
+    kaku paths: []string = [];
+    kaku at = 0;
+    aida (at < count) {
+        kaku spec = specs[at];
+        moshi (find_cgu_index(specs, spec.unit_id) != at) { kaesu empty_cgu_plan("duplicate cgu unit_id"); }
+        kaku key = compute_cgu_key(spec);
+        moshi (key == "") { kaesu empty_cgu_plan("invalid cgu spec"); }
+        array.push(keys, key);
+        array.push(paths, object_rel_path(key));
+        at = at + 1;
+    }
+    kaku tasks: []CompileTask = [];
+    kaku link_deps: []int64 = [];
+    at = 0;
+    aida (at < count) {
+        kaku spec = specs[at];
+        kaku deps: []int64 = [];
+        kaku di = 0;
+        aida (di < len(spec.deps)) {
+            kaku target_idx = find_cgu_index(specs, spec.deps[di]);
+            moshi (target_idx < 0) { kaesu empty_cgu_plan("unknown cgu dependency"); }
+            array.push(deps, target_idx);
+            di = di + 1;
+        }
+        array.push(tasks, CompileTask {
+            stage: STAGE_CODEGEN,
+            deps: deps,
+            est_ms: spec.est_ms,
+            chunk: ir.FlatIRChunk {
+                cgu_id: spec.unit_id, opcodes: [], operands: [], constants: [], batchable: iie
+            }
+        });
+        array.push(link_deps, at);
+        at = at + 1;
+    }
+    array.push(tasks, CompileTask {
+        stage: STAGE_LINK,
+        deps: link_deps,
+        est_ms: link_est_ms,
+        chunk: ir.FlatIRChunk {
+            cgu_id: -1, opcodes: [], operands: [], constants: [], batchable: iie
+        }
+    });
+    kaku built = plan_tasks(tasks);
+    kaesu CguPlan {
+        cgu_keys: keys,
+        object_paths: paths,
+        tasks: tasks,
+        link_task_index: count,
+        plan: built
+    };
+}
+
+koukai waza should_rebuild_cgu(prev: BuildEntry?, iface_word: int64, body_word: int64, pipeline_tag: string) -> bool {
+    moshi (prev == mu) { kaesu hai; }
+    kaesu !is_cache_hit(prev, iface_word, body_word, pipeline_tag);
+}
+
+koukai waza downstream_affected(prev: BuildEntry?, new_iface_word: int64) -> bool {
+    moshi (prev == mu) { kaesu hai; }
+    kaesu !can_early_cutoff(prev, new_iface_word);
+}

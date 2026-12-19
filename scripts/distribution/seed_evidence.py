@@ -42,15 +42,31 @@ NATIVE_V21_ASSET_NAME = 'mio-v2.1.0-darwin-arm64'
 NATIVE_V21_SIZE = 7281904
 NATIVE_V21_PLATFORM = 'darwin-arm64'
 
+# Mio v2.2 native bootstrap seed (published from Mio-2.2.0 @ f453e1a3dd1a5e6f64cb69f470e47e0e8753e114)
+NATIVE_V22_SEED_SHA256 = (
+    '6cd561611adf11750b03b900334e8ddccda4d98b7ae7d513c029081f94696e4f'
+)
+
+NATIVE_V22_SOURCE = {
+    'tag': 'bootstrap-v2.2.0-seed.1',
+    'release_id': 489113259,
+    'asset_id': 906109430,
+}
+
+NATIVE_V22_ASSET_NAME = 'mio-v2.2.0-darwin-arm64'
+NATIVE_V22_SIZE = 12796912
+NATIVE_V22_PLATFORM = 'darwin-arm64'
+
 GF4 = 'gf4'
 NATIVE_V21 = 'native-v21'
+NATIVE_V22 = 'native-v22'
 ACTIVE_SEED_KIND = NATIVE_V21
-SEED_KINDS = (GF4, NATIVE_V21)
+SEED_KINDS = (GF4, NATIVE_V21, NATIVE_V22)
 GF4_LOGS = SEED_LOGS  # Historical evidence uses the same set of execution logs.
 
 
 def uses_bootstrap_stage(version, kind):
-    return kind == NATIVE_V21 and stable_version(version) and parse_version(version).base >= (2, 2, 0)
+    return kind in (NATIVE_V21, NATIVE_V22) and stable_version(version) and parse_version(version).base >= (2, 2, 0)
 
 
 def seed_logs(version, kind):
@@ -98,6 +114,10 @@ def seed_identity(kind=ACTIVE_SEED_KIND):
         return SeedIdentity('trusted-native-v21', **NATIVE_V21_SOURCE,
                             asset_name=NATIVE_V21_ASSET_NAME, sha256=NATIVE_V21_SEED_SHA256,
                             size=NATIVE_V21_SIZE, platform=NATIVE_V21_PLATFORM)
+    if kind == NATIVE_V22:
+        return SeedIdentity('trusted-native-v22', **NATIVE_V22_SOURCE,
+                            asset_name=NATIVE_V22_ASSET_NAME, sha256=NATIVE_V22_SEED_SHA256,
+                            size=NATIVE_V22_SIZE, platform=NATIVE_V22_PLATFORM)
     raise ValueError(f'unknown bootstrap seed: {kind}')
 
 
@@ -107,7 +127,7 @@ def active_seed_identity():
 
 def seed_record(identity, kind):
     record = dict(status='PASS', sha256=identity.sha256, source=identity.source)
-    if kind == NATIVE_V21:
+    if kind in (NATIVE_V21, NATIVE_V22):
         record['asset_name'] = identity.asset_name
     return record
 
