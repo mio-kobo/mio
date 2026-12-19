@@ -16,9 +16,9 @@ Only **VALIDATED_BY_CI** counts toward parity (native execution on that platform
 | F GC correctness | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
 | G memory management and root tracking | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
 | H blocking TCP | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
-| I native multithreading | VALIDATED | UNSUPPORTED | UNSUPPORTED | VALIDATED | UNSUPPORTED | UNSUPPORTED |
-| J thread synchronisation | VALIDATED | UNSUPPORTED | UNSUPPORTED | VALIDATED | UNSUPPORTED | UNSUPPORTED |
-| K channels | VALIDATED | UNSUPPORTED | UNSUPPORTED | VALIDATED | UNSUPPORTED | UNSUPPORTED |
+| I native multithreading | VALIDATED | IMPLEMENTED | UNSUPPORTED | VALIDATED | UNSUPPORTED | UNSUPPORTED |
+| J thread synchronisation | VALIDATED | IMPLEMENTED | UNSUPPORTED | VALIDATED | UNSUPPORTED | UNSUPPORTED |
+| K channels | VALIDATED | IMPLEMENTED | UNSUPPORTED | VALIDATED | UNSUPPORTED | UNSUPPORTED |
 | L nonblocking TCP | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
 | M Reactor / event loop | VALIDATED | VALIDATED | VALIDATED | VALIDATED | UNSUPPORTED | UNSUPPORTED |
 | N error handling and resource lifecycle | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
@@ -26,9 +26,9 @@ Only **VALIDATED_BY_CI** counts toward parity (native execution on that platform
 
 ## Parity backlog (14 entries)
 
-* **linux-arm64 / I native multithreading** (UNSUPPORTED): The compiler rejects use of native thread operations with UNSUPPORTED_THREADS_TARGET. Next: Priority 2: polls, park protocol and thread natives in AArch64 (Stage B)
-* **linux-arm64 / J thread synchronisation** (UNSUPPORTED): The compiler rejects use of native thread operations with UNSUPPORTED_THREADS_TARGET. Next: Priority 2: polls, park protocol and thread natives in AArch64 (Stage B)
-* **linux-arm64 / K channels** (UNSUPPORTED): The compiler rejects use of native thread operations with UNSUPPORTED_THREADS_TARGET. Next: Priority 2: polls, park protocol and thread natives in AArch64 (Stage B)
+* **linux-arm64 / I native multithreading** (IMPLEMENTED): Native CI evidence for this baseline is pending. Next: Record a passing Linux ARM64 native CI run
+* **linux-arm64 / J thread synchronisation** (IMPLEMENTED): Native CI evidence for this baseline is pending. Next: Record a passing Linux ARM64 native CI run
+* **linux-arm64 / K channels** (IMPLEMENTED): Native CI evidence for this baseline is pending. Next: Record a passing Linux ARM64 native CI run
 * **darwin-amd64 / I native multithreading** (UNSUPPORTED): The compiler rejects use of native thread operations with UNSUPPORTED_THREADS_TARGET. Next: Priority 3: after darwin-arm64
 * **darwin-amd64 / J thread synchronisation** (UNSUPPORTED): The compiler rejects use of native thread operations with UNSUPPORTED_THREADS_TARGET. Next: Priority 3: after darwin-arm64
 * **darwin-amd64 / K channels** (UNSUPPORTED): The compiler rejects use of native thread operations with UNSUPPORTED_THREADS_TARGET. Next: Priority 3: after darwin-arm64
