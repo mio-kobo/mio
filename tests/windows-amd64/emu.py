@@ -20,9 +20,11 @@ class Exit(Exception):
 
 
 class Emu:
-    def __init__(self, data, files=None, stack_size=1024 * 1024, max_instructions=2_000_000_000, stdin=b"", command_line="program.exe", environment=None):
+    def __init__(self, data, files=None, stack_size=1024 * 1024, max_instructions=2_000_000_000, stdin=b"", command_line="program.exe", environment=None, console_codepage=None):
         self.out = bytearray()
         self.err = bytearray()
+        self.console_codepage = console_codepage
+        self.console = {1: bytearray(), 2: bytearray()} if console_codepage else {}
         self.exit_code = None
         self.violations = []
         self.files = files if files is not None else {}
@@ -122,12 +124,33 @@ class Emu:
     def api_GetStdHandle(self, a, s):
         return self.handles.get(a[0] & 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
 
+    def api_GetConsoleMode(self, a, s):
+        if a[0] not in self.console:
+            self.last_error = 6
+            return 0
+        self.uc.mem_write(a[1], struct.pack("<I", 3))
+        return 1
+
+    def api_WriteConsoleW(self, a, s):
+        handle, buf, n, written = a
+        if s(4) != 0:
+            self._violation("WriteConsoleW lpReserved must be NULL")
+        if handle not in self.console:
+            self.last_error = 6
+            return 0
+        self.console[handle] += bytes(self.uc.mem_read(buf, n * 2))
+        self.uc.mem_write(written, struct.pack("<I", n))
+        return 1
+
     def api_WriteFile(self, a, s):
         handle, buf, n, written = a
         if s(4) != 0:
             self._violation("lpOverlapped must be NULL")
         data = bytes(self.uc.mem_read(buf, n))
-        if handle == 1:
+        if handle in self.console:
+            text = data.decode(self.console_codepage, "replace")
+            self.console[handle] += text.encode("utf-16-le")
+        elif handle == 1:
             self.out += data
         elif handle == 2:
             self.err += data
@@ -180,15 +203,18 @@ class Emu:
     def api_MultiByteToWideChar(self, a, s):
         codepage, flags, src, n = a[0] & 0xFFFFFFFF, a[1] & 0xFFFFFFFF, a[2], a[3] & 0xFFFFFFFF
         dst, cch = s(4), s(5) & 0xFFFFFFFF
-        if codepage != 65001 or n != 0xFFFFFFFF:
-            self._violation("MultiByteToWideChar expects CP_UTF8 and NUL-terminated input")
-        raw = b""
-        while True:
-            c = bytes(self.uc.mem_read(src + len(raw), 1))
-            if c == b"\0":
-                break
-            raw += c
-        text = raw.decode("utf-8", "strict") + "\0"
+        if codepage != 65001:
+            self._violation("MultiByteToWideChar expects CP_UTF8")
+        if n == 0xFFFFFFFF:
+            raw = bytearray()
+            while True:
+                c = bytes(self.uc.mem_read(src + len(raw), 1))
+                raw += c
+                if c == b"\0":
+                    break
+        else:
+            raw = bytes(self.uc.mem_read(src, n))
+        text = raw.decode("utf-8", "strict" if flags & 8 else "replace")
         wide = text.encode("utf-16-le")
         if len(wide) // 2 > cch:
             self.last_error = 122
@@ -554,6 +580,10 @@ class Emu:
             self._violation("CPU fault: %s at rip=%#x" % (error, self.reg(UC_X86_REG_RIP)))
         if self.exit_code is None:
             self._violation("did not exit")
+        if self.console:
+            stdout = self.console[1].decode("utf-16-le").encode("utf-8")
+            stderr = self.console[2].decode("utf-16-le").encode("utf-8")
+            return self.exit_code, stdout, stderr, self.violations
         return self.exit_code, bytes(self.out), bytes(self.err), self.violations
 
 
