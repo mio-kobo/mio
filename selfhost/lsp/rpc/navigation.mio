@@ -1,7 +1,10 @@
 yobu "kiso/encoding/json";
+yobu "kiso/fs";
 yobu "kiso/string";
 yobu "kiso/convert";
 yobu "selfhost/lsp";
+yobu "selfhost/parser";
+yobu "selfhost/progress";
 
 waza lsp_symbol_kind(kind: int64) -> int64 {
     moshi(kind==13){kaesu 8;}moshi(kind==3){kaesu 14;}moshi(kind==4 || kind==5 || kind==12){kaesu 12;}
@@ -37,6 +40,231 @@ waza document_symbols(analysis: DocumentAnalysis) -> string {
     }
     string.write_string(output,"]");kaesu string.builder_string(output);
 }
+waza read_document_text(state: Session, uri: string) -> string? {
+    kaku doc = lsp.snapshot(state.documents, uri);
+    moshi (doc != mu) {
+        kaesu doc.text;
+    }
+    kaku parsed = lsp.path_from_uri(uri);
+    moshi (!parsed.valid) {
+        kaesu mu;
+    }
+    kaku source = fs.read_all(parsed.path);
+    moshi (source.error != mu) {
+        kaesu mu;
+    }
+    kaesu string.from_utf8(source.data);
+}
+waza ast_type_text(ast: parser.AstArena, node_id: int64) -> string {
+    moshi (node_id < 0 || node_id >= len(ast.nodes)) { kaesu ""; }
+    kaku node = ast.nodes[node_id];
+    kaku code = parser.node_kind_code(node.kind);
+    moshi (code == 39) {
+        kaku output = string.new_builder();
+        string.write_string(output, node.text);
+        moshi (len(node.children) > 0) {
+            string.write_string(output, "[");
+            kaku at = 0;
+            aida (at < len(node.children)) {
+                moshi (at > 0) { string.write_string(output, ", "); }
+                string.write_string(output, ast_type_text(ast, node.children[at]));
+                at = at + 1;
+            }
+            string.write_string(output, "]");
+        }
+        kaesu string.builder_string(output);
+    }
+    moshi (code == 40 && len(node.children) > 0) {
+        kaesu string.concat("[]", ast_type_text(ast, node.children[0]));
+    }
+    moshi (code == 41 && len(node.children) > 0) {
+        kaesu string.concat(ast_type_text(ast, node.children[0]), "?");
+    }
+    moshi (code == 42) {
+        kaku output = string.new_builder();
+        string.write_string(output, "(");
+        kaku param_count = node.integer;
+        kaku at = 0;
+        aida (at < param_count && at < len(node.children)) {
+            moshi (at > 0) { string.write_string(output, ", "); }
+            string.write_string(output, ast_type_text(ast, node.children[at]));
+            at = at + 1;
+        }
+        string.write_string(output, ")");
+        moshi (param_count >= 0 && param_count < len(node.children)) {
+            string.write_string(output, " -> ");
+            string.write_string(output, ast_type_text(ast, node.children[param_count]));
+        }
+        kaesu string.builder_string(output);
+    }
+    kaesu "";
+}
+waza ast_type_params_text(ast: parser.AstArena, node: parser.Node) -> string {
+    moshi (node.integer <= 0) { kaesu ""; }
+    kaku output = string.new_builder();
+    string.write_string(output, "<");
+    kaku at = 0;
+    aida (at < node.integer && at < len(node.children)) {
+        moshi (at > 0) { string.write_string(output, ", "); }
+        kaku param_id = node.children[at];
+        moshi (param_id >= 0 && param_id < len(ast.nodes)) {
+            kaku param = ast.nodes[param_id];
+            string.write_string(output, param.text);
+            moshi (param.extra != "") {
+                string.write_string(output, ": ");
+                string.write_string(output, param.extra);
+            }
+        }
+        at = at + 1;
+    }
+    string.write_string(output, ">");
+    kaesu string.builder_string(output);
+}
+waza ast_function_detail(ast: parser.AstArena, node: parser.Node) -> string {
+    kaku output = string.new_builder();
+    string.write_string(output, node.text);
+    string.write_string(output, ast_type_params_text(ast, node));
+    string.write_string(output, "(");
+    kaku first_param = node.integer;
+    kaku param_count = node.operator;
+    kaku at = 0;
+    aida (at < param_count && first_param + at < len(node.children)) {
+        moshi (at > 0) { string.write_string(output, ", "); }
+        kaku param_id = node.children[first_param + at];
+        moshi (param_id >= 0 && param_id < len(ast.nodes)) {
+            kaku param = ast.nodes[param_id];
+            string.write_string(output, param.text);
+            moshi (len(param.children) > 0) {
+                kaku type_text = ast_type_text(ast, param.children[0]);
+                moshi (type_text != "") {
+                    string.write_string(output, ": ");
+                    string.write_string(output, type_text);
+                }
+            }
+        }
+        at = at + 1;
+    }
+    string.write_string(output, ")");
+    kaku return_index = first_param + param_count;
+    moshi (len(node.children) > return_index + 1) {
+        kaku return_text = ast_type_text(ast, node.children[return_index]);
+        moshi (return_text != "") {
+            string.write_string(output, " -> ");
+            string.write_string(output, return_text);
+        }
+    }
+    kaesu string.builder_string(output);
+}
+waza ast_symbol_json(source: lsp.SemanticSource, node: parser.Node, lsp_kind: int64, detail: string, children_json: string) -> string {
+    kaku selection = lsp.semantic_selection(source, node.span, node.text, iie);
+    kaku output = string.new_builder();
+    string.write_string(output, "{\"name\":");
+    string.write_string(output, json.quote(node.text));
+    string.write_string(output, ",\"detail\":");
+    string.write_string(output, json.quote(detail));
+    string.write_string(output, ",\"kind\":");
+    string.write_string(output, convert.format_int(lsp_kind));
+    string.write_string(output, ",\"range\":");
+    string.write_string(output, range_json(source.buffer, node.span.start.offset, node.span.end.offset));
+    string.write_string(output, ",\"selectionRange\":");
+    string.write_string(output, range_json(source.buffer, selection.start.offset, selection.end.offset));
+    string.write_string(output, ",\"children\":");
+    string.write_string(output, children_json);
+    string.write_string(output, "}");
+    kaesu string.builder_string(output);
+}
+waza ast_struct_children_json(source: lsp.SemanticSource, ast: parser.AstArena, node: parser.Node) -> string {
+    kaku output = string.new_builder();
+    string.write_string(output, "[");
+    kaku first = hai;
+    kaku at = node.integer;
+    aida (at < len(node.children)) {
+        kaku child_id = node.children[at];
+        moshi (child_id >= 0 && child_id < len(ast.nodes)) {
+            kaku child = ast.nodes[child_id];
+            moshi (parser.node_kind_code(child.kind) == 45) {
+                kaku detail = "";
+                moshi (len(child.children) > 0) {
+                    detail = ast_type_text(ast, child.children[0]);
+                }
+                moshi (!first) { string.write_string(output, ","); }
+                string.write_string(output, ast_symbol_json(source, child, lsp_symbol_kind(13), detail, "[]"));
+                first = iie;
+            }
+        }
+        at = at + 1;
+    }
+    string.write_string(output, "]");
+    kaesu string.builder_string(output);
+}
+waza ast_enum_children_json(source: lsp.SemanticSource, ast: parser.AstArena, node: parser.Node) -> string {
+    kaku output = string.new_builder();
+    string.write_string(output, "[");
+    kaku first = hai;
+    kaku at = node.integer;
+    aida (at < len(node.children)) {
+        kaku child_id = node.children[at];
+        moshi (child_id >= 0 && child_id < len(ast.nodes)) {
+            kaku child = ast.nodes[child_id];
+            moshi (parser.node_kind_code(child.kind) == 35) {
+                moshi (!first) { string.write_string(output, ","); }
+                string.write_string(output, ast_symbol_json(source, child, lsp_symbol_kind(8), "", "[]"));
+                first = iie;
+            }
+        }
+        at = at + 1;
+    }
+    string.write_string(output, "]");
+    kaesu string.builder_string(output);
+}
+waza document_symbols_fast(state: Session, uri: string) -> string {
+    kaku text = read_document_text(state, uri);
+    moshi (text == mu) { kaesu "[]"; }
+    kaku parsed = parser.parse_with_progress(string.to_bytes(text), state.work);
+    moshi (progress.cancelled(state.work)) { kaesu "[]"; }
+    moshi (parsed.root < 0 || parsed.root >= len(parsed.ast.nodes)) { kaesu "[]"; }
+    kaku source = lsp.SemanticSource { path: "", buffer: lsp.text_buffer(text), tokens: parsed.tokens };
+    kaku root = parsed.ast.nodes[parsed.root];
+    kaku output = string.new_builder();
+    string.write_string(output, "[");
+    kaku first = hai;
+    kaku at = 0;
+    aida (at < len(root.children)) {
+        moshi (!progress.checkpoint(state.work)) { kaesu "[]"; }
+        kaku child_id = root.children[at];
+        moshi (child_id >= 0 && child_id < len(parsed.ast.nodes)) {
+            kaku node = parsed.ast.nodes[child_id];
+            kaku code = parser.node_kind_code(node.kind);
+            kaku encoded: string? = mu;
+            moshi (code == 32) {
+                encoded = ast_symbol_json(source, node, lsp_symbol_kind(4), ast_function_detail(parsed.ast, node), "[]");
+            }
+            moshi (code == 34) {
+                kaku detail = string.concat(node.text, ast_type_params_text(parsed.ast, node));
+                encoded = ast_symbol_json(source, node, lsp_symbol_kind(6), detail, ast_struct_children_json(source, parsed.ast, node));
+            }
+            moshi (code == 36) {
+                kaku detail = string.concat(node.text, ast_type_params_text(parsed.ast, node));
+                encoded = ast_symbol_json(source, node, lsp_symbol_kind(7), detail, ast_enum_children_json(source, parsed.ast, node));
+            }
+            moshi (code == 2) {
+                kaku detail = "";
+                moshi (node.integer == 1 && len(node.children) > 0) {
+                    detail = ast_type_text(parsed.ast, node.children[0]);
+                }
+                encoded = ast_symbol_json(source, node, lsp_symbol_kind(3), detail, "[]");
+            }
+            moshi (encoded != mu) {
+                moshi (!first) { string.write_string(output, ","); }
+                string.write_string(output, encoded);
+                first = iie;
+            }
+        }
+        at = at + 1;
+    }
+    string.write_string(output, "]");
+    kaesu string.builder_string(output);
+}
 waza navigation_method(method: string) -> bool {
     kaesu method == "textDocument/hover" || method == "textDocument/definition" ||
         method == "textDocument/references" || method == "textDocument/documentSymbol" ||
@@ -52,6 +280,7 @@ waza navigation_request(state: Session, document: json.Document, params: int64, 
     moshi(uri_node<0 || document.values[uri_node].kind!=3 || json.text(document,uri_node)==""){kaesu error_response(id,-32602,"missing textDocument.uri");}
     kaku uri=json.text(document,uri_node);
     moshi(method=="textDocument/formatting"){kaesu formatting_request(state,document,params,uri,id);}
+    moshi(method=="textDocument/documentSymbol"){kaesu response(id,document_symbols_fast(state,uri));}
     kaku renaming=method=="textDocument/prepareRename" || method=="textDocument/rename";
     kaku highlighting=method=="textDocument/documentHighlight";
     kaku position=lsp.Position {line:0,character:0};
