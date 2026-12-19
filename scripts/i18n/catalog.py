@@ -418,7 +418,7 @@ def render_mio(manifest, locales, catalogs):
     lines.append("}")
     lines.append("")
     lines.append("// Missing entries fall back to en-US and finally to the key itself.")
-    lines.append("koukai waza text(language: string, key: string) -> string {")
+    lines.append("waza text_default(language: string, key: string) -> string {")
     lines.append("    kaku value = localized(language, key);")
     lines.append('    moshi (value != "") { kaesu value; }')
     lines.append("    kaku fallback = table_lookup(%s(), key);" % mio_function(manifest["default"]))
