@@ -359,3 +359,35 @@ waza test_fast_native_hit_manifest_guards() -> unit {
     os.remove_dir(path.join(root, "builds"));
     os.remove_dir(root);
 }
+
+waza test_source_manifest_fifo() -> unit {
+    kaku mkfifo = "/usr/bin/mkfifo";
+    moshi (!fs.is_file(mkfifo)) { mkfifo = "/bin/mkfifo"; }
+    moshi (!fs.is_file(mkfifo)) { testing.skip("mkfifo unavailable"); kaesu; }
+    kaku scratch = path.join("/tmp", string.concat("mio-shio-fifo-", convert.format_int(os.pid())));
+    moshi (fs.create_dir(scratch).error != mu) { testing.fail("fifo scratch directory"); kaesu; }
+    kaku root = os.canonical_path(scratch);
+    moshi (root == mu) { testing.fail("canonical scratch directory"); kaesu; }
+    kaku bucket = cache_bucket(root, "fifo");
+    kaku stamp = snapshot([], "fifo");
+    kaku manifest = cache_child(bucket, ".shio_sources");
+    kaku file = path.join(root, "main.mio");
+    kaku sources = [SourceSummary { path: file, body: digest([]), iface: digest([]) }];
+    fs.write_all(file, []);
+    store_source_manifest(bucket, "fifo", stamp.key, [file], sources);
+    testing.expect(source_manifest_matches(bucket, "fifo", stamp.key), "regular source matches");
+    os.remove(file);
+    testing.expect(os.spawn(mkfifo, [mkfifo, file]) == 0, "create source FIFO");
+    testing.expect(!source_manifest_matches(bucket, "fifo", stamp.key), "reject source FIFO");
+    os.remove(file);
+    fs.write_all(file, []);
+    os.remove(manifest);
+    testing.expect(os.spawn(mkfifo, [mkfifo, manifest]) == 0, "create manifest FIFO");
+    testing.expect(!source_manifest_matches(bucket, "fifo", stamp.key), "reject manifest FIFO");
+    store_source_manifest(bucket, "fifo", stamp.key, [file], sources);
+    os.remove(manifest);
+    os.remove(file);
+    clean_cache(root);
+    os.remove_dir(path.join(root, "builds"));
+    os.remove_dir(root);
+}
