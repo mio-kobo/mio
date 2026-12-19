@@ -78,6 +78,24 @@ class WorkflowYamlTests(unittest.TestCase):
                 self.assertIn('qualify-' + target, release['summary']['needs'])
         self.assertIn('summary', release['required']['needs'])
 
+    def test_only_distribution_qualifiers_append_the_report_attempt(self):
+        native = load('native-platforms.yml')['jobs']
+        release = load('distribution-candidates.yml')['jobs']
+        suffix = "${{ inputs.report_with_attempt && format('-{0}', github.run_attempt) || '' }}"
+        for target in ('linux-arm64', 'darwin-amd64', 'windows-arm64'):
+            with self.subTest(target=target):
+                qualifier = release['qualify-' + target]
+                self.assertIs(qualifier['with'].get('report_with_attempt'), True)
+                self.assertNotIn('report_with_attempt', native[target]['with'])
+                workflow = load(Path(qualifier['uses']).name)
+                option = triggers(workflow)['workflow_call']['inputs']['report_with_attempt']
+                self.assertEqual(option['type'], 'boolean')
+                self.assertIs(option['default'], False)
+                names = [step['with']['name'] for job in workflow['jobs'].values()
+                         for step in job['steps'] if step.get('uses', '').startswith('actions/upload-artifact@')
+                         and step['with']['name'].startswith('native-report-')]
+                self.assertEqual(names, ['native-report-' + target + '-${{ github.run_id }}' + suffix])
+
     def test_every_workflow_is_valid_yaml_with_triggers_and_jobs(self):
         paths = sorted(WORKFLOWS.glob('*.yml'))
         self.assertTrue(paths)
