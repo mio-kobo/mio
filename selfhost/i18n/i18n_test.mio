@@ -43,19 +43,19 @@ waza test_supported_locales_and_direction() -> unit {
 }
 
 waza test_message_lookup_and_fallback() -> unit {
-    testing.expect(text("en-US", key_test_pass) == "PASS", "English message");
-    testing.expect(text("ja-JP", key_test_pass) == "成功", "Japanese message");
-    testing.expect(text("zh-CN", key_test_pass) == "通过", "Chinese message");
-    testing.expect(text("xx-YY", key_test_pass) == "PASS", "unknown locale falls back to en-US");
-    testing.expect(text("ja-JP", "missing.key") == "missing.key", "unknown key is preserved");
+    testing.expect(text_default("en-US", key_test_pass) == "PASS", "English message");
+    testing.expect(text_default("ja-JP", key_test_pass) == "成功", "Japanese message");
+    testing.expect(text_default("zh-CN", key_test_pass) == "通过", "Chinese message");
+    testing.expect(text_default("xx-YY", key_test_pass) == "PASS", "unknown locale falls back to en-US");
+    testing.expect(text_default("ja-JP", "missing.key") == "missing.key", "unknown key is preserved");
     kaku ansi = string.from_utf8([uint8(27)]);
-    moshi (ansi != mu) { testing.expect(!string.contains(text("ar-SA", key_help_tagline), ansi), "catalog text has no ANSI"); }
+    moshi (ansi != mu) { testing.expect(!string.contains(text_default("ar-SA", key_help_tagline), ansi), "catalog text has no ANSI"); }
 }
 
 waza test_placeholder_formatting() -> unit {
     testing.expect(format("en-US", key_test_summary, ["2", "1"]) == "Tests complete: 2 passed, 1 failed", "English placeholders");
-    testing.expect(format("ja-JP", key_test_summary, ["2", "1"]) == "テスト完了：2 件成功、1 件失敗", "Japanese placeholders");
-    testing.expect(format("zh-CN", key_err_unknown_command, ["build"]) == "未知命令：build", "argument appears in translated order");
+    testing.expect(format_with_mode("ja-JP", key_test_summary, ["2", "1"], iie) == "テスト完了：2 件成功、1 件失敗", "Japanese placeholders");
+    testing.expect(format_with_mode("zh-CN", key_err_unknown_command, ["build"], iie) == "未知命令：build", "argument appears in translated order");
     testing.expect(format("en-US", key_check_passed, [""]) == "check passed", "no-argument messages are unchanged");
 }
 
@@ -86,15 +86,44 @@ waza test_tsundere_mode_switching() -> unit {
     // 傲娇模式仅作用于 zh-CN 与 ja-JP，不影响 en-US 与其他语言。
     testing.expect(text_with_mode("zh-CN", key_test_pass, hai) == "勉强通过", "tsundere zh-CN override");
     testing.expect(text_with_mode("ja-JP", key_test_pass, hai) == "まあ、合格", "tsundere ja-JP override");
-    testing.expect(text_with_mode("en-US", key_test_pass, hai) == text("en-US", key_test_pass), "tsundere never alters en-US");
-    testing.expect(text_with_mode("fr-FR", key_test_pass, hai) == text("fr-FR", key_test_pass), "tsundere never alters fr-FR");
-    testing.expect(text_with_mode("zh-TW", key_test_pass, hai) == text("zh-TW", key_test_pass), "tsundere never alters zh-TW");
+    testing.expect(text_with_mode("en-US", key_test_pass, hai) == text_default("en-US", key_test_pass), "tsundere never alters en-US");
+    testing.expect(text_with_mode("fr-FR", key_test_pass, hai) == text_default("fr-FR", key_test_pass), "tsundere never alters fr-FR");
+    testing.expect(text_with_mode("zh-TW", key_test_pass, hai) == text_default("zh-TW", key_test_pass), "tsundere never alters zh-TW");
 
     // 未映射键回退原文，占位符格式保持一致。
-    testing.expect(text_with_mode("zh-CN", key_cmd_build, hai) == text("zh-CN", key_cmd_build), "unmapped zh-CN key falls back");
-    testing.expect(text_with_mode("ja-JP", key_cmd_build, hai) == text("ja-JP", key_cmd_build), "unmapped ja-JP key falls back");
+    testing.expect(text_with_mode("zh-CN", key_cmd_build, hai) == text_default("zh-CN", key_cmd_build), "unmapped zh-CN key falls back");
+    testing.expect(text_with_mode("ja-JP", key_cmd_build, hai) == text_default("ja-JP", key_cmd_build), "unmapped ja-JP key falls back");
     testing.expect(format_with_mode("zh-CN", key_test_summary, ["3", "0"], iie) == "测试完成：3 个通过，0 个失败", "default zh-CN summary");
     testing.expect(format_with_mode("zh-CN", key_test_summary, ["3", "0"], hai) == "测试完成了：3 个通过，0 个失败，别得意忘形！", "tsundere zh-CN summary");
     testing.expect(format_with_mode("ja-JP", key_test_summary, ["3", "0"], hai) == "テスト完了よ：3 件成功、0 件失敗。調子に乗らないでよね！", "tsundere ja-JP summary");
     testing.expect(format_with_mode("en-US", key_test_summary, ["3", "0"], hai) == "Tests complete: 3 passed, 0 failed", "en-US summary unaffected");
+}
+
+waza test_text_uses_tsundere_environment() -> unit {
+    kaku keys = [key_help_tagline, key_help_more, key_test_pass, key_test_fail, key_err_analysis];
+    kaku zh_cn = [
+        "才、才不是专门为你准备的 Mio 语言 Native AOT 编译器与工具链呢！",
+        "想要详情的话，自己运行 'mio help <命令>' 不就好了嘛。",
+        "勉强通过",
+        "笨蛋，失败了",
+        "源码分析失败了，快点修好啦！"
+    ];
+    kaku ja_jp = [
+        "べ、別にあなたのために用意した Mio 言語の Native AOT コンパイラとツールチェーンじゃないんだからね！",
+        "詳細が知りたければ、自分で 'mio help <コマンド>' を実行すればいいじゃない。",
+        "まあ、合格",
+        "バカ、失敗よ",
+        "ソースの解析に失敗したわよ、さっさと直しなさいよね！"
+    ];
+    kaku enabled = tsundere_enabled();
+    kaku at = 0;
+    aida (at < len(keys)) {
+        kaku key = keys[at];
+        testing.expect(text_with_mode("zh-CN", key, hai) == zh_cn[at], string.concat("zh-CN tsundere: ", key));
+        testing.expect(text_with_mode("ja-JP", key, hai) == ja_jp[at], string.concat("ja-JP tsundere: ", key));
+        testing.expect(text("zh-CN", key) == text_with_mode("zh-CN", key, enabled), string.concat("zh-CN text mode: ", key));
+        testing.expect(text("ja-JP", key) == text_with_mode("ja-JP", key, enabled), string.concat("ja-JP text mode: ", key));
+        testing.expect(text("en-US", key) == text_default("en-US", key), string.concat("en-US text unchanged: ", key));
+        at = at + 1;
+    }
 }
