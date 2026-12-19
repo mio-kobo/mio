@@ -1,7 +1,6 @@
 # 安装 Mio 2.2
 
-包管理器发布目前尚未启用。下列命令须等待维护者发布已验证的正式版本，
-并审核分发仓库的 PR 后使用。`2.1.1-pr.<sha>` 仅为候选构建。
+请从 [GitHub Releases](https://github.com/mio-kobo/mio/releases) 获取已验证的正式版本，或在对应分发仓库更新后通过下列受支持的包管理器安装。
 
 Full 是内嵌完整 Bunko 标准库的单个自包含原生编译器，提供集成 CLI 工具，可离线开发。
 Core 是不内嵌 Bunko 的精简编译器，`kiso/` 导入需要外部 Bunko。
@@ -18,25 +17,6 @@ brew uninstall mio
 ```
 
 两种包都提供 `mio`，因此互相冲突。切换前请卸载原包。
-
-## Windows AMD64：WinGet
-
-```powershell
-winget install --id MioKobo.Mio --exact
-mio version
-winget upgrade --id MioKobo.Mio --exact
-winget uninstall --id MioKobo.Mio --exact
-# Core：
-winget install --id MioKobo.Mio.Core --exact
-mio-core version
-```
-
-Full 使用 `mio` 命令，Core 使用 `mio-core`，安装目录相互独立。
-升级和卸载 Core 时请使用 `MioKobo.Mio.Core`。
-自包含 Inno 安装程序将真实 bin 目录加入用户 PATH。Full 内嵌 Bunko，无需外部目录；
-Core 需要外部 Bunko。Windows Runner 验证安装后的文件清单及命令行为；
-卸载时移除自身的 PATH 项。
-首次向微软社区仓库提交清单仍需人工审核。
 
 ## Windows AMD64：Chocolatey
 
@@ -55,8 +35,7 @@ mio-core version
 
 Full 与 Core 使用不同命令，可以共存。经校验的官方 ZIP 安装到 Chocolatey 管理的
 `lib` 目录，`bin` 中的进程 Shim 启动真实编译器。Full 内嵌 Bunko，不依赖相邻目录。
-安装 Chocolatey 后重新打开终端以刷新 PATH。同一版本类型不要同时通过 WinGet 和
-Chocolatey 安装，以免 PATH 选择错误版本。Full 安装后可离线开发，Core 需要外部 Bunko。
+安装 Chocolatey 后重新打开终端以刷新 PATH。Full 安装后可离线开发，Core 需要外部 Bunko。
 项目和配置应保存在包目录之外；升级会替换、卸载会删除包目录。
 
 ## Linux AMD64：APT

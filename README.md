@@ -22,7 +22,7 @@
 
 **Mio** is a statically typed language with romanized Japanese keywords. It focuses on explicit numeric semantics, a small core, and the **Bunko** standard library—imported only as needed.
 
-> **`v2.2.0` (in development):** Succeeding `v2.1.*`, Mio 2.2 expands native AOT compilation to six platforms and adds native concurrency and event-loop primitives.
+> **`v2.2.0`:** Succeeding `v2.1.*`, Mio 2.2 expands native AOT compilation to six platforms and adds native concurrency, event-loop primitives, the Shio incremental build scheduler, the runtime Flight Recorder, shared libraries (`.dylib`/`.so`), and C FFI. See [v2.2.0 release notes](docs/releases/v2.2.0.md).
 
 ```mio
 yobu "kiso/math";

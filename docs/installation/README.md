@@ -1,13 +1,14 @@
 # Installing Mio 2.2
 
-Package manager publication is **not enabled yet**. The commands below apply only
-after maintainers publish a verified stable Release and approve the distribution
-repository PRs. `2.1.1-pr.<sha>` archives are test candidates, not stable packages.
+Install Mio from verified stable releases published on
+[GitHub Releases](https://github.com/mio-kobo/mio/releases) or through the
+supported package managers below after their distribution repositories are updated
+for a release.
 
 | Package | Contents |
 | --- | --- |
-| Full (`mio`, `MioKobo.Mio`) | One self-contained native compiler with the complete Bunko standard library embedded and integrated CLI tools |
-| Core (`mio-core`, `MioKobo.Mio.Core`) | A smaller native compiler without embedded Bunko; it needs an external Bunko tree for `kiso/` imports |
+| Full (`mio`) | One self-contained native compiler with the complete Bunko standard library embedded and integrated CLI tools |
+| Core (`mio-core`) | A smaller native compiler without embedded Bunko; it needs an external Bunko tree for `kiso/` imports |
 
 Neither installation needs a runtime download. Full supports offline development.
 Core builds programs without standard library imports. No standalone development
@@ -28,27 +29,6 @@ Homebrew installs the complete tree under `libexec` and links its executable int
 PATH. Full is self-contained; Core resolves an explicitly configured external
 Bunko tree.
 
-## Windows AMD64 / WinGet
-
-```powershell
-winget install --id MioKobo.Mio --exact
-mio version
-winget upgrade --id MioKobo.Mio --exact
-winget uninstall --id MioKobo.Mio --exact
-# Core instead:
-winget install --id MioKobo.Mio.Core --exact
-mio-core version
-```
-
-Self-contained Inno installers add the real `bin` directory to the user PATH.
-Full provides `mio` with embedded Bunko; Core provides `mio-core` and needs an
-external tree. Upgrades remove any legacy `bunko/` and `examples/` directories
-left by pre-2.1.1 Full packages. Separate install directories allow both packages
-to coexist without overwriting files. Use the same package ID for upgrades/removal.
-The Windows runner verifies the complete installed payload before manifests
-are submitted. These manifests are prepared for human review; automation does not
-submit to `microsoft/winget-pkgs`.
-
 ## Windows AMD64 / Chocolatey
 
 After the first community submission is approved, install Chocolatey from its
@@ -68,8 +48,7 @@ mio-core version
 Full and Core can coexist with distinct commands. Verified official ZIPs are
 installed under Chocolatey's managed `lib` directory; process shims in its `bin`
 launch the real compiler. Full embeds Bunko, so no adjacent tree is required. Reopen the terminal after
-installing Chocolatey to refresh PATH. Do not install the same flavor through
-WinGet and Chocolatey together, since PATH would select only one version.
+installing Chocolatey to refresh PATH.
 Full works offline after installation; Core has no bundled standard library.
 Keep projects and configuration outside Chocolatey's package directory, which
 upgrades replace and uninstall removes.
