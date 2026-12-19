@@ -9,6 +9,7 @@ yobu "kiso/convert";
 yobu "kiso/fs";
 yobu "kiso/io";
 yobu "kiso/math";
+yobu "kiso/testing";
 yobu "kiso/string";
 yobu "selfhost/frontend";
 yobu "selfhost/diagnostic";
@@ -28,7 +29,7 @@ kaku cli_theme = theme.Theme {enabled: iie, depth: theme.depth_ansi, palette: th
 koukai kata Globals { rest: []string; language: string; theme: string; color: string; error: string; detail: string; }
 
 waza fail(message: string, status: int64) -> unit {
-    fs.write_all("/dev/stderr", string.to_bytes(string.concat(message, "\n"))); os.exit(status);
+    report_diagnostic(message); os.exit(status);
 }
 waza error_message(code: string, key: string, detail: string) -> string {
     kaku text = i18n.format(cli_language, key, [detail]);
@@ -206,18 +207,24 @@ waza show_help(language: string, name: string) -> unit {
     write_help(text);
 }
 
+// testing.fail 调用 runtime.report 向继承的 fd 2 写入并补换行，退出码由 CLI 决定。
+waza report_diagnostic(message: string) -> unit {
+    moshi (string.has_suffix(message, "\n")) { message = slice(string.to_bytes(message), 0, string.byte_len(message) - 1); }
+    testing.fail(message);
+}
+
 waza analysis_failed(analyzed: frontend.AnalysisResult, entry: string, opts: diagnostic.Options, cause: string) -> bool {
     moshi(len(analyzed.diagnostics)>0){
         kaku problem=analyzed.diagnostics[0];kaku source: []uint8=[];kaku at=0;
         aida(at<len(analyzed.sources)){moshi(analyzed.sources[at].path==problem.path){source=analyzed.sources[at].bytes;nukeru;}at=at+1;}
-        fs.write_all("/dev/stderr",string.to_bytes(diagnostic.render(problem,source,opts,cause)));kaesu hai;
+        report_diagnostic(diagnostic.render(problem,source,opts,cause));kaesu hai;
     }
-    moshi(analyzed.error!=""){fs.write_all("/dev/stderr",string.to_bytes(diagnostic.failure(analyzed.error,entry,opts)));kaesu hai;}
+    moshi(analyzed.error!=""){report_diagnostic(diagnostic.failure(analyzed.error,entry,opts));kaesu hai;}
     kaesu iie;
 }
 waza source_failure(entry: string, bunko: string, opts: diagnostic.Options, detail: string, cause: string) -> unit {
     kaku analyzed=frontend.analyze_source(".",entry,bunko,[],iie);
-    moshi(!analysis_failed(analyzed,entry,opts,cause)){fs.write_all("/dev/stderr",string.to_bytes(diagnostic.failure_with_cause(detail,cause,entry,opts)));}
+    moshi(!analysis_failed(analyzed,entry,opts,cause)){report_diagnostic(diagnostic.failure_with_cause(detail,cause,entry,opts));}
     os.exit(1);
 }
 
@@ -589,7 +596,7 @@ waza run() -> unit {
     }
     }
     }
-    moshi (compiled.error != "") {moshi(command=="build" || command=="run"){source_failure(entry,bunko,opts,compiled.error,i18n.text(language, i18n.key_err_analysis));}sore{fs.write_all("/dev/stderr",string.to_bytes(diagnostic.failure_with_cause(compiled.error,i18n.text(language, i18n.key_err_analysis),entry,opts)));os.exit(1);}kaesu;}
+    moshi (compiled.error != "") {moshi(command=="build" || command=="run"){source_failure(entry,bunko,opts,compiled.error,i18n.text(language, i18n.key_err_analysis));}sore{report_diagnostic(diagnostic.failure_with_cause(compiled.error,i18n.text(language, i18n.key_err_analysis),entry,opts));os.exit(1);}kaesu;}
     kaku temporary = "";
     moshi (command == "run" || command == "exec") {
         temporary = string.concat(pipeline.temporary_root(), string.concat("/mio-run-", convert.format_int(os.pid())));
@@ -617,7 +624,7 @@ waza run() -> unit {
         moshi (record_path != "") { report_recording_path(language, record_path); }
         kaku status = os.spawn(output, launch);
         kaku removed = os.remove(output); kaku directory_removed = os.remove_dir(temporary);
-        moshi (removed != 0 || directory_removed != 0) { fs.write_all("/dev/stderr", string.to_bytes(string.concat(error_message("E_IO", i18n.key_err_cleanup, ""), "\n"))); }
+        moshi (removed != 0 || directory_removed != 0) { report_diagnostic(error_message("E_IO", i18n.key_err_cleanup, "")); }
         moshi (status < 0) { fail(error_message("E_RUN", i18n.key_err_spawn, ""), 1); kaesu; }
         os.exit(status);
     }

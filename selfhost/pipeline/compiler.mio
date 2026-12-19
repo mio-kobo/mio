@@ -354,10 +354,11 @@ waza build_shio_with_identity(root: string, entry: string, bunko: string, target
     kaku quota = shio.compute_stage_quotas(jobs, windows);
     kaku build = frontend.ShioBuild {
         workers: shio.workers_for_stage(quota, shio.STAGE_FRONTEND), temporary_root: temporary_root(),
-        cache_path: directory, context: context, stamp: [], source_paths: [], summaries: []
+        cache_path: directory, context: context, stamp: [], source_paths: [],
+        manifest_allowed: [directory != "" && !frontend.source_is_alias(root, entry, bunko)], summaries: []
     };
     // 热命中快路径：先核对 .shio_sources 与原文件摘要，命中则跳过全量解析与 Mochi 解码。
-    moshi (directory != "") {
+    moshi (build.manifest_allowed[0]) {
         kaku fast_hit = shio.fast_native_hit(directory, context);
         moshi (len(fast_hit) != 0) {
             moshi (verbose) { chant("SHIO_CACHE_HIT"); }
@@ -371,7 +372,7 @@ waza build_shio_with_identity(root: string, entry: string, bunko: string, target
     moshi (len(build.stamp) > 0) {
         kaku previous = shio.artifact_hit(directory, "native", build.stamp[0]);
         moshi (len(previous) != 0) {
-            moshi (!shio.source_manifest_matches(directory, context, build.stamp[0].key)) {
+            moshi (build.manifest_allowed[0] && !shio.source_manifest_matches(directory, context, build.stamp[0].key)) {
                 shio.store_source_manifest(directory, context, build.stamp[0].key, build.source_paths, build.summaries);
             }
             moshi (verbose) { chant("SHIO_CACHE_HIT"); }
@@ -386,7 +387,9 @@ waza build_shio_with_identity(root: string, entry: string, bunko: string, target
     kaku result = emit_shio_native(checked.bytes, file, target, gc_stress);
     moshi (reusable && result.error == "") {
         shio.store_artifact(directory, "native", build.stamp[0], result.bytes);
-        shio.store_source_manifest(directory, context, build.stamp[0].key, build.source_paths, build.summaries);
+        moshi (build.manifest_allowed[0]) {
+            shio.store_source_manifest(directory, context, build.stamp[0].key, build.source_paths, build.summaries);
+        }
     }
     kaesu result;
 }
