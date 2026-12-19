@@ -1,66 +1,344 @@
+yobu "kiso/array";
+yobu "kiso/convert";
+yobu "kiso/encoding/json";
+yobu "kiso/fs";
+yobu "kiso/string";
+yobu "kiso/utf8";
+yobu "mio/os/runtime";
+
 // An explicit work context belongs to one compiler invocation or LSP session.
-// Disabled contexts perform no I/O and hold no service callback captures.
-koukai kata Callback { run: () -> bool; }
+// Disabled contexts perform no I/O. The service plane is dispatched statically:
+// the checkpoint path stores protocol data instead of function values, so every
+// call target is known at compile time and the thread publication check (E0705)
+// can prove the whole parse pipeline worker-safe.
+//
+// control: [0]=service kind (0 none, 1 stdio service), [1]=cancelled, [2]=checkpoint ticks
+// status:  [0]=pending queue scan cursor, [1]=tracked cancellation seen,
+//          [2]=content change seen, [3]=request kind (0 plain, 1 semantic, 2 versioned,
+//          3 diagnostics), [4]=lifetime pump count
+// text:    [0]=tracked request id, [1]=transport error
+// frames:  complete JSON-RPC frames in arrival order (the rpc dispatch queue)
+// ready:   service frames collected for the session owner to dispatch next
 koukai kata Context {
-    callbacks: []Callback;
     control: []int64;
+    status: []int64;
+    text: []string;
+    sources: []fs.File;
+    inbox: []uint8;
+    cursor: []int64;
+    ended: []bool;
+    chunk: []uint8;
+    frames: [][]uint8;
+    ready: [][]uint8;
 }
+
+// A framed JSON-RPC message. Mirrors the session transport frame result so the
+// service plane reports identical diagnostics.
+koukai kata Tick {
+    bytes: []uint8;
+    eof: bool;
+    error: string;
+}
+
+waza space(value: int64) -> bool {
+    kaesu (value >= 9 && value <= 13) || value == 32 || value == 133 || value == 160 || value == 5760 || (value >= 8192 && value <= 8202) || value == 8232 || value == 8233 || value == 8239 || value == 8287 || value == 12288;
+}
+waza ascii_text(bytes: []uint8, first: int64, end: int64, lower: bool) -> string {
+    kaku low = first;
+    kaku high = end;
+    aida (low < high) {
+        kaku decoded = utf8.decode_one(bytes, low);
+        moshi (!decoded.valid || low + decoded.width > high) { nukeru; }
+        moshi (!space(int64(decoded.value))) { nukeru; }
+        low = low + decoded.width;
+    }
+    aida (high > low) {
+        kaku start = high - 1;
+        aida (start > low && bytes[start] >= uint8(128) && bytes[start] < uint8(192)) { start = start - 1; }
+        kaku decoded = utf8.decode_one(bytes, start);
+        moshi (!decoded.valid || start + decoded.width != high) { nukeru; }
+        moshi (!space(int64(decoded.value))) { nukeru; }
+        high = start;
+    }
+    kaku data: []uint8 = [];
+    aida (low < high) {
+        kaku byte = bytes[low];
+        moshi (lower && byte >= uint8(65) && byte <= uint8(90)) { byte = byte + uint8(32); }
+        array.push(data, byte);
+        low = low + 1;
+    }
+    kaku text = string.from_utf8(data);
+    moshi (text == mu) { kaesu ""; }
+    kaesu text;
+}
+
 koukai waza context() -> Context {
     kaesu Context {
-        callbacks: [Callback {
-                run: waza () -> bool {
-                    kaesu hai;
-                }
-            }
-        ], control: [0, 0, 0] };
+        control: [0, 0, 0],
+        status: [0, 0, 0, 0, 0],
+        text: ["", ""],
+        sources: [],
+        inbox: [],
+        cursor: [0],
+        ended: [iie],
+        chunk: [],
+        frames: [],
+        ready: []
+    };
 }
-koukai waza install(work: Context, next: () -> bool) -> unit {
-    work.callbacks[0] = Callback {
-        run: next };
+
+// attach replaces the previous function-value install hook: the stdio session
+// contributes its input handle and the context switches to the static service.
+koukai waza attach(work: Context, input: fs.File) -> unit {
     work.control[0] = 1;
     work.control[1] = 0;
     work.control[2] = 0;
+    work.status[0] = 0;
+    work.status[1] = 0;
+    work.status[2] = 0;
+    work.status[3] = 0;
+    work.text[0] = "";
+    work.text[1] = "";
+    array.truncate(work.sources, 0);
+    array.push(work.sources, input);
+    array.truncate(work.inbox, 0);
+    work.cursor[0] = 0;
+    work.ended[0] = iie;
+    moshi (len(work.chunk) == 0) { aida (len(work.chunk) < 4096) { array.push(work.chunk, uint8(0)); } }
+    array.truncate(work.frames, 0);
+    array.truncate(work.ready, 0);
 }
+
+// track names the request a semantic or versioned call is serving. The caller
+// passes whether the session already recorded a cancellation for this id, so a
+// previously dispatched $/cancelRequest still stops the new invocation.
+koukai waza track(work: Context, id: string, request_kind: int64, already_cancelled: bool) -> unit {
+    work.text[0] = id;
+    work.status[3] = request_kind;
+    work.status[2] = 0;
+    moshi (already_cancelled) { work.status[1] = 1; } sore { work.status[1] = 0; }
+}
+
 koukai waza begin(work: Context) -> unit {
     work.control[1] = 0;
     work.control[2] = 0;
 }
+
 koukai waza clear(work: Context) -> unit {
     work.control[0] = 0;
     work.control[1] = 0;
     work.control[2] = 0;
-    work.callbacks[0] = Callback {
-        run: waza () -> bool {
-            kaesu hai;
-        }
-    };
+    work.status[0] = 0;
+    work.status[1] = 0;
+    work.status[2] = 0;
+    work.status[3] = 0;
+    work.text[0] = "";
+    work.text[1] = "";
+    array.truncate(work.sources, 0);
+    array.truncate(work.ready, 0);
 }
+
+// stop requests cooperative cancellation without any callback machinery.
+koukai waza stop(work: Context) -> unit { work.control[1] = 1; }
+
 koukai waza cancelled(work: Context) -> bool { kaesu work.control[1] != 0; }
+
+// pumps counts checkpoint service ticks over the lifetime of the context.
+koukai waza pumps(work: Context) -> int64 { kaesu work.status[4]; }
+
+// feed appends raw stdin bytes to the framing buffer; false rejects the input.
+waza feed(work: Context, bytes: []uint8, offset: int64, length: int64) -> bool {
+    moshi (work.ended[0] || offset < 0 || length < 0 || offset > len(bytes) || length > len(bytes) - offset) { kaesu iie; }
+    moshi (work.cursor[0] > 0) {
+        kaku remaining = len(work.inbox) - work.cursor[0];
+        kaku at = 0;
+        aida (at < remaining) {
+            work.inbox[at] = work.inbox[work.cursor[0] + at];
+            at = at + 1;
+        }
+        array.truncate(work.inbox, remaining);
+        work.cursor[0] = 0;
+    }
+    kaku at = 0;
+    aida (at < length) {
+        array.push(work.inbox, bytes[offset + at]);
+        at = at + 1;
+    }
+    kaesu hai;
+}
+
+waza incomplete(work: Context, header: bool) -> Tick {
+    kaku error = "lsp: incomplete message or input error";
+    moshi (header) { error = "lsp: incomplete header or input error"; }
+    kaesu Tick { bytes: [], eof: iie, error: error };
+}
+
+// next_frame is the buffered framing state machine of the LSP wire format.
+waza next_frame(work: Context) -> Tick? {
+    kaku first = work.cursor[0];
+    kaku at = first;
+    kaku length = -1;
+    kaku body = -1;
+    moshi (first >= len(work.inbox)) {
+        moshi (work.ended[0]) { kaesu Tick { bytes: [], eof: hai, error: "" }; }
+        kaesu mu;
+    }
+    aida (at < len(work.inbox)) {
+        kaku line = at;
+        aida (at < len(work.inbox) && work.inbox[at] != uint8(10)) { at = at + 1; }
+        moshi (at - first > 65536) { kaesu Tick { bytes: [], eof: iie, error: "lsp: malformed header: section too large" }; }
+        moshi (at >= len(work.inbox)) { kaesu incomplete(work, hai); }
+        kaku next = at + 1;
+        kaku end = at;
+        moshi (next - first > 65536) { kaesu Tick { bytes: [], eof: iie, error: "lsp: malformed header: section too large" }; }
+        aida (end > line && work.inbox[end - 1] == uint8(13)) { end = end - 1; }
+        moshi (end == line) { body = next; nukeru; }
+        kaku colon = line;
+        aida (colon < end && work.inbox[colon] != uint8(58)) { colon = colon + 1; }
+        moshi (colon == end) { kaesu Tick { bytes: [], eof: iie, error: "lsp: malformed header" }; }
+        moshi (ascii_text(work.inbox, line, colon, hai) == "content-length") {
+            kaku value = convert.parse_int(ascii_text(work.inbox, colon + 1, end, iie));
+            moshi (value == mu) { kaesu Tick { bytes: [], eof: iie, error: "lsp: malformed Content-Length" }; }
+            moshi (value < 0) { kaesu Tick { bytes: [], eof: iie, error: "lsp: malformed Content-Length" }; }
+            length = value;
+        }
+        at = next;
+    }
+    moshi (body < 0) { kaesu incomplete(work, hai); }
+    moshi (length < 0) { kaesu Tick { bytes: [], eof: iie, error: "lsp: missing Content-Length header" }; }
+    moshi (length > 67108864) { kaesu Tick { bytes: [], eof: iie, error: "lsp: message exceeds size limit" }; }
+    moshi (length > len(work.inbox) - body) { kaesu incomplete(work, iie); }
+    kaku bytes = array.with_capacity[uint8](length);
+    at = 0;
+    aida (at < length) {
+        array.push(bytes, work.inbox[body + at]);
+        at = at + 1;
+    }
+    work.cursor[0] = body + length;
+    kaesu Tick { bytes: bytes, eof: iie, error: "" };
+}
+
+// classify inspects one notification frame. It returns 1 for a cancellation,
+// 2 for a document sync change and 0 otherwise, raising the tracked
+// cancellation bit when a cancellation names the request being served.
+waza classify(work: Context, frame: []uint8) -> int64 {
+    kaku document = json.parse(frame);
+    kaku root = document.root;
+    moshi (document.error != "" || root < 0) { kaesu 0; }
+    kaku id = json.member(document, root, "id");
+    moshi (id >= 0 && document.values[id].kind != 0) { kaesu 0; }
+    kaku method = json.text(document, json.member(document, root, "method"));
+    moshi (method == "$/cancelRequest") {
+        kaku params = json.member(document, root, "params");
+        moshi (params >= 0) {
+            kaku target = json.render(document, json.member(document, params, "id"));
+            moshi (target != "" && target == work.text[0]) { work.status[1] = 1; }
+        }
+        kaesu 1;
+    }
+    moshi (method == "textDocument/didOpen" || method == "textDocument/didChange" ||
+        method == "textDocument/didSave" || method == "textDocument/didClose" ||
+        method == "workspace/didChangeWatchedFiles" || method == "workspace/didChangeConfiguration") { kaesu 2; }
+    kaesu 0;
+}
+
+// collect moves framed messages into the ordered queue. Cancellations always
+// bypass the queue; document sync notifications bypass it only while nothing
+// is waiting, matching the session dispatch rules. Without the service flag
+// every frame stays in the ordered queue.
+waza collect(work: Context, service: bool) -> unit {
+    aida (work.text[1] == "") {
+        kaku frame = next_frame(work);
+        moshi (frame == mu) { kaesu; }
+        moshi (frame.error != "") { work.text[1] = frame.error; kaesu; }
+        moshi (frame.eof) { work.ended[0] = hai; kaesu; }
+        moshi (service) {
+            kaku kind = classify(work, frame.bytes);
+            moshi (kind == 1) { array.push(work.ready, frame.bytes); tsuzuku; }
+            moshi (kind == 2 && len(work.frames) == 0) {
+                work.status[2] = 1;
+                array.push(work.ready, frame.bytes);
+                tsuzuku;
+            }
+        }
+        array.push(work.frames, frame.bytes);
+    }
+}
+
+waza scan_pending(work: Context) -> unit {
+    // Compiler checkpoints never reparse an unchanged backlog: the scan cursor
+    // walks the ordered queue once, the same window rule the session applies.
+    kaku at = work.status[0];
+    aida (at < len(work.frames)) {
+        classify(work, work.frames[at]);
+        work.status[0] = at + 1;
+        at = at + 1;
+    }
+}
+
+// read_some performs one non-blocking stdin read and frames the result.
+waza read_some(work: Context, service: bool) -> unit {
+    moshi (len(work.sources) == 0) { work.text[1] = "lsp: stdin read failed"; kaesu; }
+    kaku received = fs.read(work.sources[0], work.chunk, 0, len(work.chunk));
+    moshi (received.error != mu || received.count < 0 || received.count > len(work.chunk)) { work.text[1] = "lsp: stdin read failed"; kaesu; }
+    moshi (!feed(work, work.chunk, 0, received.count)) { work.text[1] = "lsp: invalid input buffer"; kaesu; }
+    moshi (received.eof) { work.ended[0] = hai; }
+    moshi (received.count == 0 && !received.eof) { work.text[1] = "lsp: stdin made no progress"; kaesu; }
+    collect(work, service);
+}
+
+// service_tick bounds each checkpoint's I/O work so a continuously writing
+// client cannot starve compiler work. Partial frames remain buffered.
+koukai waza service_tick(work: Context) -> bool {
+    moshi (work.control[0] == 0) { kaesu hai; }
+    scan_pending(work);
+    kaku at = 0;
+    aida (at < 32 && !work.ended[0] && work.text[1] == "") {
+        kaku ready = runtime.stdin_ready();
+        moshi (ready == 0) { nukeru; }
+        moshi (ready < 0) { moshi (ready == -4) { at = at + 1; tsuzuku; } work.text[1] = "lsp: stdin poll failed"; nukeru; }
+        read_some(work, hai);
+        at = at + 1;
+    }
+    moshi (work.text[1] != "") { kaesu iie; }
+    moshi (work.status[1] != 0 && work.status[3] == 1) { kaesu iie; }
+    moshi (work.status[2] != 0 && (work.status[3] == 2 || work.status[3] == 3)) { kaesu iie; }
+    kaesu hai;
+}
+
+koukai waza wait(work: Context, timeout_ms: int64) -> int64 {
+    kaku ready = runtime.stdin_wait(timeout_ms);
+    moshi (ready > 0) { read_some(work, iie); }
+    kaesu ready;
+}
+
+// take_frame dequeues the oldest ordered frame and keeps the scan cursor in
+// step; the caller adjusts its dispatch cursor the same way.
+koukai waza take_frame(work: Context) -> []uint8 {
+    kaku result = work.frames[0];
+    kaku at = 0;
+    aida (at + 1 < len(work.frames)) { work.frames[at] = work.frames[at + 1]; at = at + 1; }
+    array.truncate(work.frames, len(work.frames) - 1);
+    moshi (work.status[0] > 0) { work.status[0] = work.status[0] - 1; }
+    kaesu result;
+}
+
 koukai waza pump(work: Context) -> bool {
-    moshi (work.control[1] != 0) {
-        kaesu iie;
-    }
-    moshi (work.control[0] == 0) {
-        kaesu hai;
-    }
-    kaku keep_going = work.callbacks[0].run();
+    work.status[4] = work.status[4] + 1;
+    moshi (work.control[1] != 0) { kaesu iie; }
+    moshi (work.control[0] == 0) { kaesu hai; }
+    kaku keep_going = service_tick(work);
     moshi (!keep_going) {
         work.control[1] = 1;
         kaesu iie;
     }
     kaesu hai;
 }
+
 koukai waza checkpoint(work: Context) -> bool {
-    moshi (work.control[1] != 0) {
-        kaesu iie;
-    }
-    moshi (work.control[0] == 0) {
-        kaesu hai;
-    }
+    moshi (work.control[1] != 0) { kaesu iie; }
     work.control[2] = work.control[2] + 1;
-    moshi (work.control[2]<256) {
-        kaesu hai;
-    }
+    moshi (work.control[2] < 256) { kaesu hai; }
     work.control[2] = 0;
     kaesu pump(work);
 }

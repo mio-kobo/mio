@@ -265,7 +265,7 @@ waza test_cleanup_preserves_foreign_buckets_and_files() -> unit {
     os.remove_dir(path.join(root, "builds")); os.remove(user_file); os.remove_dir(root);
 }
 
-koukai waza test_worker_dir_uniqueness_and_error_exit() -> unit {
+koukai waza test_worker_dir_uniqueness_and_threaded_parse() -> unit {
     kaku root = "/tmp/mio-shio-worker-test";
     fs.create_dir(root);
     kaku first = create_unique_worker_dir(root);
@@ -277,8 +277,22 @@ koukai waza test_worker_dir_uniqueness_and_error_exit() -> unit {
     os.remove_dir(first);
     os.remove_dir(second);
     os.remove_dir(root);
-    testing.expect(parse_worker(["mio", "__shio-parse-worker", "/nonexistent", "0", "1", "1"]) == 2,
-        "missing input file exits with non-zero code");
+    kaku sources: [][]uint8 = [
+        string.to_bytes("waza left() -> int64 {kaesu 1;}"),
+        string.to_bytes("waza right() -> int64 {kaesu 2;}")
+    ];
+    kaku held = parse_in_workers(sources, 2, "/tmp", hai);
+    testing.expect(len(held) == 2 && held[0] == mu && held[1] == mu, "windows plans keep inline parsing");
+    kaku parsed = parse_in_workers(sources, 2, "/tmp", iie);
+    testing.expect(len(parsed) == 2 && parsed[0] != mu && parsed[1] != mu, "worker lanes decode every slot");
+    kaku at = 0;
+    aida (at < len(parsed)) {
+        kaku slot = parsed[at];
+        moshi (slot != mu) {
+            testing.expect(len(slot.errors) == 0 && slot.root >= 0, "worker lanes round-trip the AST wire");
+        }
+        at = at + 1;
+    }
 }
 
 waza reject_manifest(bucket: string, key: string, dirs: string, files: string, reason: string) -> unit {

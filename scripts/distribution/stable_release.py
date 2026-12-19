@@ -10,13 +10,13 @@ import subprocess
 
 from bootstrap import profile_for
 from package import digest, write_json
-from seed_evidence import (GF4, NATIVE_V21, REPOSITORY, SEED_KINDS, seed_logs, TARGETS, WORKFLOW,
+from seed_evidence import (GF4, NATIVE_V21, NATIVE_V22, REPOSITORY, SEED_KINDS, seed_logs, TARGETS, WORKFLOW,
                            seed_identity, validate_seed)
 from versions import stable_version
 
 REPORT = 'release-verification.json'
 BUNDLE = 'release-verification.sigstore.json'
-EVIDENCE_SCHEMAS = {GF4: 1, NATIVE_V21: 2}
+EVIDENCE_SCHEMAS = {GF4: 1, NATIVE_V21: 2, NATIVE_V22: 3}
 
 
 def archives(version, target):
