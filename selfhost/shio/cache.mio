@@ -182,11 +182,30 @@ waza cache_artifact_name(name: string) -> bool {
     kaesu name == ".shio_log" || name == "interfaces.mioi" || name == "frontend.mochi" || name == "native";
 }
 
+// 先通过目录项确认普通文件，再校验规范路径，避免 real_path/read_all 打开 FIFO 或设备时阻塞。
+koukai waza is_regular_file(file_path: string) -> bool {
+    kaku dir = path.dir(file_path);
+    kaku name = path.base(file_path);
+    moshi (dir == "" || name == "") { kaesu iie; }
+    kaku listing = fs.read_dir(dir);
+    moshi (listing.error != mu) { kaesu iie; }
+    kaku at = 0;
+    aida (at < len(listing.entries)) {
+        kaku entry = listing.entries[at];
+        moshi (entry.name == name) {
+            moshi (!entry.is_file || entry.is_dir) { kaesu iie; }
+            kaesu canonical_match(file_path);
+        }
+        at = at + 1;
+    }
+    kaesu iie;
+}
+
 // Check directory entries as well as stat so a dangling alias cannot turn a
 // cache write into the creation of a file elsewhere.
 waza cache_file_writable(directory: string, name: string) -> bool {
     kaku file = cache_child(directory, name);
-    moshi (fs.exists(file)) { kaesu fs.is_file(file) && canonical_match(file); }
+    moshi (fs.exists(file)) { kaesu is_regular_file(file) && fs.is_file(file); }
     kaku listing = fs.read_dir(directory);
     moshi (listing.error != mu) { kaesu iie; }
     kaku at = 0;
@@ -518,7 +537,7 @@ koukai waza store_source_manifest(directory: string, context: string, stamp_key:
 waza source_manifest_key(directory: string, context: string) -> string {
     moshi (directory == "" || !owned_cache_bucket(directory, path.base(directory))) { kaesu ""; }
     kaku manifest_path = cache_child(directory, ".shio_sources");
-    moshi (!canonical_match(manifest_path) || !fs.is_file(manifest_path) || fs.is_dir(manifest_path) ||
+    moshi (!is_regular_file(manifest_path) || !fs.is_file(manifest_path) || fs.is_dir(manifest_path) ||
         fs.is_character_device(manifest_path)) { kaesu ""; }
     kaku raw = fs.read_all(manifest_path);
     moshi (raw.error != mu) { kaesu ""; }
@@ -568,7 +587,7 @@ waza source_manifest_key(directory: string, context: string) -> string {
     aida (fi < len(recorded)) {
         kaku file_path = recorded[fi];
         kaku row = doc.values[files.children[fi]];
-        moshi (!canonical_match(file_path) || !fs.is_file(file_path) || fs.is_dir(file_path) ||
+        moshi (!is_regular_file(file_path) || !fs.is_file(file_path) || fs.is_dir(file_path) ||
             fs.is_character_device(file_path)) { kaesu ""; }
         kaku src = fs.read_all(file_path);
         moshi (src.error != mu || digest(src.data) != json.text(doc, row.children[1])) { kaesu ""; }
