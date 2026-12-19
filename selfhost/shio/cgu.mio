@@ -21,6 +21,7 @@ koukai kata CguSpec {
 }
 
 koukai kata CguPlan {
+    // Effective object keys, including dependency interfaces, in spec order.
     cgu_keys: []string;
     object_paths: []string;
     tasks: []CompileTask;
@@ -115,7 +116,7 @@ waza cgu_writable_entry(dir: string, name: string) -> bool {
     kaesu hai;
 }
 
-// 计算单个 CGU 的确定性 64 位 SHA-256 缓存键；est_ms 与 deps 不参与键计算。
+// 计算单个 CGU 的 64 字符 SHA-256 基础键；依赖接口由 build_cgu_plan 纳入对象键。
 koukai waza compute_cgu_key(spec: CguSpec) -> string {
     moshi (!cgu_hex_name(spec.interface_hash, 64) || !cgu_hex_name(spec.body_hash, 64)) { kaesu ""; }
     moshi (spec.pipeline_tag == "") { kaesu ""; }
@@ -197,12 +198,15 @@ koukai waza store_object(root: string, cgu_key: string, payload: []uint8) -> boo
     kaku obj_path = cgu_child(shard_dir, obj_name);
     kaku owner_path = cgu_child(shard_dir, owner_name);
     // 已存在目标文件但没有合法 .shio-owner 时视为外部文件，拒绝覆盖。
-    moshi (fs.exists(obj_path) && !cgu_owned_object(shard_dir, cgu_key)) { kaesu iie; }
+    kaku owned = cgu_owned_object(shard_dir, cgu_key);
+    moshi (fs.exists(obj_path) && !owned) { kaesu iie; }
     moshi (!cgu_writable_entry(shard_dir, obj_name) || !cgu_writable_entry(shard_dir, owner_name)) { kaesu iie; }
     kaku record = string.to_bytes(string.concat(cgu_key, digest(payload)));
     array.append_all(record, payload);
-    moshi (fs.write_all(obj_path, record).error != mu) { kaesu iie; }
-    kaesu fs.write_all(owner_path, string.to_bytes(cgu_owner_marker(cgu_key))).error == mu;
+    // Claim ownership before writing so a torn object can be rebuilt on retry.
+    moshi (!owned &&
+        fs.write_all(owner_path, string.to_bytes(cgu_owner_marker(cgu_key))).error != mu) { kaesu iie; }
+    kaesu fs.write_all(obj_path, record).error == mu;
 }
 
 waza find_cgu_index(specs: []CguSpec, unit_id: int64) -> int64 {
@@ -224,6 +228,43 @@ waza empty_cgu_plan(message: string) -> CguPlan {
     };
 }
 
+// Dependency fingerprints include transitive interfaces and ABI context.
+// Body hashes stay local to each CGU, so body-only edits stop at that CGU.
+waza scope_cgu_keys(specs: []CguSpec, tasks: []CompileTask, plan: BuildPlan, keys: []string) -> unit {
+    kaku interfaces = array.make[string](len(specs), "");
+    kaku level = 0;
+    aida (level < len(plan.layers)) {
+        kaku layer = plan.layers[level];
+        kaku slot = 0;
+        aida (slot < len(layer)) {
+            kaku index = layer[slot];
+            slot = slot + 1;
+            moshi (index == len(specs)) { tsuzuku; }
+
+            kaku spec = specs[index];
+            kaku deps = tasks[index].deps;
+            kaku identity = string.new_builder();
+            string.write_string(identity, "shio-cgu-interface-v1:");
+            string.write_string(identity, json.quote(spec.context));
+            string.write_string(identity, json.quote(spec.name));
+            string.write_string(identity, json.quote(spec.pipeline_tag));
+            string.write_string(identity, json.quote(convert.format_int(int64(spec.device_tag))));
+            string.write_string(identity, spec.interface_hash);
+            kaku dep = 0;
+            aida (dep < len(deps)) {
+                string.write_string(identity, interfaces[deps[dep]]);
+                dep = dep + 1;
+            }
+            interfaces[index] = digest(string.to_bytes(string.builder_string(identity)));
+            moshi (len(deps) > 0) {
+                kaku scoped_key = string.concat("shio-cgu-object-v1:", string.concat(keys[index], interfaces[index]));
+                keys[index] = digest(string.to_bytes(scoped_key));
+            }
+        }
+        level = level + 1;
+    }
+}
+
 // 构建 STAGE_CODEGEN -> STAGE_LINK 调度图与对应的 objects/ 缓存路径清单。
 koukai waza build_cgu_plan(specs: []CguSpec, link_est_ms: int64) -> CguPlan {
     kaku count = len(specs);
@@ -237,7 +278,6 @@ koukai waza build_cgu_plan(specs: []CguSpec, link_est_ms: int64) -> CguPlan {
         kaku key = compute_cgu_key(spec);
         moshi (key == "") { kaesu empty_cgu_plan("invalid cgu spec"); }
         array.push(keys, key);
-        array.push(paths, object_rel_path(key));
         at = at + 1;
     }
     kaku tasks: []CompileTask = [];
@@ -273,6 +313,12 @@ koukai waza build_cgu_plan(specs: []CguSpec, link_est_ms: int64) -> CguPlan {
         }
     });
     kaku built = plan_tasks(tasks);
+    moshi (built.error == "") { scope_cgu_keys(specs, tasks, built, keys); }
+    at = 0;
+    aida (at < count) {
+        array.push(paths, object_rel_path(keys[at]));
+        at = at + 1;
+    }
     kaesu CguPlan {
         cgu_keys: keys,
         object_paths: paths,

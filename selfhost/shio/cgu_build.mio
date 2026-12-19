@@ -1,0 +1,64 @@
+yobu "kiso/array";
+
+koukai kata CguOutput {
+    bytes: []uint8;
+    error: string;
+}
+
+// Hit and miss count lookups. rebuilt_cgus lists successful emits in execution order.
+koukai kata CguBuildResult {
+    output: CguOutput;
+    hit: int64;
+    miss: int64;
+    rebuilt_cgus: []int64;
+}
+
+// Emitters must be deterministic for a plan key and use only the interfaces
+// of dependencies. Include any other codegen inputs in the spec or its context.
+// A successful codegen pass always calls the linker with objects in spec order.
+koukai waza build_cgus(root: string, specs: []CguSpec, link_est_ms: int64,
+    emit: (CguSpec) -> CguOutput, link: ([][]uint8) -> CguOutput) -> CguBuildResult {
+    kaku built = build_cgu_plan(specs, link_est_ms);
+    kaku output = CguOutput { bytes: [], error: built.plan.error };
+    kaku rebuilt_cgus: []int64 = [];
+    kaku hit = 0;
+    kaku miss = 0;
+    kaku objects: [][]uint8 = [];
+    aida (len(objects) < len(specs)) { array.push(objects, []); }
+
+    kaku level = 0;
+    aida (level < len(built.plan.layers) && output.error == "") {
+        kaku layer = built.plan.layers[level];
+        kaku slot = 0;
+        aida (slot < len(layer)) {
+            kaku index = layer[slot];
+            slot = slot + 1;
+            moshi (index == built.link_task_index) {
+                output = link(objects);
+                nukeru;
+            }
+
+            kaku key = built.cgu_keys[index];
+            kaku cached = object_hit(root, key);
+            moshi (len(cached) > 0) {
+                hit = hit + 1;
+                objects[index] = cached;
+                tsuzuku;
+            }
+
+            miss = miss + 1;
+            kaku emitted = emit(specs[index]);
+            moshi (emitted.error != "") { output = emitted; nukeru; }
+            moshi (len(emitted.bytes) == 0) {
+                output = CguOutput { bytes: [], error: "CGU emitter returned an empty object" };
+                nukeru;
+            }
+            objects[index] = emitted.bytes;
+            array.push(rebuilt_cgus, specs[index].unit_id);
+            // A cache write failure leaves the emitted object usable for linking.
+            store_object(root, key, emitted.bytes);
+        }
+        level = level + 1;
+    }
+    kaesu CguBuildResult { output: output, hit: hit, miss: miss, rebuilt_cgus: rebuilt_cgus };
+}

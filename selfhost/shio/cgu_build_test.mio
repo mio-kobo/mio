@@ -1,0 +1,108 @@
+yobu "kiso/aot/elfrel";
+yobu "kiso/fs";
+yobu "kiso/os";
+yobu "kiso/path";
+yobu "kiso/string";
+yobu "kiso/testing";
+yobu "selfhost/ir";
+yobu "selfhost/parser";
+
+waza fixture_spec(id: int64, name: string, source: string, deps: []int64) -> CguSpec {
+    kaku bytes = string.to_bytes(source);
+    kaku parsed = parser.parse(bytes);
+    testing.expect(len(parsed.errors) == 0 && parsed.root >= 0, "fixture module parses");
+    kaku summary = summarize(name, bytes, parsed);
+    kaesu CguSpec {
+        unit_id: id, name: name, context: "linux-amd64",
+        interface_hash: summary.iface, body_hash: summary.body,
+        pipeline_tag: "fixture-elf-v1", device_tag: ir.DEVICE_CPU, est_ms: 1, deps: deps
+    };
+}
+
+waza emit_fixture_object(spec: CguSpec) -> CguOutput {
+    kaku object = elfrel.object(elfrel.ObjectSpec {
+        code: [uint8(195)], bss_size: 0,
+        exports: [elfrel.ObjectExport {
+            symbol: string.concat(spec.name, spec.body_hash), offset: 0, size: 1
+        }],
+        locals: [], relocations: []
+    });
+    kaesu CguOutput { bytes: object.bytes, error: object.error };
+}
+
+// Capture the ordered ELF object contents received by the link stage.
+waza record_fixture_link(objects: [][]uint8) -> CguOutput {
+    kaku image = string.new_builder();
+    kaku at = 0;
+    aida (at < len(objects)) {
+        kaku object = objects[at];
+        moshi (len(object) < 64 || object[0] != uint8(127) || object[1] != uint8(69) ||
+            object[2] != uint8(76) || object[3] != uint8(70) || object[16] != uint8(1)) {
+            kaesu CguOutput { bytes: [], error: "link received an invalid ELF relocatable" };
+        }
+        string.write_string(image, digest(object));
+        at = at + 1;
+    }
+    kaesu CguOutput { bytes: string.to_bytes(string.builder_string(image)), error: "" };
+}
+
+waza remove_fixture_objects(root: string, specs: []CguSpec) -> unit {
+    kaku keys = build_cgu_plan(specs, 1).cgu_keys;
+    kaku at = 0;
+    aida (at < len(keys)) {
+        kaku key = keys[at];
+        kaku file = object_file_path(root, key);
+        kaku dir = path.dir(file);
+        os.remove(file);
+        os.remove(cgu_owner_file(dir, key));
+        os.remove_dir(dir);
+        at = at + 1;
+    }
+}
+
+waza test_build_cgus_reuses_objects_and_cuts_off_body_edits() -> unit {
+    kaku parent = "/tmp";
+    moshi (!fs.is_dir(parent)) { parent = os.getenv("TEMP"); }
+    moshi (!fs.is_dir(parent)) { testing.skip("no test scratch directory"); kaesu; }
+    kaku root = create_unique_worker_dir(parent);
+    moshi (root == "") { testing.fail("create CGU fixture directory"); kaesu; }
+
+    kaku leaf = fixture_spec(10, "leaf", "koukai waza value() -> int64 { kaesu 1; }", []);
+    kaku middle = fixture_spec(20, "middle", "koukai waza middle() -> unit {}", [10]);
+    kaku top = fixture_spec(30, "top", "koukai waza top() -> unit {}", [20]);
+    kaku independent = fixture_spec(40, "independent", "koukai waza independent() -> unit {}", []);
+    // Input/link order deliberately differs from codegen dependency order.
+    kaku initial = [top, independent, middle, leaf];
+    kaku cold = build_cgus(root, initial, 1, emit_fixture_object, record_fixture_link);
+    testing.expect(cold.output.error == "" && cold.hit == 0 && cold.miss == 4 &&
+        len(cold.rebuilt_cgus) == 4, "cold build emits all four objects");
+
+    kaku warm = build_cgus(root, initial, 1, emit_fixture_object, record_fixture_link);
+    testing.expect(warm.output.error == "" && warm.hit == 4 && warm.miss == 0 &&
+        len(warm.rebuilt_cgus) == 0, "warm build reads all objects from disk");
+    testing.expect(digest(cold.output.bytes) == digest(warm.output.bytes), "link receives the same ordered objects");
+
+    kaku body_leaf = fixture_spec(10, "leaf", "koukai waza value() -> int64 { kaesu 2; }", []);
+    kaku body_edit = [top, independent, middle, body_leaf];
+    kaku body = build_cgus(root, body_edit, 1, emit_fixture_object, record_fixture_link);
+    testing.expect(body.output.error == "" && body.hit == 3 && body.miss == 1 &&
+        len(body.rebuilt_cgus) == 1 && body.rebuilt_cgus[0] == 10, "body edit rebuilds only the leaf");
+    testing.expect(digest(body.output.bytes) != digest(warm.output.bytes), "link sees the changed leaf object");
+
+    kaku iface_leaf = fixture_spec(10, "leaf", "koukai waza value() -> bool { kaesu hai; }", []);
+    kaku iface_edit = [top, independent, middle, iface_leaf];
+    kaku iface = build_cgus(root, iface_edit, 1, emit_fixture_object, record_fixture_link);
+    testing.expect(iface.output.error == "" && iface.hit == 1 && iface.miss == 3 &&
+        len(iface.rebuilt_cgus) == 3 && iface.rebuilt_cgus[0] == 10 &&
+        iface.rebuilt_cgus[1] == 20 && iface.rebuilt_cgus[2] == 30,
+        "interface edit rebuilds the leaf and both downstream units");
+    kaku full = build_cgus("", iface_edit, 1, emit_fixture_object, record_fixture_link);
+    testing.expect(full.output.error == "" && full.hit == 0 && full.miss == 4 &&
+        digest(iface.output.bytes) == digest(full.output.bytes), "incremental link inputs match a full rebuild");
+
+    remove_fixture_objects(root, initial);
+    remove_fixture_objects(root, body_edit);
+    remove_fixture_objects(root, iface_edit);
+    os.remove_dir(path.join(root, "objects"));
+    os.remove_dir(root);
+}
