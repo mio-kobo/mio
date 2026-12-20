@@ -81,19 +81,20 @@ koukai waza close(pools: []Pool) -> unit {
 
 // One consumer per task, deterministic placement even on partial startup.
 // A missing result leaves a hole for the ordinary diagnostic path.
-koukai waza parse(pools: []Pool, lanes: int64, paths: []string, slots: []parser.ParseResult?) -> unit {
-    moshi (lanes <= 1 || len(paths) < 2 || len(paths) != len(slots)) { kaesu; }
+koukai waza parse(pools: []Pool, lanes: int64, paths: []string, slots: []parser.ParseResult?) -> bool {
+    moshi (lanes <= 1 || len(paths) < 2 || len(paths) != len(slots)) { kaesu iie; }
     moshi (len(pools) == 0) {
         kaku count = lanes;
         moshi (count > len(paths)) { count = len(paths); }
         kaku created = start(count);
-        moshi (created == mu) { kaesu; }
+        moshi (created == mu) { kaesu iie; }
         array.push(pools, created);
     }
     kaku pool = pools[0];
-    moshi (len(pool.handles) == 0) { kaesu; }
+    moshi (len(pool.handles) == 0) { kaesu iie; }
     kaku sent = 0;
     kaku received = 0;
+    kaku published = iie;
     aida (received < len(paths)) {
         aida (sent < len(paths) && sent - received < len(pool.handles)) {
             moshi (!thread.send[Task](pool.tasks, Task { index: sent, path: paths[sent] }).sent) { nukeru; }
@@ -104,10 +105,12 @@ koukai waza parse(pools: []Pool, lanes: int64, paths: []string, slots: []parser.
         moshi (reply.closed) { nukeru; }
         kaku item = reply.item;
         moshi (item.root >= 0) {
+            published = hai;
             slots[item.index] = parser.ParseResult {
                 ast: parser.AstArena { nodes: item.nodes }, root: item.root, tokens: [], errors: []
             };
         }
         received = received + 1;
     }
+    kaesu published;
 }

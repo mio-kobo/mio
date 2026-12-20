@@ -256,9 +256,9 @@ waza read_package_source(state: PackageState, file_path: string, key: string, em
 
 kata ParsedBatch { first: int64; slots: []parser.ParseResult?; }
 
-waza inline_only(paths: []string, slots: []parser.ParseResult?) -> unit {}
+waza inline_only(paths: []string, slots: []parser.ParseResult?) -> bool { kaesu iie; }
 
-waza load_package(state: PackageState, root: string, requested: string, batch: ([]string, []parser.ParseResult?) -> unit) -> unit {
+waza load_package(state: PackageState, root: string, requested: string, batch: ([]string, []parser.ParseResult?) -> bool) -> unit {
     kaku package_path=source_package_identity(root, requested, state.bunko_root);
     moshi(!progress.checkpoint(state.work)){state.failed[0]=hai;state.diagnostic[0]="E_CANCELLED native service request";kaesu;}
     moshi (state.failed[0] || contains(state.paths, package_path)) { kaesu; }
@@ -326,8 +326,9 @@ waza load_package(state: PackageState, root: string, requested: string, batch: (
             }
             kaku slots: []parser.ParseResult? = [];
             aida (len(slots) < len(paths)) { array.push(slots, mu); }
-            batch(paths, slots);
-            pending = ParsedBatch { first: index, slots: slots };
+            // 旧版 Mochi 需要从后续指令判断间接调用是否返回值。
+            kaku published = batch(paths, slots);
+            moshi (published) { pending = ParsedBatch { first: index, slots: slots }; }
             candidate = iie;
         }
         kaku cached: parser.ParseResult? = mu;
@@ -532,7 +533,7 @@ koukai waza compile_source_shio(root: string, entry: string, bunko_root: string,
 // Thread-capable drivers supply an ordinary local function argument. Never
 // capture the compiler, its progress state or a callback in a worker entry.
 koukai waza compile_with_workers(root: string, entry: string, bunko_root: string, allow_c: bool,
-    host: string, lanes: int64, batch: ([]string, []parser.ParseResult?) -> unit) -> FrontendResult {
+    host: string, lanes: int64, batch: ([]string, []parser.ParseResult?) -> bool) -> FrontendResult {
     kaku state = source_state(bunko_root, "");
     moshi (shio.supports_workers(host, lanes)) {
         array.push(state.shio_build, ShioBuild {
@@ -680,7 +681,7 @@ waza check_pending_packages(state: PackageState, root: string) -> unit {
     }
 }
 
-waza compile_state(state: PackageState, root: string, entry: string, allow_c: bool, batch: ([]string, []parser.ParseResult?) -> unit) -> FrontendResult {
+waza compile_state(state: PackageState, root: string, entry: string, allow_c: bool, batch: ([]string, []parser.ParseResult?) -> bool) -> FrontendResult {
     load_package(state, root, entry, batch);
     moshi (state.failed[0]) { kaesu FrontendResult { bytes: [], error: state.diagnostic[0] }; }
     moshi (len(state.shio_build) != 0 && state.shio_build[0].cache_path != "") {
