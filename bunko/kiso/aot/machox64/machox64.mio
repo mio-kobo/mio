@@ -9,10 +9,9 @@ yobu "kiso/string";
 //   __TEXT      vm 0x400000 (file 0): header, load commands and the code at file offset 0x1000   r-x
 //   __DATA      vm 0x10000000, zero-fill (no file bytes)                                          rw-
 //   __LINKEDIT  after __DATA (empty)
-// Load commands: LC_LOAD_DYLINKER /usr/lib/dyld, LC_BUILD_VERSION (macOS minos 11.0), empty LC_SYMTAB/LC_DYSYMTAB and
-// LC_MAIN. The header has no MH_PIE flag: x86-64 macOS runs fixed-address executables. cputype is CPU_TYPE_X86_64
-// (0x01000007) and cpusubtype CPU_SUBTYPE_X86_64_ALL (3). dyld enters at LC_MAIN's entryoff with the C calling
-// convention main(argc, argv, envp); the caller of this writer is responsible for the first instructions at the entry.
+// 静态镜像由内核按 LC_UNIXTHREAD 启动，RSP 指向初始 argc/argv 栈。
+// 线程镜像由 dyld 按 LC_MAIN 启动，入口接收 C ABI 的 argc、argv、envp。
+// 两种镜像均为固定地址的 x86-64 MH_EXECUTE。
 koukai teisu text_base = 4194304;
 koukai teisu code_offset = 4096;
 koukai teisu data_base = 268435456;
@@ -104,13 +103,22 @@ waza executable_with_data(spec: ImageSpec, backed_data: int64) -> ImageResult {
     kaku file_size = align(text_end, page_size);
     kaku has_data = spec.bss_size > 0;
     kaku data_size = align(spec.bss_size, page_size);
-    kaku commands = 8;
-    moshi (has_data) { commands = commands + 1; }
-    // 8 commands without __DATA (PAGEZERO, TEXT, LINKEDIT, DYLINKER, BUILD_VERSION, SYMTAB, DYSYMTAB, MAIN), 9 with it.
-    // sizes: PAGEZERO 72, TEXT 72+80, DATA 72+80, LINKEDIT 72, DYLINKER 32, BUILD_VERSION 24, SYMTAB 24, DYSYMTAB 80, MAIN 24
-    kaku command_bytes = 72 + 152 + 72 + 32 + 24 + 24 + 80 + 24;
-    moshi (has_data) { command_bytes = command_bytes + 152; }
-    moshi (backed_data > 0 && backed_data < spec.bss_size) { command_bytes = command_bytes + 80; }
+    kaku linked = backed_data > 0;
+    kaku commands = 7;
+    // PAGEZERO, TEXT, LINKEDIT, BUILD_VERSION, SYMTAB, DYSYMTAB, UNIXTHREAD.
+    kaku command_bytes = 72 + 152 + 72 + 24 + 24 + 80 + 184;
+    kaku flags = 1; // MH_NOUNDEFS
+    moshi (linked) {
+        // LC_LOAD_DYLINKER (32B) 和 LC_MAIN (24B) 代替 LC_UNIXTHREAD。
+        commands = commands + 1;
+        command_bytes = command_bytes - 184 + 32 + 24;
+        flags = 133; // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL
+    }
+    moshi (has_data) {
+        commands = commands + 1;
+        command_bytes = command_bytes + 152;
+    }
+    moshi (linked && backed_data < spec.bss_size) { command_bytes = command_bytes + 80; }
     moshi (header_size + command_bytes > code_offset) { kaesu ImageResult { bytes: [], error: "LOAD_COMMANDS_TOO_LARGE" }; }
     kaku out: []uint8 = array.with_capacity[uint8](file_size);
     // mach_header_64
@@ -120,7 +128,7 @@ waza executable_with_data(spec: ImageSpec, backed_data: int64) -> ImageResult {
     put(out, 2, 4);
     put(out, commands, 4);
     put(out, command_bytes, 4);
-    put(out, 133, 4);
+    put(out, flags, 4);
     put(out, 0, 4);
     segment(out, "__PAGEZERO", 0, text_base, 0, 0, 0, 0, 0);
     segment(out, "__TEXT", text_base, file_size, 0, file_size, 5, 5, 1);
@@ -142,15 +150,17 @@ waza executable_with_data(spec: ImageSpec, backed_data: int64) -> ImageResult {
         linkedit_vm = data_base + data_size;
     }
     segment(out, "__LINKEDIT", linkedit_vm, page_size, file_size + backed_data, 0, 1, 1, 0);
-    // LC_LOAD_DYLINKER "/usr/lib/dyld"
-    put(out, 14, 4);
-    put(out, 32, 4);
-    put(out, 12, 4);
-    array.append_all(out, string.to_bytes("/usr/lib/dyld"));
-    kaku pad = 0;
-    aida (pad < 7) {
-        array.push(out, uint8(0));
-        pad = pad + 1;
+    moshi (linked) {
+        // LC_LOAD_DYLINKER "/usr/lib/dyld"
+        put(out, 14, 4);
+        put(out, 32, 4);
+        put(out, 12, 4);
+        array.append_all(out, string.to_bytes("/usr/lib/dyld"));
+        kaku pad = 0;
+        aida (pad < 7) {
+            array.push(out, uint8(0));
+            pad = pad + 1;
+        }
     }
     // LC_BUILD_VERSION: platform macOS (1), minos 11.0, sdk 11.0, no tools
     put(out, 50, 4);
@@ -174,11 +184,28 @@ waza executable_with_data(spec: ImageSpec, backed_data: int64) -> ImageResult {
         array.push(out, uint8(0));
         z = z + 1;
     }
-    // LC_MAIN: entryoff (file offset of the entry), stacksize 0
-    put(out, 2147483688, 4);
-    put(out, 24, 4);
-    put64(out, code_offset + spec.entry_offset);
-    put64(out, 0);
+    moshi (linked) {
+        // LC_MAIN: entryoff 是文件偏移。
+        put(out, 2147483688, 4);
+        put(out, 24, 4);
+        put64(out, code_offset + spec.entry_offset);
+        put64(out, 0);
+    } sore {
+        // LC_UNIXTHREAD: x86_THREAD_STATE64 有 42 个 32 位字，RIP 位于第 16 个 64 位槽。
+        put(out, 5, 4);
+        put(out, 184, 4);
+        put(out, 4, 4);
+        put(out, 42, 4);
+        z = 0;
+        aida (z < 21) {
+            moshi (z == 16) {
+                put64(out, text_base + code_offset + spec.entry_offset);
+            } sore {
+                put64(out, 0);
+            }
+            z = z + 1;
+        }
+    }
     aida (len(out) < code_offset) { array.push(out, uint8(0)); }
     array.append_all(out, spec.code);
     aida (len(out) < file_size + backed_data) { array.push(out, uint8(0)); }
