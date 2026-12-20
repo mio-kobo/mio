@@ -86,7 +86,7 @@ def check_pe(data):
         lookup, _t, _c, name_rva, first_thunk = struct.unpack_from("<IIIII", data, at)
         if name_rva == 0:
             break
-        expect(data[offset(name_rva):].split(b"\0")[0] in (b"kernel32.dll", b"shell32.dll", b"ws2_32.dll"), "imports come from kernel32.dll / shell32.dll / ws2_32.dll")
+        expect(data[offset(name_rva):].split(b"\0")[0] in (b"kernel32.dll", b"shell32.dll", b"ws2_32.dll", b"api-ms-win-core-synch-l1-2-0.dll"), "imports come from kernel32.dll / shell32.dll / ws2_32.dll / api-ms-win-core-synch-l1-2-0.dll")
         entry = 0
         while True:
             value = struct.unpack_from("<Q", data, offset(lookup) + 8 * entry)[0]

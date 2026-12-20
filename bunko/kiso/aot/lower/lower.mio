@@ -2820,6 +2820,19 @@ koukai waza compile_linux_arm64(file: mochi.File, capacity: int64, gc_stress: bo
 koukai waza compile_windows_arm64(file: mochi.File, capacity: int64, gc_stress: bool) -> LowerResult {
     kaesu compile_worker_target(file,gc_stress,capacity,iie,iie,iie,[],iie,32768,iie,iie,2,hai,0,iie);
 }
+// Windows ARM64 原生线程目标：复用协作式 worker 运行时与 Win32 IAT 线程层（winthreads.mio）。
+koukai waza compile_windows_arm64_threads(file: mochi.File, capacity: int64, gc_stress: bool,
+    start_id: int64, join_id: int64) -> LowerResult {
+    moshi (start_id < 0 || start_id >= len(file.functions) || join_id < 0 || join_id >= len(file.functions) || start_id == join_id) {
+        kaesu failed(LowerError.InvalidFunction());
+    }
+    kaku start = file.functions[start_id];
+    kaku join = file.functions[join_id];
+    moshi (start.parameter_count != 1 || !start.returns_value || join.parameter_count != 1 || !join.returns_value) {
+        kaesu failed(LowerError.InvalidFunction());
+    }
+    kaesu compile_worker_target(file, gc_stress, capacity, iie, iie, hai, [start_id, join_id, -1, -1], iie, 32768, iie, iie, 5, hai, 0, iie);
+}
 waza compile_worker_target(input_file: mochi.File, gc_stress: bool, capacity: int64, observation: bool, adaptive: bool, attached:bool, worker_bindings:[]int64, old_proto:bool, queue_slots:int64, full_sweep:bool, release_fault:bool, abi: int64, retention: bool, lock_stress: int64, allow_c: bool) -> LowerResult {
     kaesu compile_worker_recording(input_file, gc_stress, capacity, observation, adaptive, attached,
         worker_bindings, old_proto, queue_slots, full_sweep, release_fault, abi, retention, lock_stress, allow_c, mu);
@@ -2898,7 +2911,8 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
     kaku code = arm64.assembler();
     moshi (abi == 1 || abi == 4) { arm64.assembler_label(code, "linux_abi"); }
     moshi (abi == 4) { arm64.assembler_label(code, "linux_thread_abi"); }
-    moshi (abi == 2) { arm64.assembler_label(code, "windows_abi"); arm64.assembler_label(code, "windows_main"); }
+    moshi (abi == 2 || abi == 5) { arm64.assembler_label(code, "windows_abi"); arm64.assembler_label(code, "windows_main"); }
+    moshi (abi == 5) { arm64.assembler_label(code, "windows_thread_abi"); }
     kaku patches: []macho.AddressPatch = [];
     array.reserve(patches, file.global_count * 2);
     kaku native_fs = file_uses_nativefs(file);
@@ -2909,7 +2923,7 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
     kaku testing = uses_testing(file);
     moshi(attached){arm64.assembler_label(code,"attached_roots_enabled");}
     moshi(len(worker_bindings)>0){arm64.assembler_label(code,"worker_roots_enabled");}
-    moshi(abi!=3 && abi!=4){arm64.assembler_label(code,"worker_evidence");}
+    moshi(abi!=3 && abi!=4 && abi!=5){arm64.assembler_label(code,"worker_evidence");}
     moshi(observation && abi==3 && len(worker_bindings)>0){arm64.assembler_label(code,"worker_observe");}
     moshi(!retention){arm64.assembler_label(code,"worker_no_retention");}
     moshi(len(worker_bindings)>0 && retention && (!gc_stress || lock_stress>0) && !old_proto && !full_sweep){arm64.assembler_label(code,"worker_alloc_lock");}
@@ -2946,6 +2960,7 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
         emit(code, arm64.movz_x(23, 0, 0));
         emit(code, arm64.movz_x(24, 0, 0));
         moshi (abi == 4) { arm64.assembler_bl(code, "lxt_init"); }
+        moshi (abi == 5) { arm64.assembler_bl(code, "wnt_init"); }
         arm64.assembler_bl(code, "attached_roots_init");
     }
     kaku has_constants = iie;
@@ -3020,7 +3035,7 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
     kaku adapter_base = file.global_count;
     moshi (testing) { adapter_base = adapter_base + 1; }
     moshi (os_state >= 0) { adapter_base = adapter_base + 3; }
-    moshi (abi == 2) { emit_windows_abi_runtime(code, patches, adapter_base); emit_windows_init(code, patches, adapter_base); emit_windows_args(code, patches); emit_windows_start(code); }
+    moshi (abi == 2 || abi == 5) { emit_windows_abi_runtime(code, patches, adapter_base); emit_windows_init(code, patches, adapter_base); emit_windows_args(code, patches); emit_windows_start(code); }
 
     kaku function_reachable = types.reachable_functions(file);
     kaku id = 0;
@@ -3069,12 +3084,16 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
     kaku data_words = file.global_count;
     moshi (testing) { data_words = data_words + 1; }
     moshi (os_state >= 0) { data_words = data_words + 3; }
-    moshi (abi == 2) { data_words = data_words + windows_adapter_words(); }
+    moshi (abi == 2 || abi == 5) { data_words = data_words + windows_adapter_words(); }
     kaku constants = constant_image(file.constants, ids, native_fs);
     moshi (recording != mu) { emit_recording_image_data(code, patches, constants, data_words, gc_stress, observation, recording); }
     moshi(attached){kaku error=emit_attached_root_runtime(code,patches,data_words,queue_slots);moshi(error!=""){kaesu failed(LowerError.EncodeFailure());}}
     moshi (abi == 4) {
         kaku error = emit_linux_threads(code, patches, data_words);
+        moshi (error != "") { kaesu failed(LowerError.EncodeFailure()); }
+    }
+    moshi (abi == 5) {
+        kaku error = emit_windows_threads(code, patches, data_words);
         moshi (error != "") { kaesu failed(LowerError.EncodeFailure()); }
     }
     kaku pi = 0;

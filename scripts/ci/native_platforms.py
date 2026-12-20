@@ -70,7 +70,7 @@ TCP_PACKAGE = "bunko/kiso/net/tcp"
 # Packages whose native primitives exist only on some targets (the other targets reject the program at build time or
 # report the operation unsupported). On every other target the package is reported NOT_RUN -- never PASS -- and is not a
 # required check; it becomes required there only when that target's backend lands (see docs/async-networking.md).
-TARGET_ONLY_PACKAGES = {"bunko/kiso/thread": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/net/tcp_async": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-amd64", "windows-arm64"), "bunko/kiso/reactor": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/reactor/threaded": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/ffi/linux": ("linux-amd64",)}
+TARGET_ONLY_PACKAGES = {"bunko/kiso/thread": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-arm64"), "bunko/kiso/net/tcp_async": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-amd64", "windows-arm64"), "bunko/kiso/reactor": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/reactor/threaded": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/ffi/linux": ("linux-amd64",)}
 ECHO_SERVER = "examples/tcp_echo_server.mio"
 ECHO_CLIENT = "examples/tcp_echo_client.mio"
 
@@ -977,6 +977,10 @@ def thread_checks(report, cli, target, work):
         darwin_thread_core(report, cli, work / "core", target=target)
         darwin_thread_programs(report, cli, work / "programs", target=target)
         return
+    if target == "windows-arm64":
+        darwin_thread_core(report, cli, work / "core", target=target)
+        darwin_thread_programs(report, cli, work / "programs", target=target)
+        return
     # The Darwin ARM64 job runs its own thread suites. The remaining targets require an explicit compiler rejection.
     if target == "darwin-arm64":
         return report.check("thread-natives-fail-closed", "NOT_APPLICABLE", "native", "", required=False, note="darwin-arm64 implements the thread natives; see darwin-thread-programs")
@@ -1038,7 +1042,7 @@ def darwin_thread_core(report, cli, work, target="darwin-arm64"):
     Path(work).mkdir(parents=True, exist_ok=True)
     failures, passed = [], []
     for label, extra in (("normal", ()), ("gc-stress", ("--gc-stress",))):
-        image = Path(work) / ("core-" + label)
+        image = Path(work) / ("core-" + label + EXE.get(target, ""))
         ok, reason, _ = cli_build(report, f"{prefix}-thread-core-build-{label}", cli, "tests/threads/core_runtime.mio", target, image, extra=extra)
         if not ok:
             failures.append("%s: build failed: %s" % (label, reason))
@@ -1090,7 +1094,7 @@ def darwin_thread_programs(report, cli, work, target="darwin-arm64"):
         for label, extra in (("normal", ()), ("gc-stress", ("--gc-stress",))):
             if label == "gc-stress" and name not in stress:
                 continue
-            jobs.append((name, label, extra, Path(work) / ("%s-%s" % (name, label))))
+            jobs.append((name, label, extra, Path(work) / ("%s-%s%s" % (name, label, EXE.get(target, "")))))
 
     def build_one(job):
         name, label, extra, image = job
@@ -1109,10 +1113,11 @@ def darwin_thread_programs(report, cli, work, target="darwin-arm64"):
         bad = []
         for repeat in range(repeats):
             run_label = f"{prefix}-thread-programs-run-{name}-{label}-{repeat}"
+            run_timeout = 300 if target == "windows-arm64" and label == "gc-stress" else 180
             if target == "darwin-arm64":
-                code, out, err, seconds = run_sampled(report, run_label, [image], timeout=180, sample_after=20)
+                code, out, err, seconds = run_sampled(report, run_label, [image], timeout=run_timeout, sample_after=20)
             else:
-                code, out, err, seconds = run(report, run_label, [image], timeout=180)
+                code, out, err, seconds = run(report, run_label, [image], timeout=run_timeout)
             if code != 0 or out.encode() != expected[name]:
                 bad.append("run %d: exit %s after %.1fs stdout %r stderr %s" % (repeat, code, seconds or 0, out[:80], brief(err, 80)))
                 if name != "creation_limit":

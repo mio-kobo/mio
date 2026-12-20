@@ -1227,9 +1227,21 @@ exit "$result"
             core.assert_called_once_with(report, cli, work / "core", target=report.target)
             programs.assert_called_once_with(report, cli, work / "programs", target=report.target)
 
+    def test_windows_arm64_threads_run_the_native_suites(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = native.Report("windows-arm64", root / "report")
+            cli = Path("mio")
+            work = root / "work"
+            with patch.object(native, "darwin_thread_core") as core, \
+                 patch.object(native, "darwin_thread_programs") as programs:
+                native.thread_checks(report, cli, report.target, work)
+            core.assert_called_once_with(report, cli, work / "core", target=report.target)
+            programs.assert_called_once_with(report, cli, work / "programs", target=report.target)
+
     def test_unsupported_thread_target_requires_explicit_compiler_diagnostic(self):
         diagnostic = "error[E0401]: E_LOWER UNSUPPORTED_THREADS_TARGET"
-        for target in ("windows-amd64", "windows-arm64"):
+        for target in ("windows-amd64",):
             for exit_code, stderr, artifact, expected in (
                 (1, diagnostic, False, "PASS"),
                 (1, diagnostic, True, "FAIL"),
