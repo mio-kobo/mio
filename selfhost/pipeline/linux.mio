@@ -297,13 +297,32 @@ koukai waza build_windows_arm64_mochi(data: []uint8, gc_stress: bool) -> NativeB
 
 waza build_windows_arm64_file(file: mochi.File, gc_stress: bool) -> NativeBuildResult {
     moshi (mochi.has_win64_c(file)) { kaesu NativeBuildResult { bytes: [], error: "E_FFI_TARGET Windows AMD64 C ABI requires windows-amd64" }; }
-    kaku lowered = lower.compile_windows_arm64(file, 1073741824, gc_stress);
+    kaku thread_start = -1;
+    kaku thread_join = -1;
+    kaku scan = 0;
+    aida (scan < len(file.functions)) {
+        kaku name = file.functions[scan].name;
+        moshi (string.has_prefix(name, "$mma::mio/thread/runtime::start::")) { thread_start = scan; }
+        moshi (string.has_prefix(name, "$mma::mio/thread/runtime::join::")) { thread_join = scan; }
+        scan = scan + 1;
+    }
+    moshi (thread_start >= 0 || thread_join >= 0) {
+        moshi (thread_start < 0 || thread_join < 0) {
+            kaesu NativeBuildResult { bytes: [], error: "E_THREAD windows-arm64 thread programs must declare start and join together" };
+        }
+        kaku lowered = lower.compile_windows_arm64_threads(file, 1073741824, gc_stress, thread_start, thread_join);
+        kaesu finish_windows_arm64_image(lowered, lower.windows_thread_runtime_words, lower.windows_thread_imports());
+    }
+    kaesu finish_windows_arm64_image(lower.compile_windows_arm64(file, 1073741824, gc_stress), 0, lower.windows_imports());
+}
+
+waza finish_windows_arm64_image(lowered: lower.LowerResult, runtime_words: int64, imports: []string) -> NativeBuildResult {
     kaku problem = lowered.error;
     moshi (problem != mu) { kaesu NativeBuildResult { bytes: [], error: string.concat("E_LOWER ", lower.error_description(problem)) }; }
     kaku entry = winarm64.start_word(lowered.labels);
     moshi (entry < 0) { kaesu NativeBuildResult { bytes: [], error: "E_PE missing the Windows entry routine" }; }
-    kaku image = winarm64.image(macho.ImageSpec {
-            words: lowered.words, constants: lowered.constants, globals: lowered.globals, patches: lowered.patches }, entry, lower.windows_imports());
+    kaku image = winarm64.image_with_runtime(macho.ImageSpec {
+            words: lowered.words, constants: lowered.constants, globals: lowered.globals, patches: lowered.patches }, runtime_words, entry, imports);
     moshi (image.error != "") { kaesu NativeBuildResult { bytes: [], error: string.concat("E_PE ", image.error) }; }
     kaesu NativeBuildResult { bytes: image.bytes, error: "" };
 }

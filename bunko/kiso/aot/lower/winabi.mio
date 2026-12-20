@@ -43,6 +43,43 @@ koukai waza windows_imports() -> []string {
     kaesu pairs;
 }
 
+// 启用原生线程（windows_thread_abi）时使用的完整导入表：在基础 46 项之外追加
+// kernel32.dll 线程/TLS/时钟/系统信息导入以及 api-ms-win-core-synch-l1-2-0.dll 的 WaitOnAddress 原语。
+// 保持各 DLL 分组连续，供 PE 打包器生成唯一导入描述符。
+koukai waza windows_thread_imports() -> []string {
+    kaku base_names = ["ExitProcess", "GetStdHandle", "WriteFile", "ReadFile", "CloseHandle", "VirtualAlloc", "VirtualFree", "CreateFileW",
+        "GetLastError", "MultiByteToWideChar", "WideCharToMultiByte", "GetFileAttributesExW", "CreateDirectoryW", "RemoveDirectoryW",
+        "DeleteFileW", "GetFileInformationByHandleEx", "GetCurrentProcessId", "GetFinalPathNameByHandleW", "GetModuleFileNameW",
+        "SetConsoleOutputCP", "SetConsoleCP", "GetCommandLineW", "GetEnvironmentStringsW", "CreateProcessW", "WaitForSingleObject",
+        "GetExitCodeProcess", "TerminateProcess", "SetHandleInformation", "GetStartupInfoW", "GetFileType", "PeekNamedPipe", "Sleep",
+        "CreateThread", "ExitThread", "TlsAlloc", "TlsGetValue", "TlsSetValue", "SwitchToThread",
+        "QueryPerformanceCounter", "QueryPerformanceFrequency", "GetSystemInfo"];
+    kaku pairs: []string = [];
+    kaku at = 0;
+    aida (at < len(base_names)) {
+        array.push(pairs, "kernel32.dll");
+        array.push(pairs, base_names[at]);
+        at = at + 1;
+    }
+    kaku sockets = ["WSAStartup", "WSASocketW", "bind", "connect", "listen", "accept", "setsockopt", "closesocket", "WSAGetLastError", "ioctlsocket", "getsockopt", "recv", "send"];
+    at = 0;
+    aida (at < len(sockets)) {
+        array.push(pairs, "ws2_32.dll");
+        array.push(pairs, sockets[at]);
+        at = at + 1;
+    }
+    array.push(pairs, "shell32.dll");
+    array.push(pairs, "CommandLineToArgvW");
+    kaku synch = ["WaitOnAddress", "WakeByAddressSingle", "WakeByAddressAll"];
+    at = 0;
+    aida (at < len(synch)) {
+        array.push(pairs, "api-ms-win-core-synch-l1-2-0.dll");
+        array.push(pairs, synch[at]);
+        at = at + 1;
+    }
+    kaesu pairs;
+}
+
 // Adapter data (64-bit words appended after the program's globals): the descriptor table has 64 entries (HANDLE or 0 = free)
 // at word 0 (entries 0..2 are the standard handles); per-descriptor "directory enumeration started" flags at word 64.
 // Process emulation state (see the fork/execve blocks): word 128 mode (1 while the emulated child runs), 129 timeout seconds,
@@ -74,8 +111,11 @@ waza wx_li(c: arm64.Assembler, reg: int64, value: int64) -> unit {
 }
 waza wx_name(prefix: string, index: int64) -> string { kaesu string.concat(prefix, convert.format_int(index)); }
 
-waza import_index(symbol: string) -> int64 {
+waza import_index(c: arm64.Assembler, symbol: string) -> int64 {
     kaku names = windows_imports();
+    moshi (arm64.assembler_label_word(c, "windows_thread_abi") >= 0) {
+        names = windows_thread_imports();
+    }
     kaku at = 1;
     aida (at < len(names)) {
         moshi (names[at] == symbol) {
@@ -88,7 +128,7 @@ waza import_index(symbol: string) -> int64 {
 
 // Call the imported function `symbol`: x16 = address of its IAT slot (patched ADRP/ADD), x16 = [x16], blr x16.
 waza wx_call(c: arm64.Assembler, patches: []macho.AddressPatch, symbol: string) -> unit {
-    kaku index = import_index(symbol);
+    kaku index = import_index(c, symbol);
     kaku at = len(c.words);
     wx(c, arm64.Instruction {
             word: uint32(0), error: mu });
@@ -275,6 +315,19 @@ koukai waza emit_windows_abi_runtime(c: arm64.Assembler, patches: []macho.Addres
         wx_label(c, next);
         at = at + 1;
     }
+    kaku worker = arm64.assembler_label_word(c, "windows_thread_abi") >= 0;
+    moshi (worker) {
+        kaku next515 = wx_name("wx_dispatch_next_", len(calls));
+        wx(c, arm64.cmp_imm_x(16, 515, iie));
+        wx_bcc(c, 1, next515);
+        wx_b(c, "wx_worker_wait");
+        wx_label(c, next515);
+        kaku next516 = wx_name("wx_dispatch_next_", len(calls) + 1);
+        wx(c, arm64.cmp_imm_x(16, 516, iie));
+        wx_bcc(c, 1, next516);
+        wx_b(c, "wx_worker_wake");
+        wx_label(c, next516);
+    }
     // unsupported: ENOSYS (Darwin 78), carry set
     wx_label(c, "wx_unsupported");
     wx_li(c, 0, 78);
@@ -295,6 +348,53 @@ koukai waza emit_windows_abi_runtime(c: arm64.Assembler, patches: []macho.Addres
     wx_load(c, 17, 30, 112);
     wx(c, arm64.add_imm_x(31, 31, 288, iie));
     wx(c, arm64.ret());
+    moshi (worker) {
+        // 翻译 worker_roots.mio 的 __ulock_wait (515) / __ulock_wake (516) 为 8 字节 WaitOnAddress 原语。
+        // 515: x0=op(5), x1=addr, x2=expected, x3=timeout_us；返回 0 或 ETIMEDOUT(60)/EINVAL(22)。
+        wx_label(c, "wx_worker_wait");
+        wx(c, arm64.cmp_imm_x(0, 5, iie));
+        wx_bcc(c, 1, "wx_inval");
+        wx_cbz(c, 3, "wx_inval");
+        wx_li(c, 9, 1000000);
+        wx(c, arm64.cmp_x(3, 9));
+        wx_bcc(c, 2, "wx_inval");
+        wx(c, arm64.str_x(2, 31, 144));
+        wx_li(c, 9, 999);
+        wx(c, arm64.add_x(3, 3, 9));
+        wx_li(c, 9, 1000);
+        wx(c, arm64.udiv_x(3, 3, 9));
+        wx_mov(c, 0, 1);
+        wx(c, arm64.add_imm_x(1, 31, 144, iie));
+        wx_li(c, 2, 8);
+        wx_call(c, patches, "WaitOnAddress");
+        wx_bool(c);
+        wx_cbnz(c, 0, "wx_worker_wait_ok");
+        wx_call(c, patches, "GetLastError");
+        wx_li(c, 9, 1460); // ERROR_TIMEOUT
+        wx(c, arm64.cmp_x(0, 9));
+        wx_bcc(c, 1, "wx_worker_wait_ok");
+        wx_li(c, 0, 60); // Darwin ETIMEDOUT
+        wx_b(c, "wx_error");
+        wx_label(c, "wx_worker_wait_ok");
+        wx_li(c, 0, 0);
+        wx_b(c, "wx_ok");
+
+        // 516: x0=op(5=single, 261=all), x1=addr。
+        wx_label(c, "wx_worker_wake");
+        wx(c, arm64.cmp_imm_x(0, 5, iie));
+        wx_bcc(c, 0, "wx_worker_wake_one");
+        wx(c, arm64.cmp_imm_x(0, 261, iie));
+        wx_bcc(c, 1, "wx_inval");
+        wx_mov(c, 0, 1);
+        wx_call(c, patches, "WakeByAddressAll");
+        wx_li(c, 0, 0);
+        wx_b(c, "wx_ok");
+        wx_label(c, "wx_worker_wake_one");
+        wx_mov(c, 0, 1);
+        wx_call(c, patches, "WakeByAddressSingle");
+        wx_li(c, 0, 0);
+        wx_b(c, "wx_ok");
+    }
     wx_map_error(c);
     wx_handle_routine(c, patches, base);
 
