@@ -1,3 +1,4 @@
+yobu "kiso/fs";
 yobu "kiso/testing";
 
 waza test_native_checkpoint_stop_reset_and_clear() -> unit {
@@ -16,6 +17,11 @@ waza test_native_checkpoint_stop_reset_and_clear() -> unit {
 waza test_native_context_isolation_and_checkpoint_interval() -> unit {
     kaku first = context();
     kaku second = context();
+    kaku opened = fs.open_read("/dev/null");
+    kaku file = opened.file;
+    moshi (file == mu) { testing.fail("open input"); kaesu; }
+    attach(first, file);
+    first.service[0].buffer.ended[0] = hai; // Do not poll the test runner’s stdin.
     kaku at = 0;
     aida (at<255) {
         testing.expect(checkpoint(first), "bounded work before service checkpoint");
@@ -27,5 +33,9 @@ waza test_native_context_isolation_and_checkpoint_interval() -> unit {
     stop(first);
     testing.expect(!pump(first) && cancelled(first) && pumps(first) == 2, "stop releases into cancellation");
     clear(first);
+    fs.close(file);
+    at = 0;
+    aida (at < 512) { checkpoint(first); at = at + 1; }
+    testing.expect(pumps(first) == 2 && first.control[1] == 0, "detached checkpoints skip the timer");
     testing.expect(pump(first) && checkpoint(first) && !cancelled(first), "clear restores ordinary compilation for the reused context");
 }

@@ -1,0 +1,152 @@
+// Legacy format retained for compatibility and cost comparisons only.
+yobu "kiso/array";
+yobu "kiso/encoding/binary";
+yobu "kiso/string";
+yobu "selfhost/lexer";
+yobu "selfhost/parser";
+
+waza kind_from_code(code: int64) -> parser.NodeKind {
+    moshi (code == 0) { kaesu parser.NodeKind.Program(); }
+    moshi (code == 1) { kaesu parser.NodeKind.ImportStatement(); }
+    moshi (code == 2) { kaesu parser.NodeKind.ConstStatement(); }
+    moshi (code == 3) { kaesu parser.NodeKind.ExpressionStatement(); }
+    moshi (code == 4) { kaesu parser.NodeKind.Identifier(); }
+    moshi (code == 5) { kaesu parser.NodeKind.IntegerLiteral(); }
+    moshi (code == 6) { kaesu parser.NodeKind.FloatLiteral(); }
+    moshi (code == 7) { kaesu parser.NodeKind.RuneLiteral(); }
+    moshi (code == 8) { kaesu parser.NodeKind.StringLiteral(); }
+    moshi (code == 9) { kaesu parser.NodeKind.BooleanLiteral(); }
+    moshi (code == 10) { kaesu parser.NodeKind.NilLiteral(); }
+    moshi (code == 11) { kaesu parser.NodeKind.InfixExpression(); }
+    moshi (code == 12) { kaesu parser.NodeKind.PrefixExpression(); }
+    moshi (code == 13) { kaesu parser.NodeKind.GroupedExpression(); }
+    moshi (code == 14) { kaesu parser.NodeKind.LetStatement(); }
+    moshi (code == 15) { kaesu parser.NodeKind.AssignStatement(); }
+    moshi (code == 16) { kaesu parser.NodeKind.IndexAssignStatement(); }
+    moshi (code == 17) { kaesu parser.NodeKind.BlockStatement(); }
+    moshi (code == 18) { kaesu parser.NodeKind.IfStatement(); }
+    moshi (code == 19) { kaesu parser.NodeKind.WhileStatement(); }
+    moshi (code == 20) { kaesu parser.NodeKind.BreakStatement(); }
+    moshi (code == 21) { kaesu parser.NodeKind.ContinueStatement(); }
+    moshi (code == 22) { kaesu parser.NodeKind.CallExpression(); }
+    moshi (code == 23) { kaesu parser.NodeKind.TypeApplyExpression(); }
+    moshi (code == 24) { kaesu parser.NodeKind.ConversionExpression(); }
+    moshi (code == 25) { kaesu parser.NodeKind.ArrayLiteral(); }
+    moshi (code == 26) { kaesu parser.NodeKind.IndexExpression(); }
+    moshi (code == 27) { kaesu parser.NodeKind.FieldExpression(); }
+    moshi (code == 28) { kaesu parser.NodeKind.StructLiteral(); }
+    moshi (code == 29) { kaesu parser.NodeKind.FieldValue(); }
+    moshi (code == 30) { kaesu parser.NodeKind.EnumLiteral(); }
+    moshi (code == 31) { kaesu parser.NodeKind.ReturnStatement(); }
+    moshi (code == 32) { kaesu parser.NodeKind.FunctionStatement(); }
+    moshi (code == 33) { kaesu parser.NodeKind.FunctionLiteral(); }
+    moshi (code == 34) { kaesu parser.NodeKind.StructStatement(); }
+    moshi (code == 35) { kaesu parser.NodeKind.EnumVariant(); }
+    moshi (code == 36) { kaesu parser.NodeKind.EnumStatement(); }
+    moshi (code == 37) { kaesu parser.NodeKind.MatchArm(); }
+    moshi (code == 38) { kaesu parser.NodeKind.MatchStatement(); }
+    moshi (code == 39) { kaesu parser.NodeKind.TypeName(); }
+    moshi (code == 40) { kaesu parser.NodeKind.ArrayType(); }
+    moshi (code == 41) { kaesu parser.NodeKind.NullableType(); }
+    moshi (code == 42) { kaesu parser.NodeKind.FunctionType(); }
+    moshi (code == 43) { kaesu parser.NodeKind.Parameter(); }
+    moshi (code == 44) { kaesu parser.NodeKind.TypeParameter(); }
+    moshi (code == 45) { kaesu parser.NodeKind.StructField(); }
+    kaesu parser.NodeKind.Program();
+}
+
+waza write_position(out: AstWriter, pos: lexer.Position) -> unit {
+    write_int(out, pos.offset);
+    write_int(out, pos.line);
+    write_int(out, pos.column);
+}
+
+waza encode_ast(parsed: parser.ParseResult) -> []uint8 {
+    kaku out = AstWriter { bytes: [], word: [0, 0, 0, 0, 0, 0, 0, 0] };
+    write_int(out, parsed.root);
+    write_int(out, len(parsed.ast.nodes));
+    kaku at = 0;
+    aida (at < len(parsed.ast.nodes)) {
+        kaku node = parsed.ast.nodes[at];
+        write_int(out, parser.node_kind_code(node.kind));
+        write_int(out, node.integer);
+        write_int(out, node.operator);
+        kaku flag = 0;
+        moshi (node.flag) { flag = 1; }
+        write_int(out, flag);
+        write_text(out, node.text);
+        write_text(out, node.extra);
+        write_position(out, node.span.start);
+        write_position(out, node.span.end);
+        write_int(out, len(node.children));
+        kaku child = 0;
+        aida (child < len(node.children)) {
+            write_int(out, node.children[child]);
+            child = child + 1;
+        }
+        at = at + 1;
+    }
+    kaesu out.bytes;
+}
+
+kata AstReader { data: []uint8; offset: []int64; failed: []bool; }
+
+waza read_int(input: AstReader) -> int64 {
+    kaku result = binary.read_i64_le(input.data, input.offset[0]);
+    moshi (result.error != mu) { input.failed[0] = hai; kaesu 0; }
+    input.offset[0] = input.offset[0] + 8;
+    kaesu result.value;
+}
+
+waza read_text(input: AstReader) -> string {
+    kaku count = read_int(input);
+    kaku start = input.offset[0];
+    moshi (count < 0 || count > len(input.data) - start) { input.failed[0] = hai; kaesu ""; }
+    input.offset[0] = start + count;
+    kaku bytes = array.with_capacity[uint8](count);
+    kaku at = start;
+    aida (at < start + count) { array.push(bytes, input.data[at]); at = at + 1; }
+    kaku value = string.from_utf8(bytes);
+    moshi (value == mu) { input.failed[0] = hai; kaesu ""; }
+    kaesu value;
+}
+
+waza read_position(input: AstReader) -> lexer.Position {
+    kaku offset = read_int(input);
+    kaku line = read_int(input);
+    kaku column = read_int(input);
+    kaesu lexer.Position { offset: offset, line: line, column: column };
+}
+
+waza decode_ast(data: []uint8) -> parser.ParseResult? {
+    kaku input = AstReader { data: data, offset: [0], failed: [iie] };
+    kaku root = read_int(input);
+    kaku count = read_int(input);
+    moshi (root < 0 || root >= count || count > len(data) / 104) { kaesu mu; }
+    kaku nodes: []parser.Node = [];
+    aida (len(nodes) < count && !input.failed[0]) {
+        kaku code = read_int(input);
+        kaku number = read_int(input);
+        kaku operator = read_int(input);
+        kaku flag = read_int(input);
+        kaku name = read_text(input);
+        kaku extra = read_text(input);
+        kaku start = read_position(input);
+        kaku end = read_position(input);
+        kaku size = read_int(input);
+        moshi (code < 0 || code > 45 || flag < 0 || flag > 1 || size < 0 ||
+            size > (len(data) - input.offset[0]) / 8) { kaesu mu; }
+        kaku children: []int64 = [];
+        aida (len(children) < size) {
+            kaku child = read_int(input);
+            moshi (child < 0 || child >= len(nodes)) { kaesu mu; }
+            array.push(children, child);
+        }
+        array.push(nodes, parser.Node {
+            kind: kind_from_code(code), text: name, extra: extra, integer: number, operator: operator,
+            flag: flag == 1, children: children, span: parser.SourceSpan { start: start, end: end }
+        });
+    }
+    moshi (input.failed[0] || input.offset[0] != len(data)) { kaesu mu; }
+    kaesu parser.ParseResult { ast: parser.AstArena { nodes: nodes }, root: root, tokens: [], errors: [] };
+}

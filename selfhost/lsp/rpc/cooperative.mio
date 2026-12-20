@@ -15,7 +15,8 @@ kata Transport {
     cancellation_scanned: []int64;
 }
 waza transport(work: progress.Context, input: fs.File, output: fs.File) -> Transport {
-    kaesu Transport {input:input,output:output,pending:work.frames,error:[""],ended:[iie],current_id:[""],current_method:[""],generation:[0],cancellation_scanned:[0]};
+    progress.attach(work, input);
+    kaesu Transport {input:input,output:output,pending:work.service[0].frames,error:[""],ended:[iie],current_id:[""],current_method:[""],generation:[0],cancellation_scanned:[0]};
 }
 waza semantic_method(method: string) -> bool {
     kaesu navigation_method(method) || method=="workspace/symbol";
@@ -60,20 +61,20 @@ waza service_pending_cancellations(state: Session, io: Transport) -> unit {
 }
 // sync_transport mirrors the context's transport plane into session bookkeeping.
 waza sync_transport(work: progress.Context, io: Transport) -> unit {
-    moshi (work.text[1] != "") { io.error[0] = work.text[1]; }
-    moshi (work.ended[0]) { io.ended[0] = hai; }
+    moshi (work.service[0].text[1] != "") { io.error[0] = work.service[0].text[1]; }
+    moshi (work.service[0].buffer.ended[0]) { io.ended[0] = hai; }
 }
 waza pump_transport(state: Session, io: Transport) -> bool {
     service_pending_cancellations(state,io);
     // The checkpoint poll reads bounded stdin batches, frames them and marks
     // cancellation or content changes for the request under service.
-    kaku keep = progress.service_tick(state.work);
+    kaku keep = progress.service_tick(state.work.service[0]);
     // Service frames bypassed the ordered queue at arrival; dispatch now.
     kaku at=0;
-    aida(at<len(state.work.ready)){
-        kaku reply=dispatch(state,state.work.ready[at]);send_messages(io,reply.messages);at=at+1;
+    aida(at<len(state.work.service[0].ready)){
+        kaku reply=dispatch(state,state.work.service[0].ready[at]);send_messages(io,reply.messages);at=at+1;
     }
-    array.truncate(state.work.ready,0);
+    array.truncate(state.work.service[0].ready,0);
     sync_transport(state.work,io);
     moshi(io.error[0]!=""){kaesu iie;}
     moshi(semantic_method(io.current_method[0]) && has_cancelled(state,io.current_id[0])){kaesu iie;}
@@ -82,7 +83,7 @@ waza pump_transport(state: Session, io: Transport) -> bool {
     kaesu hai;
 }
 waza take_pending(state: Session, io: Transport) -> []uint8 {
-    kaku result=progress.take_frame(state.work);
+    kaku result=progress.take_frame(state.work.service[0]);
     moshi(io.cancellation_scanned[0]>0){io.cancellation_scanned[0]=io.cancellation_scanned[0]-1;}
     kaesu result;
 }
@@ -96,7 +97,7 @@ waza serve_cooperative(state: Session, io: Transport) -> ServeResult {
             io.current_id[0]=json.render(document,json.member(document,document.root,"id"));
             io.current_method[0]=json.text(document,json.member(document,document.root,"method"));
             io.generation[0]=state.schedule[2];
-            progress.track(state.work,io.current_id[0],request_kind(io.current_method[0]),has_cancelled(state,io.current_id[0]));
+            progress.track(state.work.service[0],io.current_id[0],request_kind(io.current_method[0]),has_cancelled(state,io.current_id[0]));
             kaku reply=dispatch(state,payload);
             // Also observe cancellation arriving after the final compiler
             // checkpoint, before any semantic response is written.
@@ -118,14 +119,14 @@ waza serve_cooperative(state: Session, io: Transport) -> ServeResult {
             kaku now=os.monotonic_ms();
             moshi(state.schedule[1]<=now){
                 io.current_method[0]="$diagnostics";io.generation[0]=state.schedule[2];progress.begin(state.work);
-                progress.track(state.work,"",request_kind("$diagnostics"),iie);
+                progress.track(state.work.service[0],"",request_kind("$diagnostics"),iie);
                 kaku messages=analyze_pending(state);send_messages(io,messages);
                 moshi(io.error[0]!=""){kaesu ServeResult {status:1,error:io.error[0]};}
                 tsuzuku;
             }
             waiting=state.schedule[1]-now;moshi(waiting>2147483647){waiting=2147483647;}
         }
-        kaku ready=progress.wait(state.work,waiting);
+        kaku ready=progress.wait(state.work.service[0],waiting);
         sync_transport(state.work,io);
         moshi(ready<0){moshi(ready== -4){tsuzuku;}kaesu ServeResult {status:1,error:"lsp: stdin wait failed"};}
     }
