@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-CACHE_FILES = {".shio-owner", ".shio_log", "interfaces.mioi", "frontend.mochi", "native"}
+CACHE_FILES = {".shio-owner", ".shio_log", ".shio_sources", "interfaces.mioi", "frontend.mochi", "native"}
 
 
 def bucket(root):
@@ -54,7 +54,19 @@ def main():
         full = build()
         assert build("--incremental") == full
         assert build("--incremental", output="second", expected_hit=True) == full
-        bucket(default)
+        manifest = bucket(default) / ".shio_sources"
+        if hasattr(os, "mkfifo"):
+            source = project / "main.mio"
+            source.unlink()
+            os.mkfifo(source)
+            run("build", "main.mio", "--bunko-root", str(ROOT / "bunko"), "--incremental", status=1)
+            source.unlink()
+            source.write_text("chant(42);\n", encoding="utf-8")
+            manifest.unlink()
+            os.mkfifo(manifest)
+            assert build("--incremental", expected_hit=True) == full
+            assert manifest.is_fifo()
+            manifest.unlink()
         assert {file.name for file in project.iterdir()} == {"main.mio", "app", "second"}
         run("clean", "--cache")
         assert not list(default.iterdir()), default
