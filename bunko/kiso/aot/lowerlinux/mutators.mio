@@ -1,3 +1,4 @@
+yobu "kiso/aot/pe";
 yobu "kiso/aot/elf";
 yobu "kiso/aot/x86_64";
 yobu "kiso/array";
@@ -51,7 +52,6 @@ koukai teisu darwin_ulock_wake_sys = 33554948;   // 0x2000000 | 516 (SYS_ulock_w
 koukai teisu darwin_ul_compare_and_wait = 1;     // UL_COMPARE_AND_WAIT (32-bit)
 koukai teisu darwin_ulf_wake_all = 256;          // ULF_WAKE_ALL
 teisu darwin_pthread_detached = 2;               // PTHREAD_CREATE_DETACHED
-teisu darwin_record_page_bytes = 4096;
 
 koukai waza darwin_thread_symbols() -> []string {
     kaesu [
@@ -108,15 +108,56 @@ koukai teisu clone_flags = 4001536;      // VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|S
 
 koukai waza mutators_enabled(code: x86_64.Assembler) -> bool { kaesu x86_64.label_offset(code, "mutators") >= 0; }
 
-waza mut_state_address() -> int64 { kaesu elf.data_base + 3600; }
+koukai teisu windows_data_rva = 4096;
+koukai waza windows_threads(code: x86_64.Assembler) -> bool {
+    kaesu x86_64.label_offset(code, "windows_threads") >= 0;
+}
 
-// 调用 [mut_state_address() + mut_darwin_imports + slot * 8]，自动保证 System V AMD64 ABI 16 字节栈对齐。
+waza emit_heap_address(code: x86_64.Assembler, dst: int64, elf_address: int64) -> unit {
+    moshi (windows_threads(code)) {
+        x86_64.mov_ri(code, dst, pe.image_base + windows_data_rva + elf_address - elf.data_base);
+    } sore {
+        x86_64.mov_data(code, dst, elf_address);
+    }
+}
+
+waza mut_state_address(code: x86_64.Assembler) -> int64 {
+    moshi (windows_threads(code)) { kaesu pe.image_base + windows_data_rva + 3600; }
+    kaesu elf.data_base + 3600;
+}
+
+// rsi = 长度，rax = 地址或负错误码。
+waza emit_mut_map(code: x86_64.Assembler, size: int64, flags: int64) -> unit {
+    x86_64.mov_ri(code, x86_64.rsi, size);
+    moshi (windows_threads(code)) {
+        x86_64.call(code, "rt.win_mut_map");
+    } sore {
+        x86_64.mov_ri(code, x86_64.rdi, 0);
+        x86_64.mov_ri(code, x86_64.rdx, 3);
+        x86_64.mov_ri(code, x86_64.r10, flags);
+        x86_64.mov_ri(code, x86_64.r8, -1);
+        x86_64.mov_ri(code, x86_64.r9, 0);
+        x86_64.mov_eax_imm(code, 9);
+        x86_64.syscall(code);
+    }
+}
+
+waza emit_mut_unmap(code: x86_64.Assembler) -> unit {
+    moshi (windows_threads(code)) {
+        x86_64.call(code, "rt.win_mut_unmap");
+    } sore {
+        x86_64.mov_eax_imm(code, 11);
+        x86_64.syscall(code);
+    }
+}
+
+// 调用 [mut_state_address(code) + mut_darwin_imports + slot * 8]，自动保证 System V AMD64 ABI 16 字节栈对齐。
 // 依赖调用者预先装填参数寄存器 rdi/rsi/rdx/rcx；返回后 rax 保留 C 返回值，rbx 保持不变。
 waza emit_darwin_import_call(code: x86_64.Assembler, slot: int64) -> unit {
     x86_64.push_r(code, x86_64.rbx);
     x86_64.mov_rr(code, x86_64.rbx, x86_64.rsp);
     x86_64.and_ri(code, x86_64.rsp, -16);
-    x86_64.mov_ri(code, x86_64.r11, mut_state_address());
+    x86_64.mov_ri(code, x86_64.r11, mut_state_address(code));
     x86_64.call_memory(code, x86_64.r11, mut_darwin_imports + slot * 8);
     x86_64.mov_rr(code, x86_64.rsp, x86_64.rbx);
     x86_64.pop_r(code, x86_64.rbx);
@@ -145,7 +186,7 @@ waza emit_darwin_ulock_wake(code: x86_64.Assembler, addr_reg: int64, wake_all: b
 
 // 获取当前 Mutator 记录。Darwin 保留 EFLAGS 和除 dst 外的通用寄存器，与 Linux 的 fs:[0] 读取一致。
 waza fs_self(code: x86_64.Assembler, dst: int64) -> unit {
-    moshi (darwin_threads(code)) {
+    moshi (darwin_threads(code) || windows_threads(code)) {
         x86_64.byte(code, 156); // pushfq
         kaku saved = [x86_64.r11, x86_64.r10, x86_64.r9, x86_64.r8, x86_64.rdi, x86_64.rsi, x86_64.rdx, x86_64.rcx, x86_64.rax];
         kaku i = 0;
@@ -153,9 +194,13 @@ waza fs_self(code: x86_64.Assembler, dst: int64) -> unit {
             x86_64.push_r(code, saved[i]);
             i = i + 1;
         }
-        x86_64.mov_ri(code, x86_64.rdi, mut_state_address());
-        x86_64.mov_load(code, x86_64.rdi, x86_64.rdi, mut_darwin_key);
-        emit_darwin_import_call(code, 1); // _pthread_getspecific
+        moshi (windows_threads(code)) {
+            x86_64.call(code, "rt.win_tls_get");
+        } sore {
+            x86_64.mov_ri(code, x86_64.rdi, mut_state_address(code));
+            x86_64.mov_load(code, x86_64.rdi, x86_64.rdi, mut_darwin_key);
+            emit_darwin_import_call(code, 1); // _pthread_getspecific
+        }
         moshi (dst != x86_64.rax) {
             x86_64.mov_rr(code, dst, x86_64.rax);
         }
@@ -193,25 +238,41 @@ waza emit_lock_futex(code: x86_64.Assembler, operation: int64, value: int64) -> 
     x86_64.push_r(code, x86_64.rsi);
     x86_64.push_r(code, x86_64.r10);
     x86_64.push_r(code, x86_64.r11);
-    moshi (darwin_threads(code)) {
+    moshi (windows_threads(code)) {
         x86_64.push_r(code, x86_64.rdx);
-        x86_64.push_r(code, x86_64.rcx);
+        x86_64.push_r(code, x86_64.r8);
+        x86_64.push_r(code, x86_64.r9);
+        x86_64.mov_rr(code, x86_64.rdi, x86_64.rcx);
         moshi (operation == 128) {
-            x86_64.mov_rr(code, x86_64.rsi, x86_64.rcx);
             x86_64.mov_ri(code, x86_64.rdx, value);
-            emit_darwin_ulock_wait(code, x86_64.rsi, x86_64.rdx);
+            x86_64.call(code, "rt.win_wait32");
         } sore {
-            emit_darwin_ulock_wake(code, x86_64.rcx, value > 1);
+            x86_64.call(code, "rt.win_wake_one");
         }
-        x86_64.pop_r(code, x86_64.rcx);
+        x86_64.pop_r(code, x86_64.r9);
+        x86_64.pop_r(code, x86_64.r8);
         x86_64.pop_r(code, x86_64.rdx);
     } sore {
-        x86_64.mov_rr(code, x86_64.rdi, x86_64.rcx);
-        x86_64.mov_ri(code, x86_64.rsi, operation);
-        x86_64.mov_ri(code, x86_64.rdx, value);
-        x86_64.xor_rr(code, x86_64.r10, x86_64.r10);
-        x86_64.mov_eax_imm(code, 202);
-        x86_64.syscall(code);
+        moshi (darwin_threads(code)) {
+            x86_64.push_r(code, x86_64.rdx);
+            x86_64.push_r(code, x86_64.rcx);
+            moshi (operation == 128) {
+                x86_64.mov_rr(code, x86_64.rsi, x86_64.rcx);
+                x86_64.mov_ri(code, x86_64.rdx, value);
+                emit_darwin_ulock_wait(code, x86_64.rsi, x86_64.rdx);
+            } sore {
+                emit_darwin_ulock_wake(code, x86_64.rcx, value > 1);
+            }
+            x86_64.pop_r(code, x86_64.rcx);
+            x86_64.pop_r(code, x86_64.rdx);
+        } sore {
+            x86_64.mov_rr(code, x86_64.rdi, x86_64.rcx);
+            x86_64.mov_ri(code, x86_64.rsi, operation);
+            x86_64.mov_ri(code, x86_64.rdx, value);
+            x86_64.xor_rr(code, x86_64.r10, x86_64.r10);
+            x86_64.mov_eax_imm(code, 202);
+            x86_64.syscall(code);
+        }
     }
     x86_64.pop_r(code, x86_64.r11);
     x86_64.pop_r(code, x86_64.r10);
@@ -225,7 +286,7 @@ waza emit_lock_futex(code: x86_64.Assembler, operation: int64, value: int64) -> 
 waza emit_lock_routines(code: x86_64.Assembler) -> unit {
     x86_64.label(code, "rt.mut_lock_acquire");
     x86_64.push_r(code, x86_64.rax);
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address() + mut_lock);
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code) + mut_lock);
     x86_64.xor_rr(code, x86_64.rax, x86_64.rax);
     x86_64.mov_ri(code, x86_64.rdx, 1);
     x86_64.lock_cmpxchg32(code, x86_64.rcx, x86_64.rdx);
@@ -249,14 +310,14 @@ waza emit_lock_routines(code: x86_64.Assembler) -> unit {
     x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
     x86_64.jcc(code, x86_64.cc_e, "rt.mut_lock_acquire.done");
     emit_lock_futex(code, 128, 2);  // FUTEX_WAIT_PRIVATE
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address() + mut_lock);
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code) + mut_lock);
     x86_64.jmp(code, "rt.mut_lock_acquire.contended");
     x86_64.label(code, "rt.mut_lock_acquire.done");
     x86_64.pop_r(code, x86_64.rax);
     x86_64.ret(code);
 
     x86_64.label(code, "rt.mut_lock_release");
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address() + mut_lock);
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code) + mut_lock);
     x86_64.xor_rr(code, x86_64.rdx, x86_64.rdx);
     x86_64.xchg_store32(code, x86_64.rcx, x86_64.rdx);
     x86_64.cmp_ri(code, x86_64.rdx, 2);
@@ -358,44 +419,42 @@ waza emit_alloc_wrapper(code: x86_64.Assembler, gc_threshold: int64) -> unit {
 // rt.mut_init: register the main thread (record in the collector state area) and point FS at it.
 waza emit_mut_init(code: x86_64.Assembler) -> unit {
     x86_64.label(code, "rt.mut_init");
-    x86_64.mov_ri(code, x86_64.rdi, mut_state_address() + mut_main_record);
+    x86_64.mov_ri(code, x86_64.rdi, mut_state_address(code) + mut_main_record);
     x86_64.mov_store(code, x86_64.rdi, rec_self, x86_64.rdi);
-    x86_64.mov_ri(code, x86_64.rdx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rdx, mut_state_address(code));
     x86_64.mov_store(code, x86_64.rdx, mut_registry, x86_64.rdi);
     x86_64.mov_ri(code, x86_64.rax, 1);
     x86_64.mov_store(code, x86_64.rdx, mut_count, x86_64.rax);
-    moshi (darwin_threads(code)) {
-        x86_64.push_r(code, x86_64.rdi);                 // 保存 main record
-        x86_64.mov_ri(code, x86_64.rdi, mut_state_address() + mut_darwin_key);
-        x86_64.xor_rr(code, x86_64.rsi, x86_64.rsi);
-        emit_darwin_import_call(code, 0);                // _pthread_key_create(&key, NULL)
-        x86_64.test_rr(code, x86_64.rax, x86_64.rax);
-        x86_64.jcc(code, x86_64.cc_ne, "rt.mut_tls_failed");
-        x86_64.pop_r(code, x86_64.rsi);
-        x86_64.mov_ri(code, x86_64.rdi, mut_state_address());
-        x86_64.mov_load(code, x86_64.rdi, x86_64.rdi, mut_darwin_key);
-        emit_darwin_import_call(code, 2);                // _pthread_setspecific(key, main_record)
-        x86_64.test_rr(code, x86_64.rax, x86_64.rax);
-        x86_64.jcc(code, x86_64.cc_ne, "rt.mut_tls_failed");
+    moshi (windows_threads(code)) {
+        x86_64.call(code, "rt.win_tls_init");
+        x86_64.call(code, "rt.win_tls_set");
     } sore {
-        x86_64.mov_rr(code, x86_64.rsi, x86_64.rdi);
-        x86_64.mov_ri(code, x86_64.rdi, 4098);           // ARCH_SET_FS
-        x86_64.mov_eax_imm(code, 158);                   // arch_prctl
-        x86_64.syscall(code);
+        moshi (darwin_threads(code)) {
+            x86_64.push_r(code, x86_64.rdi);                 // 保存 main record
+            x86_64.mov_ri(code, x86_64.rdi, mut_state_address(code) + mut_darwin_key);
+            x86_64.xor_rr(code, x86_64.rsi, x86_64.rsi);
+            emit_darwin_import_call(code, 0);                // _pthread_key_create(&key, NULL)
+            x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+            x86_64.jcc(code, x86_64.cc_ne, "rt.mut_tls_failed");
+            x86_64.pop_r(code, x86_64.rsi);
+            x86_64.mov_ri(code, x86_64.rdi, mut_state_address(code));
+            x86_64.mov_load(code, x86_64.rdi, x86_64.rdi, mut_darwin_key);
+            emit_darwin_import_call(code, 2);                // _pthread_setspecific(key, main_record)
+            x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+            x86_64.jcc(code, x86_64.cc_ne, "rt.mut_tls_failed");
+        } sore {
+            x86_64.mov_rr(code, x86_64.rsi, x86_64.rdi);
+            x86_64.mov_ri(code, x86_64.rdi, 4098);           // ARCH_SET_FS
+            x86_64.mov_eax_imm(code, 158);                   // arch_prctl
+            x86_64.syscall(code);
+        }
     }
     // the handle table: a failed mapping leaves it null and every thread_start then reports ENOMEM
-    x86_64.mov_ri(code, x86_64.rdi, 0);
-    x86_64.mov_ri(code, x86_64.rsi, thread_slots * 16);
-    x86_64.mov_ri(code, x86_64.rdx, 3);
-    x86_64.mov_ri(code, x86_64.r10, 34);
-    x86_64.mov_ri(code, x86_64.r8, -1);
-    x86_64.mov_ri(code, x86_64.r9, 0);
-    x86_64.mov_eax_imm(code, 9);
-    x86_64.syscall(code);
+    emit_mut_map(code, thread_slots * 16, 34);
     x86_64.mov_ri(code, x86_64.rcx, -4096);
     x86_64.cmp_rr(code, x86_64.rax, x86_64.rcx);
     x86_64.jcc(code, x86_64.cc_ae, "rt.mut_init.done");
-    x86_64.mov_ri(code, x86_64.rdx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rdx, mut_state_address(code));
     x86_64.mov_store(code, x86_64.rdx, mut_table, x86_64.rax);
     x86_64.label(code, "rt.mut_init.done");
     x86_64.ret(code);
@@ -419,21 +478,27 @@ waza emit_park(code: x86_64.Assembler) -> unit {
     x86_64.lea(code, x86_64.rdi, x86_64.rax, rec_state);
     x86_64.mov_ri(code, x86_64.rdx, 1);
     x86_64.xchg_store(code, x86_64.rdi, x86_64.rdx);
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, mut_stop);
     x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
     x86_64.jcc(code, x86_64.cc_e, "rt.gc.park.resume");
-    moshi (darwin_threads(code)) {
-        x86_64.mov_ri(code, x86_64.rsi, mut_state_address() + mut_stop);
+    moshi (windows_threads(code)) {
+        x86_64.mov_ri(code, x86_64.rdi, mut_state_address(code) + mut_stop);
         x86_64.mov_ri(code, x86_64.rdx, 1);
-        emit_darwin_ulock_wait(code, x86_64.rsi, x86_64.rdx);
+        x86_64.call(code, "rt.win_wait64");
     } sore {
-        x86_64.mov_ri(code, x86_64.rdi, mut_state_address() + mut_stop);
-        x86_64.mov_ri(code, x86_64.rsi, 128);            // FUTEX_WAIT_PRIVATE
-        x86_64.mov_ri(code, x86_64.rdx, 1);
-        x86_64.mov_ri(code, x86_64.r10, 0);
-        x86_64.mov_eax_imm(code, 202);
-        x86_64.syscall(code);
+        moshi (darwin_threads(code)) {
+            x86_64.mov_ri(code, x86_64.rsi, mut_state_address(code) + mut_stop);
+            x86_64.mov_ri(code, x86_64.rdx, 1);
+            emit_darwin_ulock_wait(code, x86_64.rsi, x86_64.rdx);
+        } sore {
+            x86_64.mov_ri(code, x86_64.rdi, mut_state_address(code) + mut_stop);
+            x86_64.mov_ri(code, x86_64.rsi, 128);            // FUTEX_WAIT_PRIVATE
+            x86_64.mov_ri(code, x86_64.rdx, 1);
+            x86_64.mov_ri(code, x86_64.r10, 0);
+            x86_64.mov_eax_imm(code, 202);
+            x86_64.syscall(code);
+        }
     }
     fs_self(code, x86_64.rax);
     x86_64.jmp(code, "rt.gc.park.again");
@@ -441,7 +506,7 @@ waza emit_park(code: x86_64.Assembler) -> unit {
     x86_64.lea(code, x86_64.rdi, x86_64.rax, rec_state);
     x86_64.mov_ri(code, x86_64.rdx, 0);
     x86_64.xchg_store(code, x86_64.rdi, x86_64.rdx);
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, mut_stop);
     x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
     x86_64.jcc(code, x86_64.cc_ne, "rt.gc.park.again");
@@ -478,7 +543,7 @@ waza emit_blocking_region(code: x86_64.Assembler) -> unit {
     x86_64.lea(code, x86_64.rdi, x86_64.rax, rec_state);
     x86_64.mov_ri(code, x86_64.rdx, 0);
     x86_64.xchg_store(code, x86_64.rdi, x86_64.rdx);
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, mut_stop);
     x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
     x86_64.jcc(code, x86_64.cc_e, "rt.blk_leave.running");
@@ -524,12 +589,12 @@ waza emit_chain_scan(code: x86_64.Assembler) -> unit {
 }
 
 // rt.gc (mutator mode): called from a poll site; [rsp] = call-site id, rbp = the polling frame.
-koukai waza emit_collect_mutators(code: x86_64.Assembler) -> unit {
+koukai waza emit_collect_mutators(code: x86_64.Assembler, globals_address: int64) -> unit {
     x86_64.label(code, "rt.gc");
     x86_64.mov_load(code, x86_64.r11, x86_64.rsp, 0);
     x86_64.mov_rr(code, x86_64.r10, x86_64.rbp);
     x86_64.label(code, "rt.gc.retry");
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.rax, x86_64.rcx, mut_stop);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_ne, "rt.gc.park");
@@ -538,7 +603,7 @@ koukai waza emit_collect_mutators(code: x86_64.Assembler) -> unit {
     x86_64.cmp_rr(code, x86_64.rax, x86_64.rdx);
     x86_64.jcc(code, x86_64.cc_b, "rt.gc.out");
     // become the collector
-    x86_64.mov_ri(code, x86_64.rdi, mut_state_address() + mut_stop);
+    x86_64.mov_ri(code, x86_64.rdi, mut_state_address(code) + mut_stop);
     x86_64.mov_ri(code, x86_64.rax, 0);
     x86_64.mov_ri(code, x86_64.rdx, 1);
     x86_64.lock_cmpxchg(code, x86_64.rdi, x86_64.rdx);
@@ -550,7 +615,7 @@ koukai waza emit_collect_mutators(code: x86_64.Assembler) -> unit {
     x86_64.mov_store(code, x86_64.rsi, rec_state, x86_64.rdx);
     // wait until no other registered mutator is running
     x86_64.label(code, "rt.gc.wait");
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, mut_registry);
     x86_64.label(code, "rt.gc.wait_scan");
     x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
@@ -564,12 +629,16 @@ koukai waza emit_collect_mutators(code: x86_64.Assembler) -> unit {
     x86_64.mov_load(code, x86_64.rdx, x86_64.rdx, rec_next);
     x86_64.jmp(code, "rt.gc.wait_scan");
     x86_64.label(code, "rt.gc.wait_yield");
-    moshi (darwin_threads(code)) {
-        x86_64.byte(code, 243);                          // pause
-        x86_64.byte(code, 144);
+    moshi (windows_threads(code)) {
+        x86_64.call(code, "rt.win_mut_yield");
     } sore {
-        x86_64.mov_eax_imm(code, 24);                    // sched_yield
-        x86_64.syscall(code);
+        moshi (darwin_threads(code)) {
+            x86_64.byte(code, 243);                          // pause
+            x86_64.byte(code, 144);
+        } sore {
+            x86_64.mov_eax_imm(code, 24);                    // sched_yield
+            x86_64.syscall(code);
+        }
     }
     fs_self(code, x86_64.rsi);
     x86_64.jmp(code, "rt.gc.wait");
@@ -578,7 +647,7 @@ koukai waza emit_collect_mutators(code: x86_64.Assembler) -> unit {
     x86_64.lea_label(code, x86_64.rsi, "rt.globals_map");
     x86_64.mov_load(code, x86_64.r9, x86_64.rsi, 0);
     x86_64.add_ri(code, x86_64.rsi, 8);
-    x86_64.mov_ri(code, x86_64.r8, globals_base());
+    x86_64.mov_ri(code, x86_64.r8, globals_address);
     x86_64.label(code, "rt.mgc.globals");
     x86_64.test_rr(code, x86_64.r9, x86_64.r9);
     x86_64.jcc(code, x86_64.cc_e, "rt.mgc.threads");
@@ -594,7 +663,7 @@ koukai waza emit_collect_mutators(code: x86_64.Assembler) -> unit {
     x86_64.jmp(code, "rt.mgc.globals");
     // roots 2: every registered mutator: its entry closure, and (for the others) the frame chain it published
     x86_64.label(code, "rt.mgc.threads");
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.r9, x86_64.rcx, mut_registry);
     x86_64.label(code, "rt.mgc.thread_loop");
     x86_64.test_rr(code, x86_64.r9, x86_64.r9);
@@ -621,7 +690,7 @@ koukai waza emit_collect_mutators(code: x86_64.Assembler) -> unit {
     x86_64.label(code, "rt.mgc.marked");
     x86_64.call(code, "rt.gc_drain");
     // Make each unallocated tail a valid block before the linear heap walk.
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.rcx, x86_64.rcx, mut_registry);
     x86_64.label(code, "rt.mgc.tlab_loop");
     x86_64.test_rr(code, x86_64.rcx, x86_64.rcx);
@@ -635,19 +704,23 @@ koukai waza emit_collect_mutators(code: x86_64.Assembler) -> unit {
     fs_self(code, x86_64.rsi);
     x86_64.mov_ri(code, x86_64.rdx, 0);
     x86_64.mov_store(code, x86_64.rsi, rec_state, x86_64.rdx);
-    x86_64.mov_ri(code, x86_64.rdi, mut_state_address() + mut_want);
+    x86_64.mov_ri(code, x86_64.rdi, mut_state_address(code) + mut_want);
     x86_64.mov_store(code, x86_64.rdi, 0, x86_64.rdx);   // no collection wanted any more (the sweep reset the volume)
-    x86_64.mov_ri(code, x86_64.rdi, mut_state_address() + mut_stop);
+    x86_64.mov_ri(code, x86_64.rdi, mut_state_address(code) + mut_stop);
     x86_64.xchg_store(code, x86_64.rdi, x86_64.rdx);     // stop = 0 (sequentially consistent)
-    moshi (darwin_threads(code)) {
-        x86_64.mov_ri(code, x86_64.rsi, mut_state_address() + mut_stop);
-        emit_darwin_ulock_wake(code, x86_64.rsi, hai);
+    moshi (windows_threads(code)) {
+        x86_64.call(code, "rt.win_wake_all");
     } sore {
-        x86_64.mov_ri(code, x86_64.rdi, mut_state_address() + mut_stop);
-        x86_64.mov_ri(code, x86_64.rsi, 129);            // FUTEX_WAKE_PRIVATE
-        x86_64.mov_ri(code, x86_64.rdx, 2147483647);
-        x86_64.mov_eax_imm(code, 202);
-        x86_64.syscall(code);
+        moshi (darwin_threads(code)) {
+            x86_64.mov_ri(code, x86_64.rsi, mut_state_address(code) + mut_stop);
+            emit_darwin_ulock_wake(code, x86_64.rsi, hai);
+        } sore {
+            x86_64.mov_ri(code, x86_64.rdi, mut_state_address(code) + mut_stop);
+            x86_64.mov_ri(code, x86_64.rsi, 129);            // FUTEX_WAKE_PRIVATE
+            x86_64.mov_ri(code, x86_64.rdx, 2147483647);
+            x86_64.mov_eax_imm(code, 202);
+            x86_64.syscall(code);
+        }
     }
     x86_64.label(code, "rt.gc.out");
     x86_64.ret(code);
@@ -662,7 +735,7 @@ waza emit_slot_routines(code: x86_64.Assembler) -> unit {
     // rt.mut_slot_alloc -> rax = handle, or -11 (EAGAIN: all slots in use) / -12 (ENOMEM: no table)
     x86_64.label(code, "rt.mut_slot_alloc");
     x86_64.call(code, "rt.mut_lock_acquire");
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.rsi, x86_64.rcx, mut_table);
     x86_64.test_rr(code, x86_64.rsi, x86_64.rsi);
     x86_64.jcc(code, x86_64.cc_e, "rt.mut_slot_alloc.nomem");
@@ -721,7 +794,7 @@ waza emit_slot_routines(code: x86_64.Assembler) -> unit {
     x86_64.cmp_ri(code, x86_64.rax, thread_slots);
     x86_64.jcc(code, x86_64.cc_ae, "rt.mut_slot_address.out");
     x86_64.shl_ri(code, x86_64.rax, 4);
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.rsi, x86_64.rcx, mut_table);
     x86_64.test_rr(code, x86_64.rsi, x86_64.rsi);
     x86_64.jcc(code, x86_64.cc_e, "rt.mut_slot_address.out");
@@ -807,7 +880,7 @@ waza emit_slot_routines(code: x86_64.Assembler) -> unit {
 waza emit_stack_pool(code: x86_64.Assembler) -> unit {
     x86_64.label(code, "rt.stack_pool_take");
     x86_64.call(code, "rt.mut_lock_acquire");
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.rax, x86_64.rcx, mut_stackpool);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_e, "rt.stack_pool_take.release");
@@ -825,7 +898,7 @@ waza emit_stack_pool(code: x86_64.Assembler) -> unit {
     x86_64.push_r(code, x86_64.rdi);
     x86_64.call(code, "rt.mut_lock_acquire");
     x86_64.pop_r(code, x86_64.rdi);
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, mut_stackcount);
     x86_64.cmp_ri(code, x86_64.rdx, stack_pool_max);
     x86_64.jcc(code, x86_64.cc_ae, "rt.stack_pool_put.full");
@@ -861,21 +934,15 @@ waza emit_thread_start(code: x86_64.Assembler) -> unit {
     x86_64.mov_load(code, x86_64.r13, x86_64.rax, rec_base);
     x86_64.jmp(code, "rt.thread_start.have_stack");
     x86_64.label(code, "rt.thread_start.fresh");
-    x86_64.mov_ri(code, x86_64.rdi, 0);
+    kaku os_stack = darwin_threads(code) || windows_threads(code);
     kaku mapping_bytes = thread_stack_bytes;
-    moshi (darwin_threads(code)) { mapping_bytes = darwin_record_page_bytes; }
-    x86_64.mov_ri(code, x86_64.rsi, mapping_bytes);
-    x86_64.mov_ri(code, x86_64.rdx, 3);
-    x86_64.mov_ri(code, x86_64.r10, 147490);             // MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK
-    x86_64.mov_ri(code, x86_64.r8, -1);
-    x86_64.mov_ri(code, x86_64.r9, 0);
-    x86_64.mov_eax_imm(code, 9);
-    x86_64.syscall(code);
+    moshi (os_stack) { mapping_bytes = 4096; }
+    emit_mut_map(code, mapping_bytes, 147490);
     x86_64.mov_ri(code, x86_64.rcx, -4096);
     x86_64.cmp_rr(code, x86_64.rax, x86_64.rcx);
     x86_64.jcc(code, x86_64.cc_ae, "rt.thread_start.map_failed");
     x86_64.mov_rr(code, x86_64.r13, x86_64.rax);
-    moshi (!darwin_threads(code)) {
+    moshi (!os_stack) {
         x86_64.mov_rr(code, x86_64.rdi, x86_64.r13);
         x86_64.mov_ri(code, x86_64.rsi, thread_guard_bytes);
         x86_64.mov_ri(code, x86_64.rdx, 0);
@@ -885,8 +952,8 @@ waza emit_thread_start(code: x86_64.Assembler) -> unit {
         x86_64.jcc(code, x86_64.cc_l, "rt.thread_start.guard_failed");
     }
     x86_64.label(code, "rt.thread_start.have_stack");
-    moshi (darwin_threads(code)) {
-        // pthread 管理自己的栈和 guard page，Mio 只循环使用独立的 record 页。
+    moshi (os_stack) {
+        // 系统管理自己的栈和 guard page，Mio 只循环使用独立的 record 页。
         x86_64.mov_rr(code, x86_64.r8, x86_64.r13);
     } sore {
         x86_64.lea(code, x86_64.r8, x86_64.r13, thread_stack_bytes - 256);
@@ -906,7 +973,7 @@ waza emit_thread_start(code: x86_64.Assembler) -> unit {
     x86_64.mov_ri(code, x86_64.rcx, mapping_bytes);
     x86_64.mov_store(code, x86_64.r8, rec_size, x86_64.rcx);
     x86_64.lea(code, x86_64.rsi, x86_64.r8, -16);
-    moshi (!darwin_threads(code)) { x86_64.mov_store(code, x86_64.rsi, 0, x86_64.r8); }
+    moshi (!os_stack) { x86_64.mov_store(code, x86_64.rsi, 0, x86_64.r8); }
     x86_64.mov_rr(code, x86_64.rdi, x86_64.r14);
     x86_64.mov_rr(code, x86_64.rsi, x86_64.r8);
     x86_64.push_r(code, x86_64.r8);
@@ -917,7 +984,7 @@ waza emit_thread_start(code: x86_64.Assembler) -> unit {
     x86_64.push_r(code, x86_64.rsi);
     x86_64.call(code, "rt.mut_lock_acquire");
     x86_64.pop_r(code, x86_64.rsi);
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, mut_registry);
     x86_64.mov_store(code, x86_64.r8, rec_next, x86_64.rdx);
     x86_64.mov_store(code, x86_64.rcx, mut_registry, x86_64.r8);
@@ -927,63 +994,77 @@ waza emit_thread_start(code: x86_64.Assembler) -> unit {
     x86_64.push_r(code, x86_64.rsi);
     x86_64.call(code, "rt.mut_lock_release");
     x86_64.pop_r(code, x86_64.rsi);
-    moshi (darwin_threads(code)) {
-        // 先置非零哨兵 rec_tid=1，防止 joiner 在子线程启动前误判已结束。
-        x86_64.mov_ri(code, x86_64.rcx, 1);
-        x86_64.mov_store32(code, x86_64.r8, rec_tid, x86_64.rcx);
+    moshi (windows_threads(code)) {
+        // 父线程在句柄发布前保存 HANDLE；子线程只使用 record。
+        x86_64.mov_rr(code, x86_64.rdi, x86_64.r8);
         x86_64.push_r(code, x86_64.r8);
-        x86_64.push_r(code, x86_64.rbx);
-        x86_64.mov_rr(code, x86_64.rbx, x86_64.rsp);
-        x86_64.sub_ri(code, x86_64.rsp, 128);            // pthread_attr_t (64B) + pthread_t (8B)
-        x86_64.and_ri(code, x86_64.rsp, -16);
-        x86_64.lea(code, x86_64.rdi, x86_64.rsp, 16);    // &attr
-        x86_64.mov_ri(code, x86_64.r11, mut_state_address());
-        x86_64.call_memory(code, x86_64.r11, mut_darwin_imports + 3 * 8); // _pthread_attr_init
-        x86_64.test_rr(code, x86_64.rax, x86_64.rax);
-        x86_64.jcc(code, x86_64.cc_ne, "rt.thread_start.darwin_err");
-        x86_64.lea(code, x86_64.rdi, x86_64.rsp, 16);
-        x86_64.mov_ri(code, x86_64.rsi, thread_stack_bytes);
-        x86_64.mov_ri(code, x86_64.r11, mut_state_address());
-        x86_64.call_memory(code, x86_64.r11, mut_darwin_imports + 4 * 8); // _pthread_attr_setstacksize
-        x86_64.test_rr(code, x86_64.rax, x86_64.rax);
-        x86_64.jcc(code, x86_64.cc_ne, "rt.thread_start.darwin_destroy");
-        x86_64.lea(code, x86_64.rdi, x86_64.rsp, 16);
-        x86_64.mov_ri(code, x86_64.rsi, darwin_pthread_detached);
-        x86_64.mov_ri(code, x86_64.r11, mut_state_address());
-        x86_64.call_memory(code, x86_64.r11, mut_darwin_imports + 5 * 8); // _pthread_attr_setdetachstate
-        x86_64.test_rr(code, x86_64.rax, x86_64.rax);
-        x86_64.jcc(code, x86_64.cc_ne, "rt.thread_start.darwin_destroy");
-        x86_64.lea(code, x86_64.rdi, x86_64.rsp, 0);     // &tid
-        x86_64.lea(code, x86_64.rsi, x86_64.rsp, 16);    // &attr
-        x86_64.lea_label(code, x86_64.rdx, "rt.thread_child");
-        x86_64.mov_load(code, x86_64.rcx, x86_64.rbx, 8); // record (r8)
-        x86_64.mov_ri(code, x86_64.r11, mut_state_address());
-        x86_64.call_memory(code, x86_64.r11, mut_darwin_imports + 6 * 8); // _pthread_create
-        x86_64.label(code, "rt.thread_start.darwin_destroy");
-        x86_64.mov_store(code, x86_64.rsp, 0, x86_64.rax);
-        x86_64.lea(code, x86_64.rdi, x86_64.rsp, 16);
-        x86_64.mov_ri(code, x86_64.r11, mut_state_address());
-        x86_64.call_memory(code, x86_64.r11, mut_darwin_imports + 8 * 8); // _pthread_attr_destroy
-        x86_64.mov_load(code, x86_64.rax, x86_64.rsp, 0);
-        x86_64.label(code, "rt.thread_start.darwin_err");
-        x86_64.mov_rr(code, x86_64.rsp, x86_64.rbx);
-        x86_64.pop_r(code, x86_64.rbx);
+        x86_64.call(code, "rt.win_thread_create");
         x86_64.pop_r(code, x86_64.r8);
         x86_64.test_rr(code, x86_64.rax, x86_64.rax);
-        x86_64.jcc(code, x86_64.cc_e, "rt.thread_start.darwin_ok");
-        x86_64.call(code, "dx_errno");
-        x86_64.neg_r(code, x86_64.rax);
+        x86_64.jcc(code, x86_64.cc_ne, "rt.thread_start.win_created");
+        x86_64.mov_ri(code, x86_64.rax, -11);
         x86_64.jmp(code, "rt.thread_start.failed");
-        x86_64.label(code, "rt.thread_start.darwin_ok");
+        x86_64.label(code, "rt.thread_start.win_created");
+        x86_64.mov_store(code, x86_64.r8, rec_tid, x86_64.rax);
     } sore {
-        x86_64.mov_ri(code, x86_64.rdi, clone_flags);
-        x86_64.lea(code, x86_64.rdx, x86_64.r8, rec_tid);
-        x86_64.mov_rr(code, x86_64.r10, x86_64.rdx);
-        x86_64.mov_eax_imm(code, 56);                    // clone: rsi = child stack, rdx = ptid, r10 = ctid, r8 = tls (the record)
-        x86_64.syscall(code);
-        x86_64.test_rr(code, x86_64.rax, x86_64.rax);
-        x86_64.jcc(code, x86_64.cc_e, "rt.thread_child");
-        x86_64.jcc(code, x86_64.cc_l, "rt.thread_start.failed");
+        moshi (darwin_threads(code)) {
+            // 先置非零哨兵 rec_tid=1，防止 joiner 在子线程启动前误判已结束。
+            x86_64.mov_ri(code, x86_64.rcx, 1);
+            x86_64.mov_store32(code, x86_64.r8, rec_tid, x86_64.rcx);
+            x86_64.push_r(code, x86_64.r8);
+            x86_64.push_r(code, x86_64.rbx);
+            x86_64.mov_rr(code, x86_64.rbx, x86_64.rsp);
+            x86_64.sub_ri(code, x86_64.rsp, 128);            // pthread_attr_t (64B) + pthread_t (8B)
+            x86_64.and_ri(code, x86_64.rsp, -16);
+            x86_64.lea(code, x86_64.rdi, x86_64.rsp, 16);    // &attr
+            x86_64.mov_ri(code, x86_64.r11, mut_state_address(code));
+            x86_64.call_memory(code, x86_64.r11, mut_darwin_imports + 3 * 8); // _pthread_attr_init
+            x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+            x86_64.jcc(code, x86_64.cc_ne, "rt.thread_start.darwin_err");
+            x86_64.lea(code, x86_64.rdi, x86_64.rsp, 16);
+            x86_64.mov_ri(code, x86_64.rsi, thread_stack_bytes);
+            x86_64.mov_ri(code, x86_64.r11, mut_state_address(code));
+            x86_64.call_memory(code, x86_64.r11, mut_darwin_imports + 4 * 8); // _pthread_attr_setstacksize
+            x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+            x86_64.jcc(code, x86_64.cc_ne, "rt.thread_start.darwin_destroy");
+            x86_64.lea(code, x86_64.rdi, x86_64.rsp, 16);
+            x86_64.mov_ri(code, x86_64.rsi, darwin_pthread_detached);
+            x86_64.mov_ri(code, x86_64.r11, mut_state_address(code));
+            x86_64.call_memory(code, x86_64.r11, mut_darwin_imports + 5 * 8); // _pthread_attr_setdetachstate
+            x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+            x86_64.jcc(code, x86_64.cc_ne, "rt.thread_start.darwin_destroy");
+            x86_64.lea(code, x86_64.rdi, x86_64.rsp, 0);     // &tid
+            x86_64.lea(code, x86_64.rsi, x86_64.rsp, 16);    // &attr
+            x86_64.lea_label(code, x86_64.rdx, "rt.thread_child");
+            x86_64.mov_load(code, x86_64.rcx, x86_64.rbx, 8); // record (r8)
+            x86_64.mov_ri(code, x86_64.r11, mut_state_address(code));
+            x86_64.call_memory(code, x86_64.r11, mut_darwin_imports + 6 * 8); // _pthread_create
+            x86_64.label(code, "rt.thread_start.darwin_destroy");
+            x86_64.mov_store(code, x86_64.rsp, 0, x86_64.rax);
+            x86_64.lea(code, x86_64.rdi, x86_64.rsp, 16);
+            x86_64.mov_ri(code, x86_64.r11, mut_state_address(code));
+            x86_64.call_memory(code, x86_64.r11, mut_darwin_imports + 8 * 8); // _pthread_attr_destroy
+            x86_64.mov_load(code, x86_64.rax, x86_64.rsp, 0);
+            x86_64.label(code, "rt.thread_start.darwin_err");
+            x86_64.mov_rr(code, x86_64.rsp, x86_64.rbx);
+            x86_64.pop_r(code, x86_64.rbx);
+            x86_64.pop_r(code, x86_64.r8);
+            x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+            x86_64.jcc(code, x86_64.cc_e, "rt.thread_start.darwin_ok");
+            x86_64.call(code, "dx_errno");
+            x86_64.neg_r(code, x86_64.rax);
+            x86_64.jmp(code, "rt.thread_start.failed");
+            x86_64.label(code, "rt.thread_start.darwin_ok");
+        } sore {
+            x86_64.mov_ri(code, x86_64.rdi, clone_flags);
+            x86_64.lea(code, x86_64.rdx, x86_64.r8, rec_tid);
+            x86_64.mov_rr(code, x86_64.r10, x86_64.rdx);
+            x86_64.mov_eax_imm(code, 56);                    // clone: rsi = child stack, rdx = ptid, r10 = ctid, r8 = tls (the record)
+            x86_64.syscall(code);
+            x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+            x86_64.jcc(code, x86_64.cc_e, "rt.thread_child");
+            x86_64.jcc(code, x86_64.cc_l, "rt.thread_start.failed");
+        }
     }
     x86_64.mov_rr(code, x86_64.rax, x86_64.r14);
     x86_64.jmp(code, "rt.thread_start.return");
@@ -997,8 +1078,7 @@ waza emit_thread_start(code: x86_64.Assembler) -> unit {
     x86_64.label(code, "rt.thread_start.unmap");
     x86_64.mov_rr(code, x86_64.rdi, x86_64.r13);
     x86_64.mov_ri(code, x86_64.rsi, mapping_bytes);
-    x86_64.mov_eax_imm(code, 11);                        // munmap
-    x86_64.syscall(code);
+    emit_mut_unmap(code);
     x86_64.mov_rr(code, x86_64.rdi, x86_64.r14);
     x86_64.call(code, "rt.mut_slot_release");
     x86_64.mov_rr(code, x86_64.rax, x86_64.r12);
@@ -1015,17 +1095,23 @@ waza emit_thread_start(code: x86_64.Assembler) -> unit {
     x86_64.ret(code);
     // the new thread: Linux has record at [rsp]; Darwin pthread entry receives record in rdi.
     x86_64.label(code, "rt.thread_child");
+    moshi (windows_threads(code)) { x86_64.push_r(code, x86_64.rbp); }
     x86_64.mov_ri(code, x86_64.rbp, 0);
-    moshi (darwin_threads(code)) {
+    moshi (windows_threads(code)) {
         x86_64.mov_rr(code, x86_64.r12, x86_64.rdi);
-        x86_64.mov_ri(code, x86_64.rdi, mut_state_address());
-        x86_64.mov_load(code, x86_64.rdi, x86_64.rdi, mut_darwin_key);
-        x86_64.mov_rr(code, x86_64.rsi, x86_64.r12);
-        emit_darwin_import_call(code, 2);                // _pthread_setspecific(key, record)
-        x86_64.test_rr(code, x86_64.rax, x86_64.rax);
-        x86_64.jcc(code, x86_64.cc_ne, "rt.mut_tls_failed");
+        x86_64.call(code, "rt.win_tls_set");
     } sore {
-        x86_64.mov_load(code, x86_64.r12, x86_64.rsp, 0);
+        moshi (darwin_threads(code)) {
+            x86_64.mov_rr(code, x86_64.r12, x86_64.rdi);
+            x86_64.mov_ri(code, x86_64.rdi, mut_state_address(code));
+            x86_64.mov_load(code, x86_64.rdi, x86_64.rdi, mut_darwin_key);
+            x86_64.mov_rr(code, x86_64.rsi, x86_64.r12);
+            emit_darwin_import_call(code, 2);                // _pthread_setspecific(key, record)
+            x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+            x86_64.jcc(code, x86_64.cc_ne, "rt.mut_tls_failed");
+        } sore {
+            x86_64.mov_load(code, x86_64.r12, x86_64.rsp, 0);
+        }
     }
     x86_64.mov_ri(code, x86_64.r10, 0);
     x86_64.mov_ri(code, x86_64.r11, 0);
@@ -1043,21 +1129,27 @@ waza emit_thread_start(code: x86_64.Assembler) -> unit {
     x86_64.mov_store(code, x86_64.r12, rec_result, x86_64.rax);
     x86_64.mov_rr(code, x86_64.rdi, x86_64.r12);
     x86_64.call(code, "rt.mut_unlink");
-    moshi (darwin_threads(code)) {
-        // 清零 rec_tid 并唤醒所有等待 join 的线程，然后调用 _pthread_exit(0)。
-        // 回收也要取得 mut_lock，保证唤醒结束后才可重用记录地址。
-        x86_64.call(code, "rt.mut_lock_acquire");
-        x86_64.lea(code, x86_64.rdi, x86_64.r12, rec_tid);
-        x86_64.xor_rr(code, x86_64.rdx, x86_64.rdx);
-        x86_64.xchg_store32(code, x86_64.rdi, x86_64.rdx);
-        emit_darwin_ulock_wake(code, x86_64.rdi, hai);
-        x86_64.call(code, "rt.mut_lock_release");
-        x86_64.xor_rr(code, x86_64.rdi, x86_64.rdi);
-        emit_darwin_import_call(code, 7);                // _pthread_exit(0)
+    moshi (windows_threads(code)) {
+        x86_64.pop_r(code, x86_64.rbp);
+        x86_64.xor_rr(code, x86_64.rax, x86_64.rax);
+        x86_64.ret(code);
     } sore {
-        x86_64.mov_ri(code, x86_64.rdi, 0);
-        x86_64.mov_eax_imm(code, 60);                    // exit this thread only; the kernel clears the tid word and wakes joiners
-        x86_64.syscall(code);
+        moshi (darwin_threads(code)) {
+            // 清零 rec_tid 并唤醒所有等待 join 的线程，然后调用 _pthread_exit(0)。
+            // 回收也要取得 mut_lock，保证唤醒结束后才可重用记录地址。
+            x86_64.call(code, "rt.mut_lock_acquire");
+            x86_64.lea(code, x86_64.rdi, x86_64.r12, rec_tid);
+            x86_64.xor_rr(code, x86_64.rdx, x86_64.rdx);
+            x86_64.xchg_store32(code, x86_64.rdi, x86_64.rdx);
+            emit_darwin_ulock_wake(code, x86_64.rdi, hai);
+            x86_64.call(code, "rt.mut_lock_release");
+            x86_64.xor_rr(code, x86_64.rdi, x86_64.rdi);
+            emit_darwin_import_call(code, 7);                // _pthread_exit(0)
+        } sore {
+            x86_64.mov_ri(code, x86_64.rdi, 0);
+            x86_64.mov_eax_imm(code, 60);                    // exit this thread only; the kernel clears the tid word and wakes joiners
+            x86_64.syscall(code);
+        }
     }
 }
 
@@ -1067,7 +1159,7 @@ waza emit_unlink(code: x86_64.Assembler) -> unit {
     x86_64.push_r(code, x86_64.rdi);
     x86_64.call(code, "rt.mut_lock_acquire");
     x86_64.pop_r(code, x86_64.rdi);
-    x86_64.mov_ri(code, x86_64.rsi, mut_state_address() + mut_registry);
+    x86_64.mov_ri(code, x86_64.rsi, mut_state_address(code) + mut_registry);
     x86_64.label(code, "rt.mut_unlink.scan");
     x86_64.mov_load(code, x86_64.rdx, x86_64.rsi, 0);
     x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
@@ -1083,7 +1175,7 @@ waza emit_unlink(code: x86_64.Assembler) -> unit {
     x86_64.pop_r(code, x86_64.r8);
     x86_64.mov_load(code, x86_64.rdx, x86_64.rdi, rec_next);
     x86_64.mov_store(code, x86_64.rsi, 0, x86_64.rdx);
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, mut_count);
     x86_64.sub_ri(code, x86_64.rdx, 1);
     x86_64.mov_store(code, x86_64.rcx, mut_count, x86_64.rdx);
@@ -1121,28 +1213,33 @@ waza emit_thread_join(code: x86_64.Assembler) -> unit {
     x86_64.lea(code, x86_64.rdi, x86_64.rax, rec_state);
     x86_64.mov_ri(code, x86_64.rdx, 2);
     x86_64.xchg_store(code, x86_64.rdi, x86_64.rdx);
-    x86_64.mov_load32(code, x86_64.rax, x86_64.r12, rec_tid);
-    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
-    x86_64.jcc(code, x86_64.cc_e, "rt.thread_join.done");
-    moshi (darwin_threads(code)) {
-        x86_64.mov_rr(code, x86_64.rdx, x86_64.rax);
-        x86_64.lea(code, x86_64.rsi, x86_64.r12, rec_tid);
-        emit_darwin_ulock_wait(code, x86_64.rsi, x86_64.rdx);
+    moshi (windows_threads(code)) {
+        x86_64.mov_load(code, x86_64.rdi, x86_64.r12, rec_tid);
+        x86_64.call(code, "rt.win_thread_wait");
     } sore {
-        x86_64.mov_rr(code, x86_64.rdx, x86_64.rax);
-        x86_64.lea(code, x86_64.rdi, x86_64.r12, rec_tid);
-        x86_64.mov_ri(code, x86_64.rsi, 0);              // FUTEX_WAIT on the kernel-cleared tid word
-        x86_64.mov_ri(code, x86_64.r10, 0);
-        x86_64.mov_eax_imm(code, 202);
-        x86_64.syscall(code);
+        x86_64.mov_load32(code, x86_64.rax, x86_64.r12, rec_tid);
+        x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+        x86_64.jcc(code, x86_64.cc_e, "rt.thread_join.done");
+        moshi (darwin_threads(code)) {
+            x86_64.mov_rr(code, x86_64.rdx, x86_64.rax);
+            x86_64.lea(code, x86_64.rsi, x86_64.r12, rec_tid);
+            emit_darwin_ulock_wait(code, x86_64.rsi, x86_64.rdx);
+        } sore {
+            x86_64.mov_rr(code, x86_64.rdx, x86_64.rax);
+            x86_64.lea(code, x86_64.rdi, x86_64.r12, rec_tid);
+            x86_64.mov_ri(code, x86_64.rsi, 0);              // FUTEX_WAIT on the kernel-cleared tid word
+            x86_64.mov_ri(code, x86_64.r10, 0);
+            x86_64.mov_eax_imm(code, 202);
+            x86_64.syscall(code);
+        }
+        x86_64.jmp(code, "rt.thread_join.loop");
     }
-    x86_64.jmp(code, "rt.thread_join.loop");
     x86_64.label(code, "rt.thread_join.done");
     fs_self(code, x86_64.rax);
     x86_64.lea(code, x86_64.rdi, x86_64.rax, rec_state);
     x86_64.mov_ri(code, x86_64.rdx, 0);
     x86_64.xchg_store(code, x86_64.rdi, x86_64.rdx);
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, mut_stop);
     x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
     x86_64.jcc(code, x86_64.cc_e, "rt.thread_join.ready");
@@ -1157,8 +1254,7 @@ waza emit_thread_join(code: x86_64.Assembler) -> unit {
     x86_64.jcc(code, x86_64.cc_ne, "rt.thread_join.pooled");
     x86_64.mov_load(code, x86_64.rdi, x86_64.r12, rec_base);
     x86_64.mov_load(code, x86_64.rsi, x86_64.r12, rec_size);
-    x86_64.mov_eax_imm(code, 11);                        // ... unless the pool is full: munmap
-    x86_64.syscall(code);
+    emit_mut_unmap(code);
     x86_64.label(code, "rt.thread_join.pooled");
     x86_64.mov_rr(code, x86_64.rdi, x86_64.r14);
     x86_64.call(code, "rt.mut_slot_release");            // the handle is dead from here on: a second join is detected
@@ -1202,7 +1298,7 @@ waza emit_word_natives(code: x86_64.Assembler) -> unit {
     x86_64.push_r(code, x86_64.rsi);
     x86_64.call(code, "rt.mut_lock_acquire");
     x86_64.pop_r(code, x86_64.rsi);
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.rax, x86_64.rcx, mut_slab_next);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_e, "rt.words_new.chunk");
@@ -1215,19 +1311,12 @@ waza emit_word_natives(code: x86_64.Assembler) -> unit {
     x86_64.jmp(code, "rt.words_new.done");
     x86_64.label(code, "rt.words_new.chunk");
     x86_64.push_r(code, x86_64.rsi);
-    x86_64.mov_ri(code, x86_64.rdi, 0);
-    x86_64.mov_ri(code, x86_64.rsi, 65536);
-    x86_64.mov_ri(code, x86_64.rdx, 3);
-    x86_64.mov_ri(code, x86_64.r10, 34);                 // MAP_PRIVATE | MAP_ANONYMOUS
-    x86_64.mov_ri(code, x86_64.r8, -1);
-    x86_64.mov_ri(code, x86_64.r9, 0);
-    x86_64.mov_eax_imm(code, 9);
-    x86_64.syscall(code);
+    emit_mut_map(code, 65536, 34);
     x86_64.pop_r(code, x86_64.rsi);
     x86_64.mov_ri(code, x86_64.rcx, -4096);
     x86_64.cmp_rr(code, x86_64.rax, x86_64.rcx);
     x86_64.jcc(code, x86_64.cc_ae, "rt.words_new.done");
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.lea(code, x86_64.rdx, x86_64.rax, 0);
     x86_64.add_rr(code, x86_64.rdx, x86_64.rsi);
     x86_64.mov_store(code, x86_64.rcx, mut_slab_next, x86_64.rdx);
@@ -1265,22 +1354,28 @@ waza emit_word_natives(code: x86_64.Assembler) -> unit {
     x86_64.ret(code);
     x86_64.label(code, "rt.word_wake");
     word_address(code);
-    moshi (darwin_threads(code)) {
+    moshi (windows_threads(code)) {
         x86_64.cmp_ri(code, x86_64.rdx, 1);
-        x86_64.jcc(code, x86_64.cc_e, "rt.word_wake.one");
-        emit_darwin_ulock_wake(code, x86_64.rdi, hai);
-        x86_64.jmp(code, "rt.word_wake.done");
-        x86_64.label(code, "rt.word_wake.one");
-        emit_darwin_ulock_wake(code, x86_64.rdi, iie);
-        x86_64.label(code, "rt.word_wake.done");
-        // ulock 不返回唤醒计数，与 Darwin ARM64 一致返回 0。
-        x86_64.xor_rr(code, x86_64.rax, x86_64.rax);
-        x86_64.ret(code);
+        x86_64.jcc(code, x86_64.cc_e, "rt.win_wake_one");
+        x86_64.jmp(code, "rt.win_wake_all");
     } sore {
-        x86_64.mov_ri(code, x86_64.rsi, 129);            // FUTEX_WAKE_PRIVATE; rdx = how many waiters
-        x86_64.mov_eax_imm(code, 202);
-        x86_64.syscall(code);
-        x86_64.ret(code);
+        moshi (darwin_threads(code)) {
+            x86_64.cmp_ri(code, x86_64.rdx, 1);
+            x86_64.jcc(code, x86_64.cc_e, "rt.word_wake.one");
+            emit_darwin_ulock_wake(code, x86_64.rdi, hai);
+            x86_64.jmp(code, "rt.word_wake.done");
+            x86_64.label(code, "rt.word_wake.one");
+            emit_darwin_ulock_wake(code, x86_64.rdi, iie);
+            x86_64.label(code, "rt.word_wake.done");
+            // ulock 不返回唤醒计数，与 Darwin ARM64 一致返回 0。
+            x86_64.xor_rr(code, x86_64.rax, x86_64.rax);
+            x86_64.ret(code);
+        } sore {
+            x86_64.mov_ri(code, x86_64.rsi, 129);            // FUTEX_WAKE_PRIVATE; rdx = how many waiters
+            x86_64.mov_eax_imm(code, 202);
+            x86_64.syscall(code);
+            x86_64.ret(code);
+        }
     }
     // word_wait(handle, index, expected): safepoint-aware wait while the low 32 bits of the word equal `expected`. Returns 0 on any wake-up
     // (spurious wake-ups are allowed: callers re-check). Like thread_join it runs in the native state with the caller's chain published.
@@ -1290,8 +1385,10 @@ waza emit_word_natives(code: x86_64.Assembler) -> unit {
     word_address(code);
     x86_64.mov_rr(code, x86_64.r12, x86_64.rdi);
     x86_64.mov_rr(code, x86_64.r13, x86_64.rdx);
-    x86_64.mov_ri(code, x86_64.rcx, 4294967295);
-    x86_64.and_rr(code, x86_64.r13, x86_64.rcx);
+    moshi (!windows_threads(code)) {
+        x86_64.mov_ri(code, x86_64.rcx, 4294967295);
+        x86_64.and_rr(code, x86_64.r13, x86_64.rcx);
+    }
     fs_self(code, x86_64.rax);
     x86_64.mov_load(code, x86_64.rcx, x86_64.rbp, 0);
     x86_64.mov_store(code, x86_64.rax, rec_rbp, x86_64.rcx);
@@ -1300,25 +1397,31 @@ waza emit_word_natives(code: x86_64.Assembler) -> unit {
     x86_64.lea(code, x86_64.rdi, x86_64.rax, rec_state);
     x86_64.mov_ri(code, x86_64.rdx, 2);
     x86_64.xchg_store(code, x86_64.rdi, x86_64.rdx);
-    x86_64.mov_load32(code, x86_64.rax, x86_64.r12, 0);
-    x86_64.cmp_rr(code, x86_64.rax, x86_64.r13);
-    x86_64.jcc(code, x86_64.cc_ne, "rt.word_wait.done");
-    moshi (darwin_threads(code)) {
-        emit_darwin_ulock_wait(code, x86_64.r12, x86_64.r13);
-    } sore {
+    moshi (windows_threads(code)) {
         x86_64.mov_rr(code, x86_64.rdi, x86_64.r12);
-        x86_64.mov_ri(code, x86_64.rsi, 128);            // FUTEX_WAIT_PRIVATE
         x86_64.mov_rr(code, x86_64.rdx, x86_64.r13);
-        x86_64.mov_ri(code, x86_64.r10, 0);
-        x86_64.mov_eax_imm(code, 202);
-        x86_64.syscall(code);
+        x86_64.call(code, "rt.win_wait64");
+    } sore {
+        x86_64.mov_load32(code, x86_64.rax, x86_64.r12, 0);
+        x86_64.cmp_rr(code, x86_64.rax, x86_64.r13);
+        x86_64.jcc(code, x86_64.cc_ne, "rt.word_wait.done");
+        moshi (darwin_threads(code)) {
+            emit_darwin_ulock_wait(code, x86_64.r12, x86_64.r13);
+        } sore {
+            x86_64.mov_rr(code, x86_64.rdi, x86_64.r12);
+            x86_64.mov_ri(code, x86_64.rsi, 128);            // FUTEX_WAIT_PRIVATE
+            x86_64.mov_rr(code, x86_64.rdx, x86_64.r13);
+            x86_64.mov_ri(code, x86_64.r10, 0);
+            x86_64.mov_eax_imm(code, 202);
+            x86_64.syscall(code);
+        }
     }
     x86_64.label(code, "rt.word_wait.done");
     fs_self(code, x86_64.rax);
     x86_64.lea(code, x86_64.rdi, x86_64.rax, rec_state);
     x86_64.mov_ri(code, x86_64.rdx, 0);
     x86_64.xchg_store(code, x86_64.rdi, x86_64.rdx);
-    x86_64.mov_ri(code, x86_64.rcx, mut_state_address());
+    x86_64.mov_ri(code, x86_64.rcx, mut_state_address(code));
     x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, mut_stop);
     x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
     x86_64.jcc(code, x86_64.cc_e, "rt.word_wait.ready");

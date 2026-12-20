@@ -38,7 +38,7 @@ import examples_native
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/windows-amd64"))
-from verify_pe import verify_winsock
+from verify_pe import verify_thread_imports, verify_winsock
 
 sys.path.insert(0, str(ROOT / "scripts/distribution"))
 from seed_evidence import NATIVE_V21, seed_identity
@@ -70,7 +70,7 @@ TCP_PACKAGE = "bunko/kiso/net/tcp"
 # Packages whose native primitives exist only on some targets (the other targets reject the program at build time or
 # report the operation unsupported). On every other target the package is reported NOT_RUN -- never PASS -- and is not a
 # required check; it becomes required there only when that target's backend lands (see docs/async-networking.md).
-TARGET_ONLY_PACKAGES = {"bunko/kiso/thread": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-arm64"), "bunko/kiso/net/tcp_async": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-amd64", "windows-arm64"), "bunko/kiso/reactor": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/reactor/threaded": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/ffi/linux": ("linux-amd64",)}
+TARGET_ONLY_PACKAGES = {"bunko/kiso/thread": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-amd64", "windows-arm64"), "bunko/kiso/net/tcp_async": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-amd64", "windows-arm64"), "bunko/kiso/reactor": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/reactor/threaded": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/ffi/linux": ("linux-amd64",)}
 ECHO_SERVER = "examples/tcp_echo_server.mio"
 ECHO_CLIENT = "examples/tcp_echo_client.mio"
 
@@ -619,9 +619,12 @@ def windows_ffi_checks(report, cli):
     report.check("windows-dynamic-ffi", status, "native", detail)
 
 
-def windows_tcp_pe(report, image, label):
+def windows_tcp_pe(report, image, label, threads=False):
     try:
-        symbols = verify_winsock(image.read_bytes())
+        data = image.read_bytes()
+        symbols = verify_winsock(data)
+        if threads:
+            symbols.extend(verify_thread_imports(data))
     except (OSError, ValueError, struct.error, StopIteration) as error:
         return report.check(label, "FAIL", "pe-static", str(error))
     return report.check(label, "PASS", "pe-static", imports=symbols, sha256=sha256(image))
@@ -650,6 +653,21 @@ def windows_tcp_wildcard(report, cli, work):
         return report.check(label, "FAIL", "native", "build " + reason)
     code, out, err, _ = run(report, label, [image], cwd=work, timeout=15)
     ok = code == 0 and out == "tcp wildcard: ok\n" and not err
+    return report.check(label, "PASS" if ok else "FAIL", "native",
+                        "" if ok else "exit %s: %s" % (code, brief(out + err)))
+
+
+def windows_thread_tcp(report, cli, work):
+    """验证线程镜像的 Winsock IAT 和阻塞时的 GC 协议。"""
+    image = work / "thread-tcp.exe"
+    label = "windows-amd64-thread-tcp"
+    ok, reason, _ = cli_build(report, label + "-build", cli, "tests/windows-amd64/thread_tcp.mio",
+                              report.target, image, extra=("--gc-stress",))
+    if not ok:
+        return report.check(label, "FAIL", "native", "build " + reason)
+    windows_tcp_pe(report, image, label + "-pe", threads=True)
+    code, out, err, _ = run(report, label, [image], cwd=work, timeout=30)
+    ok = code == 0 and out == "threaded tcp: ok\n" and not err
     return report.check(label, "PASS" if ok else "FAIL", "native",
                         "" if ok else "exit %s: %s" % (code, brief(out + err)))
 
@@ -956,7 +974,7 @@ def reactor_checks(report, cli, target, work):
 
 
 def thread_checks(report, cli, target, work):
-    """Check supported thread execution or the target's explicit compile-time rejection."""
+    """运行目标平台的原生线程套件。"""
     if target == "linux-amd64":
         code, out, err, seconds = run(report, "linux-thread-gc", [sys.executable, ROOT / "tests/threads/run.py", "--mio", str(cli)], timeout=3600)
         executed = "execution: NOT_RUN" not in out + err
@@ -973,29 +991,9 @@ def thread_checks(report, cli, target, work):
         darwin_thread_programs(report, cli, work / "programs", target=target)
         darwin_thread_faults(report, cli, work / "faults", target=target)
         return
-    if target == "darwin-amd64":
+    if target in ("darwin-amd64", "windows-amd64", "windows-arm64"):
         darwin_thread_core(report, cli, work / "core", target=target)
         darwin_thread_programs(report, cli, work / "programs", target=target)
-        return
-    if target == "windows-arm64":
-        darwin_thread_core(report, cli, work / "core", target=target)
-        darwin_thread_programs(report, cli, work / "programs", target=target)
-        return
-    # The Darwin ARM64 job runs its own thread suites. The remaining targets require an explicit compiler rejection.
-    if target == "darwin-arm64":
-        return report.check("thread-natives-fail-closed", "NOT_APPLICABLE", "native", "", required=False, note="darwin-arm64 implements the thread natives; see darwin-thread-programs")
-    label = "thread-natives-fail-closed"
-    image = Path(work) / ("thread-program" + EXE.get(target, ""))
-    Path(work).mkdir(parents=True, exist_ok=True)
-    code, out, err, _ = run(report, "thread-natives-build", [
-        cli, "build", ROOT / "tests/threads/basic.mio", "--target=" + target,
-        "-o", image, "--lang", "en-US", "--verbose",
-    ], timeout=CLI_BUILD_TIMEOUT)
-    if code == 1 and not image.exists() and "E_LOWER UNSUPPORTED_THREADS_TARGET" in err:
-        return report.check(label, "PASS", "native", "", note="rejected at compile time: " + brief(err, 120))
-    problem = ("thread compiler produced an unexpected image" if image.exists() else
-               "missing unsupported-thread diagnostic (exit %s): %s" % (code, brief(err or out)))
-    return report.check(label, "FAIL", "native", problem)
 
 
 def darwin_worker_baseline(report, cli, work):
@@ -1078,14 +1076,16 @@ def darwin_thread_programs(report, cli, work, target="darwin-arm64"):
         "channel_exhaustion": b"channel exhaustion: ok\n",
         "array_bulk_safepoint": b"1230159\n200010000\n",
     }
-    if target != "darwin-amd64":
+    if target not in ("darwin-amd64", "windows-amd64"):
         # The exhaustion fixture assumes the AArch64 runtime's fixed control-block pool.
         names.append("channel_exhaustion")
     names.extend(("channel_concurrent_alloc", "array_bulk_safepoint"))
     stress.extend(("channel_concurrent_alloc", "array_bulk_safepoint"))
-    if target == "darwin-amd64":
+    if target in ("darwin-amd64", "windows-amd64"):
         names.extend(("stack_reuse", "control_word_limits"))
         stress.extend(("many", "channel_mpmc", "lifecycle_cycles", "stack_reuse"))
+    if target == "windows-amd64":
+        stress.append("alloc_lock")
     expected = {**module.PROGRAMS, **aarch64_cases}
     Path(work).mkdir(parents=True, exist_ok=True)
     failures, passed = [], []
@@ -1113,7 +1113,11 @@ def darwin_thread_programs(report, cli, work, target="darwin-arm64"):
         bad = []
         for repeat in range(repeats):
             run_label = f"{prefix}-thread-programs-run-{name}-{label}-{repeat}"
-            run_timeout = 300 if target == "windows-arm64" and label == "gc-stress" else 180
+            run_timeout = 180
+            if target == "windows-amd64":
+                run_timeout = 60
+            if target == "windows-arm64" and label == "gc-stress":
+                run_timeout = 300
             if target == "darwin-arm64":
                 code, out, err, seconds = run_sampled(report, run_label, [image], timeout=run_timeout, sample_after=20)
             else:
@@ -2239,6 +2243,7 @@ def follower(args, target):
         reactor_checks(report, cli, target, work)
         if target == "windows-amd64":
             windows_tcp_wildcard(report, cli, work)
+            windows_thread_tcp(report, cli, work)
             windows_ffi_checks(report, cli)
         contract(report, cli, target)
         contract(report, cli, target, suite="differential")

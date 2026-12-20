@@ -1,0 +1,163 @@
+yobu "kiso/aot/lowerlinux";
+yobu "kiso/aot/pe";
+yobu "kiso/aot/x86_64";
+yobu "kiso/array";
+
+teisu win_tls_key_offset = 32;
+teisu import_create_thread = import_write_console + 1;
+teisu import_tls_alloc = import_create_thread + 1;
+teisu import_tls_get = import_create_thread + 2;
+teisu import_tls_set = import_create_thread + 3;
+teisu import_switch_thread = import_create_thread + 4;
+teisu import_virtual_free = import_create_thread + 5;
+teisu thread_kernel_import_count = import_virtual_free - import_create_thread + 1;
+
+// 仅线程镜像扩展 KERNEL32。Winsock 的逻辑索引通过 winsock_call 平移，FFI 最后统一重排。
+waza add_thread_imports(imports: []pe.ImportLibrary) -> int64 {
+    kaku kernel = imports[0];
+    array.append_all(kernel.symbols, ["CreateThread", "TlsAlloc", "TlsGetValue", "TlsSetValue", "SwitchToThread", "VirtualFree"]);
+    kaku synch = len(kernel.symbols);
+    moshi (len(imports) > 1) { synch = synch + len(imports[1].symbols); }
+    array.push(imports, pe.ImportLibrary { name: "api-ms-win-core-synch-l1-2-0.dll",
+            symbols: ["WaitOnAddress", "WakeByAddressSingle", "WakeByAddressAll"] });
+    kaesu synch;
+}
+
+// 内部 Mio 调用的栈深度可为奇数。RBP 保存原栈，动态对齐后为 Win64 保留 Shadow Space。
+waza thread_api_frame(code: x86_64.Assembler, label: string, bytes: int64) -> int64 {
+    kaku begin = open_frame(code, label, 0);
+    x86_64.and_ri(code, x86_64.rsp, -16);
+    x86_64.sub_ri(code, x86_64.rsp, bytes);
+    kaesu begin;
+}
+
+waza close_thread_api_frame(code: x86_64.Assembler, ctx: WinContext, begin: int64) -> unit {
+    emit_epilogue(code);
+    close_frame(code, ctx, begin, 0);
+}
+
+waza emit_win_address_wait(code: x86_64.Assembler, ctx: WinContext, label: string, size: int64, slot: int64) -> unit {
+    kaku begin = thread_api_frame(code, label, 48);
+    x86_64.mov_store(code, x86_64.rsp, 32, x86_64.rdx);
+    x86_64.mov_rr(code, x86_64.rcx, x86_64.rdi);
+    x86_64.lea(code, x86_64.rdx, x86_64.rsp, 32);
+    x86_64.mov_ri(code, x86_64.r8, size);
+    x86_64.mov_ri(code, x86_64.r9, -1); // INFINITE
+    import_call(code, ctx, slot);
+    close_thread_api_frame(code, ctx, begin);
+}
+
+waza emit_win_address_wake(code: x86_64.Assembler, ctx: WinContext, label: string, slot: int64) -> unit {
+    kaku begin = thread_api_frame(code, label, 32);
+    x86_64.mov_rr(code, x86_64.rcx, x86_64.rdi);
+    import_call(code, ctx, slot);
+    x86_64.xor_rr(code, x86_64.rax, x86_64.rax);
+    close_thread_api_frame(code, ctx, begin);
+}
+
+waza emit_win_tls(code: x86_64.Assembler, ctx: WinContext) -> unit {
+    kaku tls_key = data_base() + win_tls_key_offset;
+    kaku begin = thread_api_frame(code, "rt.win_tls_init", 32);
+    import_call(code, ctx, import_tls_alloc);
+    x86_64.zero_extend_eax(code);
+    x86_64.mov_ri(code, x86_64.rdx, 4294967295); // TLS_OUT_OF_INDEXES
+    x86_64.cmp_rr(code, x86_64.rax, x86_64.rdx);
+    x86_64.jcc(code, x86_64.cc_e, "rt.trap.memory");
+    x86_64.mov_ri(code, x86_64.rdx, tls_key);
+    x86_64.mov_store(code, x86_64.rdx, 0, x86_64.rax);
+    close_thread_api_frame(code, ctx, begin);
+
+    begin = thread_api_frame(code, "rt.win_tls_get", 32);
+    x86_64.mov_ri(code, x86_64.rcx, tls_key);
+    x86_64.mov_load32(code, x86_64.rcx, x86_64.rcx, 0);
+    import_call(code, ctx, import_tls_get);
+    close_thread_api_frame(code, ctx, begin);
+
+    begin = thread_api_frame(code, "rt.win_tls_set", 32);
+    x86_64.mov_ri(code, x86_64.rcx, tls_key);
+    x86_64.mov_load32(code, x86_64.rcx, x86_64.rcx, 0);
+    x86_64.mov_rr(code, x86_64.rdx, x86_64.rdi);
+    import_call(code, ctx, import_tls_set);
+    x86_64.zero_extend_eax(code);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_e, "rt.trap.memory");
+    close_thread_api_frame(code, ctx, begin);
+}
+
+waza emit_win_thread_memory(code: x86_64.Assembler, ctx: WinContext) -> unit {
+    kaku begin = thread_api_frame(code, "rt.win_mut_map", 32);
+    x86_64.xor_rr(code, x86_64.rcx, x86_64.rcx);
+    x86_64.mov_rr(code, x86_64.rdx, x86_64.rsi);
+    x86_64.mov_ri(code, x86_64.r8, 12288); // MEM_RESERVE | MEM_COMMIT
+    x86_64.mov_ri(code, x86_64.r9, 4); // PAGE_READWRITE
+    import_call(code, ctx, import_virtual_alloc);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.win_mut_map.done");
+    x86_64.mov_ri(code, x86_64.rax, -12); // ENOMEM
+    x86_64.label(code, "rt.win_mut_map.done");
+    close_thread_api_frame(code, ctx, begin);
+
+    begin = thread_api_frame(code, "rt.win_mut_unmap", 32);
+    x86_64.mov_rr(code, x86_64.rcx, x86_64.rdi);
+    x86_64.xor_rr(code, x86_64.rdx, x86_64.rdx);
+    x86_64.mov_ri(code, x86_64.r8, 32768); // MEM_RELEASE
+    import_call(code, ctx, import_virtual_free);
+    close_thread_api_frame(code, ctx, begin);
+}
+
+waza emit_win_thread_lifecycle(code: x86_64.Assembler, ctx: WinContext) -> unit {
+    kaku begin = thread_api_frame(code, "rt.win_thread_create", 48);
+    x86_64.xor_rr(code, x86_64.rcx, x86_64.rcx);
+    x86_64.mov_ri(code, x86_64.rdx, lowerlinux.thread_stack_bytes);
+    x86_64.lea_label(code, x86_64.r8, "rt.win_thread_entry");
+    x86_64.mov_rr(code, x86_64.r9, x86_64.rdi);
+    x86_64.mov_ri(code, x86_64.rax, 65536); // STACK_SIZE_PARAM_IS_A_RESERVATION
+    x86_64.mov_store(code, x86_64.rsp, 32, x86_64.rax);
+    x86_64.mov_store(code, x86_64.rsp, 40, x86_64.rcx);
+    import_call(code, ctx, import_create_thread);
+    close_thread_api_frame(code, ctx, begin);
+
+    // Windows 从 RCX 传入 record。返回系统前恢复 Mio 可改写的 Win64 非易失 GPR。
+    begin = open_frame(code, "rt.win_thread_entry", 96);
+    kaku saved = [x86_64.rdi, x86_64.rsi, x86_64.rbx, x86_64.r12, x86_64.r13, x86_64.r14, x86_64.r15];
+    kaku i = 0;
+    aida (i < len(saved)) {
+        x86_64.mov_store(code, x86_64.rbp, -8 * (i + 1), saved[i]);
+        i = i + 1;
+    }
+    x86_64.mov_rr(code, x86_64.rdi, x86_64.rcx);
+    x86_64.call(code, "rt.thread_child");
+    i = 0;
+    aida (i < len(saved)) {
+        x86_64.mov_load(code, saved[i], x86_64.rbp, -8 * (i + 1));
+        i = i + 1;
+    }
+    x86_64.xor_rr(code, x86_64.rax, x86_64.rax);
+    emit_epilogue(code);
+    close_frame(code, ctx, begin, 96);
+
+    // 只有 OS 确认子线程退出后才能关闭 HANDLE、回收 record。
+    begin = thread_api_frame(code, "rt.win_thread_wait", 32);
+    x86_64.mov_rr(code, x86_64.rcx, x86_64.rdi);
+    x86_64.mov_ri(code, x86_64.rdx, -1); // INFINITE
+    import_call(code, ctx, import_wait_object);
+    x86_64.zero_extend_eax(code);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax); // WAIT_OBJECT_0
+    x86_64.jcc(code, x86_64.cc_ne, "rt.trap.unreachable");
+    x86_64.mov_rr(code, x86_64.rcx, x86_64.rdi);
+    import_call(code, ctx, import_close_handle);
+    close_thread_api_frame(code, ctx, begin);
+}
+
+waza emit_win_threads(code: x86_64.Assembler, ctx: WinContext, synch: int64) -> unit {
+    emit_win_tls(code, ctx);
+    emit_win_thread_memory(code, ctx);
+    emit_win_thread_lifecycle(code, ctx);
+    emit_win_address_wait(code, ctx, "rt.win_wait32", 4, synch);
+    emit_win_address_wait(code, ctx, "rt.win_wait64", 8, synch);
+    emit_win_address_wake(code, ctx, "rt.win_wake_one", synch + 1);
+    emit_win_address_wake(code, ctx, "rt.win_wake_all", synch + 2);
+    kaku begin = thread_api_frame(code, "rt.win_mut_yield", 32);
+    import_call(code, ctx, import_switch_thread);
+    close_thread_api_frame(code, ctx, begin);
+}

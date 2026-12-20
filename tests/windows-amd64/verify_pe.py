@@ -84,6 +84,27 @@ def verify_winsock(data):
     expected = {"WSAStartup", "WSACleanup", "WSAGetLastError", "WSASocketW", "setsockopt",
                 "bind", "connect", "listen", "accept", "recv", "send", "closesocket", "ioctlsocket", "getsockopt"}
     require(slots.keys() == expected, "unexpected Winsock imports: " + repr(list(slots)))
+    verify_import_calls(data, img, slots)
+    return list(slots)
+
+
+def verify_thread_imports(data):
+    img = parse(data)
+    libraries = read_imports(data, img)
+    kernel = {"CreateThread", "TlsAlloc", "TlsGetValue", "TlsSetValue", "SwitchToThread",
+              "VirtualFree", "WaitForSingleObject", "CloseHandle"}
+    synch = {"WaitOnAddress", "WakeByAddressSingle", "WakeByAddressAll"}
+    kernel_slots = libraries.get("KERNEL32.dll", {})
+    synch_slots = libraries.get("api-ms-win-core-synch-l1-2-0.dll", {})
+    require(kernel <= kernel_slots.keys(), "missing KERNEL32 thread imports")
+    require(synch <= synch_slots.keys(), "missing WaitOnAddress or WakeByAddress imports")
+    slots = {name: kernel_slots[name] for name in kernel}
+    slots.update({name: synch_slots[name] for name in synch})
+    verify_import_calls(data, img, slots)
+    return sorted(slots)
+
+
+def verify_import_calls(data, img, slots):
     iat, iat_size = img["dirs"][12]
     text = next(s for s in img["secs"] if s["name"] == ".text")
     code = read_rva(data, img, text["rva"], text["vsize"])
@@ -92,7 +113,6 @@ def verify_winsock(data):
     for symbol, slot in slots.items():
         require(iat <= slot <= iat + iat_size - 8, symbol + " outside IAT")
         require(slot in calls, "missing RIP-relative call to " + symbol)
-    return list(slots)
 
 
 def verify(data, expect_relocations=True):

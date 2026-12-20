@@ -1,0 +1,45 @@
+yobu "kiso/array";
+yobu "kiso/net/tcp";
+yobu "kiso/os";
+yobu "kiso/thread";
+
+// 分配触发 GC 时，主线程可以阻塞在 Winsock 的 accept/recv。
+waza allocate() -> int64 {
+    kaku sum = 0;
+    kaku i = 0;
+    aida (i < 200) {
+        kaku items = array.make[int64](256, i);
+        sum = sum + items[i];
+        i = i + 1;
+    }
+    kaesu sum;
+}
+
+waza run() -> int64 {
+    kaku port = 41400;
+    kaku bound = tcp.listen(tcp.ipv4(uint8(127), uint8(0), uint8(0), uint8(1), port));
+    aida (bound.listener == mu && port < 41450) {
+        port = port + 1;
+        bound = tcp.listen(tcp.ipv4(uint8(127), uint8(0), uint8(0), uint8(1), port));
+    }
+    kaku listener = bound.listener;
+    moshi (listener == mu) { kaesu 3; }
+    kaku handle = thread.start(allocate);
+    moshi (handle < 0) { kaesu 4; }
+    kaku client = tcp.connect(tcp.ipv4(uint8(127), uint8(0), uint8(0), uint8(1), port)).connection;
+    moshi (client == mu) { kaesu 5; }
+    kaku sent = tcp.write_all(client, [uint8(42)], 0, 1);
+    tcp.close(client);
+    moshi (sent.error != mu || sent.count != 1) { kaesu 6; }
+    kaku peer = tcp.accept(listener).connection;
+    moshi (peer == mu) { kaesu 5; }
+    kaku data = [uint8(0)];
+    kaku received = tcp.read(peer, data, 0, 1);
+    tcp.close(peer);
+    tcp.close_listener(listener);
+    kaku result = thread.join(handle);
+    moshi (result != 19900 || received.error != mu || received.count != 1 || data[0] != uint8(42)) { kaesu 6; }
+    chant("threaded tcp: ok");
+    kaesu 0;
+}
+os.exit(run());

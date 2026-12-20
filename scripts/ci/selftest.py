@@ -62,10 +62,11 @@ class ContractTests(unittest.TestCase):
                 status = next(call.args[1] for call in check.call_args_list if call.args[0] == "cli-i18n-version")
                 self.assertEqual(status, expected)
 
-    def test_checked_channel_coverage_uses_both_native_thread_suites(self):
+    def test_checked_channel_coverage_uses_native_thread_suites(self):
         row = next(row for row in bunko_matrix.build_inventory()
                    if (row["module"], row["function"]) == ("kiso/thread", "channel_new_checked"))
-        for target, protocol in (("darwin-arm64", "darwin-thread-programs"), ("linux-amd64", "linux-thread-gc")):
+        for target, protocol in (("darwin-arm64", "darwin-thread-programs"), ("linux-amd64", "linux-thread-gc"),
+                                 ("windows-amd64", "windows-amd64-thread-programs")):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
                 report = Path(directory) / "report.json"
                 for status, expected in (("PASS", "PASS"), ("NOT_RUN", "UNVERIFIED")):
@@ -73,7 +74,7 @@ class ContractTests(unittest.TestCase):
                     report.write_text(json.dumps(dict(target=target, checks=checks)))
                     loaded = bunko_matrix.load_reports(directory)
                     self.assertEqual(bunko_matrix.verdict(row, target, loaded[target])[0], expected)
-        self.assertEqual(bunko_matrix.verdict(row, "windows-amd64", None)[0], "UNSUPPORTED")
+        self.assertEqual(bunko_matrix.verdict(row, "windows-amd64", None)[0], "UNVERIFIED")
 
     def test_dynamic_ffi_protocol_preserves_native_report_status(self):
         row = dict(tests=["protocol windows-dynamic-ffi"], unsupported={}, not_testable="")
@@ -1227,38 +1228,18 @@ exit "$result"
             core.assert_called_once_with(report, cli, work / "core", target=report.target)
             programs.assert_called_once_with(report, cli, work / "programs", target=report.target)
 
-    def test_windows_arm64_threads_run_the_native_suites(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            report = native.Report("windows-arm64", root / "report")
-            cli = Path("mio")
-            work = root / "work"
-            with patch.object(native, "darwin_thread_core") as core, \
-                 patch.object(native, "darwin_thread_programs") as programs:
-                native.thread_checks(report, cli, report.target, work)
-            core.assert_called_once_with(report, cli, work / "core", target=report.target)
-            programs.assert_called_once_with(report, cli, work / "programs", target=report.target)
-
-    def test_unsupported_thread_target_requires_explicit_compiler_diagnostic(self):
-        diagnostic = "error[E0401]: E_LOWER UNSUPPORTED_THREADS_TARGET"
-        for target in ("windows-amd64",):
-            for exit_code, stderr, artifact, expected in (
-                (1, diagnostic, False, "PASS"),
-                (1, diagnostic, True, "FAIL"),
-                (1, "cannot read source", False, "FAIL"),
-                (None, "", False, "FAIL"),
-                (0, "", True, "FAIL"),
-            ):
-                with self.subTest(target=target, exit_code=exit_code, stderr=stderr, artifact=artifact), tempfile.TemporaryDirectory() as directory:
-                    root = Path(directory)
-                    report = native.Report(target, root / "report")
-                    work = root / "work"
-                    if artifact:
-                        work.mkdir()
-                        (work / ("thread-program" + native.EXE.get(target, ""))).touch()
-                    with patch.object(native, "run", return_value=(exit_code, "", stderr, 0)):
-                        native.thread_checks(report, Path("mio"), report.target, work)
-                    self.assertEqual(report.checks[-1]["status"], expected)
+    def test_windows_threads_run_the_native_suites(self):
+        for target in ("windows-amd64", "windows-arm64"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                report = native.Report(target, root / "report")
+                cli = Path("mio")
+                work = root / "work"
+                with patch.object(native, "darwin_thread_core") as core, \
+                     patch.object(native, "darwin_thread_programs") as programs:
+                    native.thread_checks(report, cli, target, work)
+                core.assert_called_once_with(report, cli, work / "core", target=target)
+                programs.assert_called_once_with(report, cli, work / "programs", target=target)
 
     def test_parity_matrix_is_complete_and_honest(self):
         """docs/parity/matrix.json has one entry per platform and feature, and VALIDATED_BY_CI always cites passing checks."""
