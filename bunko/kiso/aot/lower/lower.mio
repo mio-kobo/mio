@@ -441,14 +441,16 @@ waza emit_shadow_push(code: arm64.Assembler, patches: []macho.AddressPatch,
     }
     emit_root_sources(code, source_base, source_offset, root);
     emit(code, arm64.add_imm_x(24, 31, 0, iie));
-    moshi (attached_roots_enabled(code)) { arm64.assembler_bl(code,"attached_roots_publish"); }
+    // 普通 worker 构建下，所有安全点（poll/retain/heap_enter/block_enter）均直接传递 x24 并 release-store thread_shadow；
+    // 跳过 emit_shadow_push/pop 处冗余的 attached_roots_publish（--observe / worker_evidence 仍保留）。
+    moshi (attached_roots_enabled(code) && !(worker_roots_enabled(code) && arm64.assembler_label_word(code,"worker_observe")<0 && arm64.assembler_label_word(code,"worker_evidence")<0)) { arm64.assembler_bl(code,"attached_roots_publish"); }
     kaesu bytes;
 }
 
 waza emit_shadow_pop(code: arm64.Assembler, bytes: int64) -> unit {
     emit(code, arm64.ldr_x(24, 31, 0));
     adjust_sp(code, bytes, iie);
-    moshi (attached_roots_enabled(code)) { arm64.assembler_bl(code,"attached_roots_publish"); }
+    moshi (attached_roots_enabled(code) && !(worker_roots_enabled(code) && arm64.assembler_label_word(code,"worker_observe")<0 && arm64.assembler_label_word(code,"worker_evidence")<0)) { arm64.assembler_bl(code,"attached_roots_publish"); }
 }
 
 waza emit_runtime_init(code: arm64.Assembler, capacity: int64, metadata_bytes: int64) -> unit {
