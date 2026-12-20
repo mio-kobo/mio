@@ -27,7 +27,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[4]
 TEXT_BASE, CODE_OFFSET, DATA_BASE = 0x400000, 0x1000, 0x10000000
 EXIT_42 = bytes([0xB8, 0x01, 0x00, 0x00, 0x02, 0xBF, 0x2A, 0x00, 0x00, 0x00, 0x0F, 0x05])
-# The second image starts execution after five NOPs (a non-zero LC_MAIN entry offset); the NOPs are real code, not skipped bytes.
+# The second image starts execution after five NOPs (a non-zero entry offset); the NOPs are real code, not skipped bytes.
 NOPS = bytes([0x90] * 5)
 IMAGES = {"plain": (EXIT_42, 0, 0), "data": (NOPS + EXIT_42, 5, 4104)}
 
@@ -57,9 +57,9 @@ def check_image(data, code, entry_offset, bss_size):
     magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved = struct.unpack_from("<IiiIIIII", data)
     expect(magic == 0xFEEDFACF, "MH_MAGIC_64")
     expect(cputype == 0x01000007 and cpusubtype == 3, "CPU_TYPE_X86_64 (0x01000007), CPU_SUBTYPE_X86_64_ALL (3)")
-    expect(filetype == 2 and flags == 0x85 and reserved == 0, "MH_EXECUTE with MH_NOUNDEFS|MH_DYLDLINK|MH_TWOLEVEL and no MH_PIE")
+    expect(filetype == 2 and flags == 1 and reserved == 0, "MH_EXECUTE with MH_NOUNDEFS")
     has_data = bss_size > 0
-    expect(ncmds == (9 if has_data else 8), "load command count")
+    expect(ncmds == (8 if has_data else 7), "load command count")
     off, kinds, sections, entry = 32, [], {}, None
     segments = []
     for _ in range(ncmds):
@@ -74,16 +74,15 @@ def check_image(data, code, entry_offset, bss_size):
                 sect = cstr(data[so:so + 16]), cstr(data[so + 16:so + 32])
                 addr, ssize, soffset, align, _r, _n, sflags = struct.unpack_from("<QQIIIII", data, so + 32)
                 sections[sect] = (addr, ssize, soffset, align, sflags)
-        elif cmd == 0x80000028:
-            entry = struct.unpack_from("<Q", data, off + 8)[0]
+        elif cmd == 5:
+            expect(size == 184 and struct.unpack_from("<II", data, off + 8) == (4, 42), "LC_UNIXTHREAD x86_THREAD_STATE64")
+            entry = struct.unpack_from("<Q", data, off + 16 + 16 * 8)[0]
         elif cmd == 0x32:
             platform_id, minos, sdk = struct.unpack_from("<III", data, off + 8)
             expect(platform_id == 1 and minos == 0xB0000 and sdk == 0xB0000, "LC_BUILD_VERSION macOS 11.0")
-        elif cmd == 0xE:
-            expect(data[off + 12:off + 25] == b"/usr/lib/dyld", "dylinker path")
         off += size
     expect(off == 32 + sizeofcmds, "sizeofcmds")
-    expect(kinds.count(0x19) == (4 if has_data else 3) and 2 in kinds and 0xB in kinds and 0xE in kinds and 0x32 in kinds, "required load commands")
+    expect(kinds.count(0x19) == (4 if has_data else 3) and 2 in kinds and 0xB in kinds and 0x32 in kinds and 5 in kinds and 0xE not in kinds and 0x80000028 not in kinds, "required load commands")
     by_name = {seg[0]: seg for seg in segments}
     expect(by_name["__PAGEZERO"][1:3] == (0, TEXT_BASE) and by_name["__PAGEZERO"][5:7] == (0, 0), "__PAGEZERO covers 0..0x400000 with no access")
     expect(by_name["__TEXT"][1:7] == (TEXT_BASE, file_size, 0, file_size, 5, 5), "__TEXT r-x maps the file from offset 0")
@@ -94,7 +93,7 @@ def check_image(data, code, entry_offset, bss_size):
         expect(sections[("__bss", "__DATA")] == (DATA_BASE, bss_size, 0, 3, 1), "__bss is S_ZEROFILL")
         expect(by_name["__LINKEDIT"][1] == DATA_BASE + size, "__LINKEDIT after __DATA")
     expect(by_name["__LINKEDIT"][3] == file_size and by_name["__LINKEDIT"][4] == 0, "__LINKEDIT at end of file, empty")
-    expect(entry == CODE_OFFSET + entry_offset, "LC_MAIN entryoff")
+    expect(entry == TEXT_BASE + CODE_OFFSET + entry_offset, "LC_UNIXTHREAD RIP")
     expect(len(data) == file_size and data[CODE_OFFSET:text_end] == code, "code bytes and file size")
 
 
@@ -132,21 +131,23 @@ def main():
         archs = subprocess.run(["lipo", "-archs", str(data)], capture_output=True, text=True).stdout.strip()
         expect(archs == "x86_64", f"lipo -archs: {archs!r}")
         out = subprocess.run(["otool", "-l", str(data)], capture_output=True, text=True, check=True).stdout
-        for needle in ("segname __PAGEZERO", "segname __TEXT", "segname __DATA", "sectname __bss", "cmd LC_MAIN", "cmd LC_BUILD_VERSION", "minos 11.0", "platform 1"):
+        for needle in ("segname __PAGEZERO", "segname __TEXT", "segname __DATA", "sectname __bss", "cmd LC_UNIXTHREAD", "cmd LC_BUILD_VERSION", "minos 11.0", "platform 1"):
             expect(needle in out, "otool -l lacks " + repr(needle))
-        print("otool/lipo: PASS (arch x86_64, segments, LC_MAIN, minos 11.0)")
+        print("otool/lipo: PASS (arch x86_64, segments, LC_UNIXTHREAD, minos 11.0)")
     else:
         print(f"otool/lipo: NOT_RUN (needs macOS with Xcode command line tools; host is {platform.system()})")
 
     host = f"{platform.system()}/{platform.machine()}"
     executed = False
     if platform.system() == "Darwin" and platform.machine() == "x86_64":
+        env = dict(os.environ)
+        env.pop("DYLD_INSERT_LIBRARIES", None)
         for image in (plain, data):
             exe = work / ("run-" + image.name)
             shutil.copyfile(image, exe)
             exe.chmod(0o755)
-            proc = subprocess.run([str(exe)], capture_output=True, timeout=60)
-            expect(proc.returncode == 42, f"{image.name}: exit {proc.returncode}, expected 42")
+            proc = subprocess.run([str(exe)], capture_output=True, timeout=60, env=env)
+            expect(proc.returncode == 42, f"{image.name}: exit {proc.returncode}, expected 42: {proc.stderr!r}")
         print(f"execution: PASS (native {host}, both images exit 42)")
         executed = True
     else:

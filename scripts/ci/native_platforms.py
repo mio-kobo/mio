@@ -70,7 +70,7 @@ TCP_PACKAGE = "bunko/kiso/net/tcp"
 # Packages whose native primitives exist only on some targets (the other targets reject the program at build time or
 # report the operation unsupported). On every other target the package is reported NOT_RUN -- never PASS -- and is not a
 # required check; it becomes required there only when that target's backend lands (see docs/async-networking.md).
-TARGET_ONLY_PACKAGES = {"bunko/kiso/thread": ("linux-amd64", "darwin-arm64", "linux-arm64"), "bunko/kiso/net/tcp_async": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-amd64", "windows-arm64"), "bunko/kiso/reactor": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/reactor/threaded": ("linux-amd64", "darwin-arm64", "linux-arm64"), "bunko/kiso/ffi/linux": ("linux-amd64",)}
+TARGET_ONLY_PACKAGES = {"bunko/kiso/thread": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/net/tcp_async": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-amd64", "windows-arm64"), "bunko/kiso/reactor": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/reactor/threaded": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/ffi/linux": ("linux-amd64",)}
 ECHO_SERVER = "examples/tcp_echo_server.mio"
 ECHO_CLIENT = "examples/tcp_echo_client.mio"
 
@@ -968,6 +968,10 @@ def thread_checks(report, cli, target, work):
         darwin_thread_programs(report, cli, work / "programs", target=target)
         darwin_thread_faults(report, cli, work / "faults", target=target)
         return
+    if target == "darwin-amd64":
+        darwin_thread_core(report, cli, work / "core", target=target)
+        darwin_thread_programs(report, cli, work / "programs", target=target)
+        return
     # The Darwin ARM64 job runs its own thread suites. The remaining targets require an explicit compiler rejection.
     if target == "darwin-arm64":
         return report.check("thread-natives-fail-closed", "NOT_APPLICABLE", "native", "", required=False, note="darwin-arm64 implements the thread natives; see darwin-thread-programs")
@@ -1023,7 +1027,7 @@ def darwin_worker_baseline(report, cli, work):
 
 
 def darwin_thread_core(report, cli, work, target="darwin-arm64"):
-    """Run the public start/join witness for the AArch64 worker bridge."""
+    """Run the public start/join witness."""
     prefix = "darwin" if target == "darwin-arm64" else target
     expected = b"hai\n7\n500500\n2001000\n4501500\n1400\n"
     Path(work).mkdir(parents=True, exist_ok=True)
@@ -1034,6 +1038,11 @@ def darwin_thread_core(report, cli, work, target="darwin-arm64"):
         if not ok:
             failures.append("%s: build failed: %s" % (label, reason))
             continue
+        if target == "darwin-amd64" and label == "normal":
+            code, out, err, _ = run(report, f"{prefix}-thread-linkage", ["otool", "-L", image], timeout=30)
+            deps = [line.split()[0] for line in out.splitlines()[1:] if line.strip()]
+            linked = code == 0 and deps == ["/usr/lib/libSystem.B.dylib"]
+            report.check(f"{prefix}-thread-linkage", "PASS" if linked else "FAIL", "native", "" if linked else brief(err or out))
         for repeat in range(10):
             code, out, err, _ = run(report, f"{prefix}-thread-core-run-{label}-{repeat}", [image], timeout=60)
             if code != 0 or out.encode() != expected:
@@ -1046,7 +1055,7 @@ def darwin_thread_core(report, cli, work, target="darwin-arm64"):
 
 
 def darwin_thread_programs(report, cli, work, target="darwin-arm64"):
-    """Build and run the AArch64 thread and channel programs with shared output expectations."""
+    """Build and run thread and channel programs with shared output expectations."""
     prefix = "darwin" if target == "darwin-arm64" else target
     import importlib.util
     spec = importlib.util.spec_from_file_location("threads_run", ROOT / "tests/threads/run.py")
@@ -1060,8 +1069,14 @@ def darwin_thread_programs(report, cli, work, target="darwin-arm64"):
         "channel_exhaustion": b"channel exhaustion: ok\n",
         "array_bulk_safepoint": b"1230159\n200010000\n",
     }
-    names.extend(("channel_exhaustion", "channel_concurrent_alloc", "array_bulk_safepoint"))
+    if target != "darwin-amd64":
+        # The exhaustion fixture assumes the AArch64 runtime's fixed control-block pool.
+        names.append("channel_exhaustion")
+    names.extend(("channel_concurrent_alloc", "array_bulk_safepoint"))
     stress.extend(("channel_concurrent_alloc", "array_bulk_safepoint"))
+    if target == "darwin-amd64":
+        names.extend(("stack_reuse", "control_word_limits"))
+        stress.extend(("many", "channel_mpmc", "lifecycle_cycles", "stack_reuse"))
     expected = {**module.PROGRAMS, **aarch64_cases}
     Path(work).mkdir(parents=True, exist_ok=True)
     failures, passed = [], []
@@ -1078,7 +1093,7 @@ def darwin_thread_programs(report, cli, work, target="darwin-arm64"):
                                   str(ROOT / "tests/threads" / (name + ".mio")), target, image, extra=extra)
         return name, label, image, ok, reason
 
-    # 38 次 mio build 互不依赖，编译阶段可并行；运行阶段串行以免 creation_limit 等时序用例误报。
+    # 各次 mio build 互不依赖，编译阶段可并行；运行阶段串行以免 creation_limit 等时序用例误报。
     for name, label, image, ok, reason in parallel_map(build_one, jobs):
         if not ok:
             failures.append("%s/%s: build failed: %s" % (name, label, brief(reason, 160)))
