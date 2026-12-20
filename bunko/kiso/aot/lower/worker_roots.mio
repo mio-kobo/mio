@@ -222,6 +222,8 @@ waza wr_call(c:arm64.Assembler,name:string) -> unit {
         arm64.assembler_bl(c, "trace_worker_finished");
         arm64.assembler_label(c, started_label);
     }
+    // Linux worker start handles an OS create failure after the partial context has been closed.
+    moshi (name == "thread_open_shared" && arm64.assembler_label_word(c, "linux_thread_abi") >= 0) { kaesu; }
     moshi(arm64.assembler_label_word(c,"worker_evidence")>=0){arm64.assembler_cbnz_x(c,0,"runtime_error");}
     sore {
         kaku names=["gc_block_enter","gc_block_leave","thread_open_shared","thread_wait_started","thread_wait_completion","thread_close","gc_mutator_poll","gc_heap_enter","thread_attach","thread_enter","thread_leave","gc_scan_roots"];
@@ -840,10 +842,30 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
     emit(c,arm64.str_x(9,10,gc.thread_user));emit(c,arm64.str_x(9,10,560));emit(c,arm64.str_x(31,10,544));wr_num(c,11,1);emit(c,arm64.str_x(11,10,552));emit(c,arm64.add_imm_x(9,10,544,iie));emit(c,arm64.str_x(9,10,gc.thread_shadow));
     emit(c,arm64.str_x(23,10,568));emit(c,arm64.str_x(28,10,8640));
     kaku worker_address=len(c.words);emit(c,arm64.movz_x(9,0,0));emit(c,arm64.str_x(9,10,gc.thread_entry));
-    wr_poll(c,p,first,"gc_block_enter");emit(c,arm64.ldr_x(0,31,0));wr_imports(c,p,first);wr_call(c,"thread_open_shared");emit(c,arm64.ldr_x(0,31,0));wr_imports(c,p,first);wr_call(c,"thread_wait_started");
+    wr_poll(c,p,first,"gc_block_enter");emit(c,arm64.ldr_x(0,31,0));wr_imports(c,p,first);wr_call(c,"thread_open_shared");
+    kaku linux_threads = arm64.assembler_label_word(c, "linux_thread_abi") >= 0;
+    moshi (linux_threads) { arm64.assembler_cbnz_x(c, 0, "worker_open_failed"); }
+    emit(c,arm64.ldr_x(0,31,0));wr_imports(c,p,first);wr_call(c,"thread_wait_started");
     wr_current(c,p,first);wr_call(c,"gc_block_leave");emit(c,arm64.ldr_x(10,31,0));wr_ctx(c,p,first,9,1);emit(c,arm64.sub_x(9,10,9));wr_num(c,13,wr_stride);emit(c,arm64.udiv_x(9,9,13));emit(c,arm64.add_imm_x(11,9,1,iie));wr_num(c,12,wr_generation);emit(c,arm64.add_x(12,10,12));emit(c,arm64.ldr_x(12,12,0));wr_num(c,13,256);emit(c,arm64.mul_x(12,12,13));emit(c,arm64.add_x(11,11,12));
     wr_addr(c,14,10,wr_claim);emit(c,arm64.stlr_x(11,14));
     emit(c,arm64.str_x(11,31,176));emit(c,arm64.add_imm_x(31,31,32,iie));attached_restore(c);
+    moshi (linux_threads) {
+        // thread_open_shared already closed the partial context. Return its errno and release the slot.
+        arm64.assembler_label(c, "worker_open_failed");
+        emit(c, arm64.cmp_imm_x(0, 35, iie));
+        arm64.assembler_b_cond(c, 1, "worker_open_errno");
+        wr_num(c, 0, 11); // The public API uses Linux EAGAIN for creation limits.
+        arm64.assembler_label(c, "worker_open_errno");
+        emit(c, arm64.sub_x(9, 31, 0));
+        emit(c, arm64.str_x(9, 31, 176));
+        wr_current(c, p, first);
+        wr_call(c, "gc_block_leave");
+        emit(c, arm64.ldr_x(10, 31, 0));
+        wr_addr(c, 14, 10, wr_claim);
+        emit(c, arm64.stlr_x(31, 14));
+        emit(c, arm64.add_imm_x(31, 31, 32, iie));
+        attached_restore(c);
+    }
     attached_save(c,"attached_worker_join");
     emit(c,arm64.sub_imm_x(31,31,32,iie));
     wr_current(c,p,first);

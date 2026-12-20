@@ -96,3 +96,106 @@ waza test_rpc_unsaved_document_and_invalid_navigation_params() -> unit {
     notify(state, "{\"method\":\"$/cancelRequest\",\"params\":{\"id\":99}}");
     testing.expect(rpc_code(query(state, uri, text, 0, "textDocument/hover", iie)) == -32800, "registered semantic request honors queued cancellation");
 }
+waza expect_symbol_kind(doc: json.Document, node: int64, expected: int64, message: string) -> unit {
+    kaku kind = json.integer(doc, json.member(doc, node, "kind"));
+    testing.expect(kind != mu, message);
+    moshi (kind != mu) {
+        testing.expect(kind == expected, message);
+    }
+}
+waza test_rpc_document_symbol_fast_path_structure_and_kinds() -> unit {
+    kaku state = session("/", "");
+    request(state, "{\"id\":0,\"method\":\"initialize\"}");
+    kaku uri = "file:///__mio_rpc_docsymbol__/main.mio";
+    kaku text = "teisu LIMIT: int64 = 10;\nkata Point { x: int64; y: int64; }\nsentaku Color { Red; Rgb(int64, int64, int64); }\nkoukai waza sum(a: int64, b: int64) -> int64 { kaesu a + b; }\n";
+    open_source(state, uri, text);
+    kaku symbols = query(state, uri, text, 0, "textDocument/documentSymbol", iie);
+    kaku result = json.member(symbols, symbols.root, "result");
+    testing.expect(rpc_code(symbols) == 0, "documentSymbol succeeds");
+    testing.expect(result >= 0 && len(symbols.values[result].children) == 4, "returns teisu, kata, sentaku, waza");
+    moshi (result >= 0 && len(symbols.values[result].children) == 4) {
+        kaku c = symbols.values[result].children[0];
+        testing.expect(json.text(symbols, json.member(symbols, c, "name")) == "LIMIT", "const name");
+        expect_symbol_kind(symbols, c, 14, "const kind 14");
+        testing.expect(json.text(symbols, json.member(symbols, c, "detail")) == "int64", "const detail");
+        testing.expect(json.member(symbols, c, "range") >= 0 && json.member(symbols, c, "selectionRange") >= 0, "const ranges");
+        testing.expect(len(symbols.values[json.member(symbols, c, "children")].children) == 0, "const has no children");
+
+        kaku s = symbols.values[result].children[1];
+        testing.expect(json.text(symbols, json.member(symbols, s, "name")) == "Point", "struct name");
+        expect_symbol_kind(symbols, s, 23, "struct kind 23");
+        kaku s_children = json.member(symbols, s, "children");
+        testing.expect(s_children >= 0 && len(symbols.values[s_children].children) == 2, "struct has 2 field children");
+        moshi (s_children >= 0 && len(symbols.values[s_children].children) == 2) {
+            kaku fx = symbols.values[s_children].children[0];
+            kaku fy = symbols.values[s_children].children[1];
+            testing.expect(json.text(symbols, json.member(symbols, fx, "name")) == "x", "field x name");
+            expect_symbol_kind(symbols, fx, 8, "field x kind 8");
+            testing.expect(json.text(symbols, json.member(symbols, fx, "detail")) == "int64", "field x detail");
+            testing.expect(json.text(symbols, json.member(symbols, fy, "name")) == "y", "field y name");
+            expect_symbol_kind(symbols, fy, 8, "field y kind 8");
+        }
+
+        kaku e = symbols.values[result].children[2];
+        testing.expect(json.text(symbols, json.member(symbols, e, "name")) == "Color", "enum name");
+        expect_symbol_kind(symbols, e, 10, "enum kind 10");
+        kaku e_children = json.member(symbols, e, "children");
+        testing.expect(e_children >= 0 && len(symbols.values[e_children].children) == 2, "enum has 2 variant children");
+        moshi (e_children >= 0 && len(symbols.values[e_children].children) == 2) {
+            kaku v0 = symbols.values[e_children].children[0];
+            kaku v1 = symbols.values[e_children].children[1];
+            testing.expect(json.text(symbols, json.member(symbols, v0, "name")) == "Red", "variant Red name");
+            expect_symbol_kind(symbols, v0, 22, "variant Red kind 22");
+            testing.expect(json.text(symbols, json.member(symbols, v1, "name")) == "Rgb", "variant Rgb name");
+            expect_symbol_kind(symbols, v1, 22, "variant Rgb kind 22");
+        }
+
+        kaku f = symbols.values[result].children[3];
+        testing.expect(json.text(symbols, json.member(symbols, f, "name")) == "sum", "function name");
+        expect_symbol_kind(symbols, f, 12, "function kind 12");
+        testing.expect(json.text(symbols, json.member(symbols, f, "detail")) == "sum(a: int64, b: int64) -> int64", "function detail signature");
+        testing.expect(len(symbols.values[json.member(symbols, f, "children")].children) == 0, "function has no children");
+    }
+}
+waza test_rpc_document_symbol_overlay_partial_and_missing_import() -> unit {
+    kaku state = session("/", "");
+    request(state, "{\"id\":0,\"method\":\"initialize\"}");
+
+    // 1. In-memory unsaved overlay document
+    kaku unsaved_uri = "untitled:outline_test";
+    kaku unsaved_text = "waza local() -> int64 { kaesu 7; }";
+    open_source(state, unsaved_uri, unsaved_text);
+    kaku unsaved = query(state, unsaved_uri, unsaved_text, 0, "textDocument/documentSymbol", iie);
+    kaku unsaved_result = json.member(unsaved, unsaved.root, "result");
+    testing.expect(unsaved_result >= 0 && len(unsaved.values[unsaved_result].children) == 1, "overlay document returns outline");
+    moshi (unsaved_result >= 0 && len(unsaved.values[unsaved_result].children) == 1) {
+        testing.expect(json.text(unsaved, json.member(unsaved, unsaved.values[unsaved_result].children[0], "name")) == "local", "overlay symbol name");
+    }
+
+    // 2. Partial file with syntax error after a valid declaration
+    kaku partial_uri = "file:///__mio_rpc_docsymbol__/partial.mio";
+    kaku partial_text = "waza valid() -> int64 { kaesu 1; }\nwaza broken(\n";
+    open_source(state, partial_uri, partial_text);
+    kaku partial = query(state, partial_uri, partial_text, 0, "textDocument/documentSymbol", iie);
+    kaku partial_result = json.member(partial, partial.root, "result");
+    testing.expect(partial_result >= 0 && len(partial.values[partial_result].children) == 1, "partial AST returns parsed declaration before syntax error");
+    moshi (partial_result >= 0 && len(partial.values[partial_result].children) == 1) {
+        testing.expect(json.text(partial, json.member(partial, partial.values[partial_result].children[0], "name")) == "valid", "partial symbol name");
+    }
+
+    // 3. File importing a nonexistent dependency (must not run resolver)
+    kaku missing_dep_uri = "file:///__mio_rpc_docsymbol__/missing_dep.mio";
+    kaku missing_dep_text = "yobu \"nonexistent/missing_dep\";\nwaza standalone() -> unit { kaesu; }\n";
+    open_source(state, missing_dep_uri, missing_dep_text);
+    kaku missing_dep = query(state, missing_dep_uri, missing_dep_text, 0, "textDocument/documentSymbol", iie);
+    kaku missing_dep_result = json.member(missing_dep, missing_dep.root, "result");
+    testing.expect(missing_dep_result >= 0 && len(missing_dep.values[missing_dep_result].children) == 1, "file with missing import still returns outline");
+    moshi (missing_dep_result >= 0 && len(missing_dep.values[missing_dep_result].children) == 1) {
+        testing.expect(json.text(missing_dep, json.member(missing_dep, missing_dep.values[missing_dep_result].children[0], "name")) == "standalone", "missing import symbol name");
+    }
+
+    // 4. Missing/unreadable document returns []
+    kaku absent = query(state, "file:///__mio_rpc_docsymbol__/does_not_exist.mio", "", 0, "textDocument/documentSymbol", iie);
+    kaku absent_result = json.member(absent, absent.root, "result");
+    testing.expect(absent_result >= 0 && len(absent.values[absent_result].children) == 0, "absent document returns empty array");
+}
