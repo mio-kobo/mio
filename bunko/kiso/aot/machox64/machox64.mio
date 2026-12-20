@@ -208,8 +208,8 @@ waza uleb(bytes: []uint8, value: int64) -> unit {
 }
 
 // 为 darwin-amd64 线程运行时生成带 libSystem.B.dylib 动态符号绑定的 Mach-O。
-// 导入槽位所在页由文件提供，固定地址保持不变。将空的 LC_SYMTAB (24B) + LC_DYSYMTAB (80B)
-// 原地替换为等长的 LC_LOAD_DYLIB (56B) + LC_DYLD_INFO_ONLY (48B)。
+// 导入槽位所在页由文件提供，固定地址保持不变。
+// 在头部预留空间追加 LC_LOAD_DYLIB 和 LC_DYLD_INFO_ONLY。Big Sur dyld 仍要求 LC_DYSYMTAB。
 // 每个导入符号绑定到 __DATA 段（segment 2）内 import_offset + index * 8 的 8 字节槽位。
 koukai waza executable_linked(spec: ImageSpec, symbols: []string, import_offset: int64) -> ImageResult {
     moshi (len(symbols) == 0 || import_offset < 0 || import_offset > spec.bss_size - len(symbols) * 8) {
@@ -223,38 +223,34 @@ koukai waza executable_linked(spec: ImageSpec, symbols: []string, import_offset:
     kaku bytes = base.bytes;
     kaku at = header_size;
     kaku index = 0;
-    kaku sym = -1;
     kaku link = -1;
     aida (index < get32(bytes, 16)) {
         kaku cmd = get32(bytes, at);
         kaku size = get32(bytes, at + 4);
-        moshi (cmd == 2) { sym = at; }
         moshi (cmd == 25 && bytes[at + 10] == uint8(76)) { link = at; }
         at = at + size;
         index = index + 1;
     }
-    moshi (sym < 0 || link < 0 || get32(bytes, sym + 24) != 11 || get32(bytes, sym + 28) != 80) {
-        kaesu ImageResult { bytes: [], error: "UNEXPECTED_STATIC_COMMANDS" };
+    moshi (link < 0 || at + 104 > code_offset) {
+        kaesu ImageResult { bytes: [], error: "INVALID_LINKED_COMMANDS" };
     }
-    index = 0;
-    aida (index < 104) {
-        bytes[sym + index] = uint8(0);
-        index = index + 1;
-    }
+    set32(bytes, 16, index + 2);
+    set32(bytes, 20, at - header_size + 104);
+    kaku dylib = at;
     // LC_LOAD_DYLIB "/usr/lib/libSystem.B.dylib" (56 bytes)
-    set32(bytes, sym, 12);
-    set32(bytes, sym + 4, 56);
-    set32(bytes, sym + 8, 24);
-    set32(bytes, sym + 16, 65536);
-    set32(bytes, sym + 20, 65536);
+    set32(bytes, dylib, 12);
+    set32(bytes, dylib + 4, 56);
+    set32(bytes, dylib + 8, 24);
+    set32(bytes, dylib + 16, 65536);
+    set32(bytes, dylib + 20, 65536);
     kaku path = string.to_bytes("/usr/lib/libSystem.B.dylib");
     index = 0;
     aida (index < len(path)) {
-        bytes[sym + 24 + index] = path[index];
+        bytes[dylib + 24 + index] = path[index];
         index = index + 1;
     }
     // LC_DYLD_INFO_ONLY (48 bytes)
-    kaku info = sym + 56;
+    kaku info = dylib + 56;
     set32(bytes, info, 2147483682);
     set32(bytes, info + 4, 48);
     kaku stream: []uint8 = [];
