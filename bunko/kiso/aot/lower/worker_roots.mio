@@ -448,7 +448,12 @@ waza emit_worker_tlab(c:arm64.Assembler,p:[]macho.AddressPatch,first:int64) -> u
     wr_num(c,0,wr_tlab_bytes-16);
     emit(c,arm64.movz_x(1,0,0));
     arm64.assembler_bl(c,"runtime_alloc_reserve");
-    arm64.assembler_cbz_x(c,0,"runtime_tlab_refill_done");
+    arm64.assembler_cbnz_x(c,0,"runtime_tlab_refill_ok");
+    // 堆碎片化无连续 32 KiB 空闲块时，持锁直接回退 runtime_alloc_try，避免每个小对象释放锁并退入完整 STW Epoch。
+    emit(c,arm64.ldp_x(0,1,31,8));
+    arm64.assembler_bl(c,"runtime_alloc_try");
+    arm64.assembler_b(c,"runtime_tlab_refill_done");
+    arm64.assembler_label(c,"runtime_tlab_refill_ok");
     emit(c,arm64.ldr_x(9,31,0));
     wr_addr(c,9,9,wr_tlab);
     emit(c,arm64.sub_imm_x(10,0,16,iie));
