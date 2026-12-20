@@ -9,9 +9,8 @@ versions solely to exercise manager upgrades; shipped compiler bytes are unchang
 ## Stable inputs and review boundary
 
 `package-managers.yml` reads an **already published** stable GitHub Release for
-any supported version (`v2.1+`, including future majors). Manual dispatch is
-always dry run. It resolves the release tag to its permanent version archive
-branch (`v2.1.2` -> `Mio-2.1.2`, `v3.0.0` -> `Mio-3.0.0`) and requires the tag
+any version with a reviewed bootstrap profile. Manual dispatch defaults to a dry
+run. The workflow resolves the release tag to its permanent version archive branch (`v2.1.2` -> `Mio-2.1.2`, `v3.0.0` -> `Mio-3.0.0`) and requires the tag
 to be that branch's exact tip. The historical, already published v2.1.0 tag is
 the only exception and may remain an ancestor of `Mio-2.1`. Release branches do
 not need to be merged into the default branch. A missing branch, moved branch,
@@ -30,20 +29,22 @@ a `<target>-native-report.json`, `<target>-verification.json` or
 `<target>-package-manager-verification.json` report that the Release omitted,
 the gate copies the byte-identical attested report pinned under `evidence/<tag>/`
 and accepts it only when its SHA-256 equals the signed inventory entry. Payload
-archives, seed evidence and the signed release evidence itself are never restored
-this way; their absence fails closed. `evidence/v2.1.2/README.md` records the
-provenance of the only pinned release.
+archives and the signed release evidence itself must come from the Release.
+`evidence/v2.1.2/README.md` records the provenance of the pinned v2.1.2 reports.
+For v2.2.0 the gate restores the original seed logs from a copy of the tagged
+Actions run artifact under `scripts/distribution/evidence/v2.2.0/`. The gate
+checks every restored log against the signed inventory and the seed report.
 
 For stable builds, follow the [trusted bootstrap and release verification instructions](../../docs/testing.md#stable-distribution-and-trusted-gf4).
 Use the complete `mio-stable-release-assets-<run>-<attempt>` artifact from the
 tagged run. The package-manager gate verifies the GitHub Actions attestation
-against the exact tag and source commit, then compares the frozen GF4 origin
-report with the natively tested B/C/D compiler in each package.
+against the exact tag and source commit, then compares the trusted seed report
+with the natively tested B/C/D compiler in each package.
 
 Generated output includes both Formulae with real archive hashes, both WinGet
 Inno multi-file manifests, and both AMD64 Debian packages. No fake stable Formula or
-placeholder SHA is committed. Actual manager install tests must pass for each
-platform before cross-repository proposal jobs run. All generated files and real
+placeholder SHA is committed. Homebrew, APT, and Chocolatey install tests must
+pass before cross-repository proposal jobs run. All generated files and real
 manager reports are downloadable Actions artifacts.
 
 ## Activation (maintainer actions, not performed by this PR)
