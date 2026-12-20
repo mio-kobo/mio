@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from package import digest, write_json
-from seed_evidence import NATIVE_V21, REPOSITORY, SEED_LOGS, seed_identity
+from seed_evidence import NATIVE_V21, REPOSITORY, SEED_LOGS, seed_identity, seed_logs
 from stable_release import EVIDENCE_SCHEMAS, REPORT, evidence_files
 from supplemental_evidence import ARCHIVE, EVIDENCE_TAG, LOG_DIR, RELEASE_PURL, STABLE_TAG, restore_logs
 
@@ -310,6 +310,28 @@ class GenericLogArchiveTests(unittest.TestCase):
         self.assertEqual(args[args.index('--source-digest') + 1], SOURCE)
         restored = {f'{GENERIC_LOG_DIR}/{path.name}': path.read_bytes() for path in (self.assets / GENERIC_LOG_DIR).iterdir()}
         self.assertEqual(restored, self.logs)
+
+    def test_v220_restores_only_the_original_staged_logs(self):
+        tag = 'v2.2.0'
+        version = tag[1:]
+        names = seed_logs(version, NATIVE_V21)
+        self.assertIn('signature-stage.log', names)
+        self.assertNotIn('seed-build-A.log', names)
+        self.logs = {f'{GENERIC_LOG_DIR}/{name}': name.encode() for name in names}
+        self.report['version'] = version
+        self.report['files'] = dict.fromkeys(evidence_files(version, NATIVE_V21), 'b' * 64)
+        self.report['files'].update({name: hashlib.sha256(data).hexdigest() for name, data in self.logs.items()})
+        write_json(self.assets / REPORT, self.report)
+        self.write_archive(changed=f'{GENERIC_LOG_DIR}/signature-stage.log')
+        destination = self.assets / GENERIC_LOG_DIR
+        with patch('supplemental_evidence.V220_LOGS', self.payload):
+            with self.assertRaisesRegex(ValueError, 'does not match signed release evidence'):
+                restore_logs(self.assets, tag, SOURCE)
+            self.assertFalse(destination.exists())
+            self.write_archive()
+            restore_logs(self.assets, tag, SOURCE)
+        self.github.assert_not_called()
+        self.assertEqual({f'{GENERIC_LOG_DIR}/{p.name}': p.read_bytes() for p in destination.iterdir()}, self.logs)
 
     def use_v212(self):
         self.release['tag_name'] = 'v2.1.2'

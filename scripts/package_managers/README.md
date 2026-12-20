@@ -65,9 +65,11 @@ no new repository or permission workaround is needed.
    is imported only into a temporary mode-0700 directory and removed on exit.
 4. Run a dry run for the existing stable tag and inspect all artifacts/results.
 5. Set repository variable `MIO_PACKAGE_PUBLISH_ENABLED=true`. Future published
-   Release events can request environment approval and open distribution PRs.
-   They never merge them. Enable GitHub Pages on the APT repository only after
-   reviewing its signed snapshot; publish the key fingerprint independently.
+   Release events can open distribution PRs through the `package-managers` environment.
+   To process an existing release with the current workflow, dispatch on `Mio-2.1`
+   with the exact `tag` and `propose_packages=true`. This opens review PRs only.
+   Enable GitHub Pages on the APT repository after reviewing its signed snapshot.
+   Publish the key fingerprint independently.
 6. Submit the generated `winget/manifests/m/MioKobo/...` tree for review manually
    to `microsoft/winget-pkgs`. No Microsoft submission credentials are used.
 
@@ -214,7 +216,7 @@ Maintainer submission:
    version is already present. Public CCR endpoints may miss private entries.
    For the v2.1.0 repair, check both entries and confirm that any package whose
    content needs updating is Waiting, Pending, Responded, or Updated.
-2. Dry-run `package-managers.yml` on the default branch with the existing
+2. Dry-run `package-managers.yml` on `Mio-2.1` with the existing
    published tag. The workflow resolves the correct version archive branch from
    the tag; no branch name is passed manually. Inspect the generated nupkg files,
    hashes and Windows lifecycle evidence. Dry runs verify locally generated
@@ -223,7 +225,7 @@ Maintainer submission:
    reviewers and protected branch policies for `Mio-2.1`. Store
    `CHOCOLATEY_API_KEY` as that environment's secret. Enable
    `MIO_CHOCOLATEY_PUBLISH_ENABLED` after maintainer review.
-4. Dispatch `package-managers.yml` from the default branch with the tag and
+4. Dispatch `package-managers.yml` from `Mio-2.1` with the tag and
    `submit_chocolatey` enabled, then approve the protected environment. Enable
    `resubmit_chocolatey_v2_1_0` only to authorize the repair of `mio` and
    `mio-core` v2.1.0.

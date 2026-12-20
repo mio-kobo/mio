@@ -285,8 +285,8 @@ def main():
     p.add_argument('--source-sha', required=True)
     p.add_argument('--output', type=Path, required=True)
     a = p.parse_args()
-    # Release-event reruns use their original workflow, which invokes this
-    # entry point from the repository default branch.
+    # Release-event reruns use their original workflow and check out the
+    # maintained package-manager tooling on Mio-2.1.
     restore_logs(a.assets, a.tag, a.source_sha)
     version, records = validate(a.assets, a.tag, json.loads(a.release.read_text()), a.source_sha)
     generate(version, records, a.output)
