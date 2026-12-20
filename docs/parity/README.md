@@ -16,9 +16,9 @@ Only **VALIDATED_BY_CI** counts toward parity (native execution on that platform
 | F GC correctness | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
 | G memory management and root tracking | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
 | H blocking TCP | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
-| I native multithreading | VALIDATED | IMPLEMENTED | VALIDATED | VALIDATED | UNSUPPORTED | IMPLEMENTED |
-| J thread synchronisation | VALIDATED | IMPLEMENTED | VALIDATED | VALIDATED | UNSUPPORTED | IMPLEMENTED |
-| K channels | VALIDATED | IMPLEMENTED | VALIDATED | VALIDATED | UNSUPPORTED | IMPLEMENTED |
+| I native multithreading | VALIDATED | IMPLEMENTED | VALIDATED | VALIDATED | IMPLEMENTED | IMPLEMENTED |
+| J thread synchronisation | VALIDATED | IMPLEMENTED | VALIDATED | VALIDATED | IMPLEMENTED | IMPLEMENTED |
+| K channels | VALIDATED | IMPLEMENTED | VALIDATED | VALIDATED | IMPLEMENTED | IMPLEMENTED |
 | L nonblocking TCP | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
 | M Reactor / event loop | VALIDATED | VALIDATED | VALIDATED | VALIDATED | UNSUPPORTED | UNSUPPORTED |
 | N error handling and resource lifecycle | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED | VALIDATED |
@@ -29,9 +29,9 @@ Only **VALIDATED_BY_CI** counts toward parity (native execution on that platform
 * **linux-arm64 / I native multithreading** (IMPLEMENTED): Native CI evidence for this baseline is pending. Next: Record a passing Linux ARM64 native CI run
 * **linux-arm64 / J thread synchronisation** (IMPLEMENTED): Native CI evidence for this baseline is pending. Next: Record a passing Linux ARM64 native CI run
 * **linux-arm64 / K channels** (IMPLEMENTED): Native CI evidence for this baseline is pending. Next: Record a passing Linux ARM64 native CI run
-* **windows-amd64 / I native multithreading** (UNSUPPORTED): The compiler rejects use of native thread operations with UNSUPPORTED_THREADS_TARGET. Next: Priority 4: CreateThread/WaitOnAddress runtime
-* **windows-amd64 / J thread synchronisation** (UNSUPPORTED): The compiler rejects use of native thread operations with UNSUPPORTED_THREADS_TARGET. Next: Priority 4: CreateThread/WaitOnAddress runtime
-* **windows-amd64 / K channels** (UNSUPPORTED): The compiler rejects use of native thread operations with UNSUPPORTED_THREADS_TARGET. Next: Priority 4: CreateThread/WaitOnAddress runtime
+* **windows-amd64 / I native multithreading** (IMPLEMENTED): Local Windows 10 22H2 x64 run passed 46 build variants and 122 executions on an i7-11700K. Hosted CI evidence is pending. Next: Record a passing Windows AMD64 native CI run
+* **windows-amd64 / J thread synchronisation** (IMPLEMENTED): Local Windows 10 22H2 x64 run passed 46 build variants and 122 executions on an i7-11700K. Hosted CI evidence is pending. Next: Record a passing Windows AMD64 native CI run
+* **windows-amd64 / K channels** (IMPLEMENTED): Local Windows 10 22H2 x64 run passed 46 build variants and 122 executions on an i7-11700K. Hosted CI evidence is pending. Next: Record a passing Windows AMD64 native CI run
 * **windows-amd64 / M Reactor / event loop** (UNSUPPORTED): Fails closed; CI records NOT_RUN (never PASS). Owned by the async session: wait for its Phase D PR before building non-Linux backends here. Next: after the async session's backend PR for this target
 * **windows-arm64 / I native multithreading** (IMPLEMENTED): Verified locally on native Windows 11 24H2 ARM64 (8/8 basic/channel/alloc_lock/concurrent_alloc normal + --gc-stress); hosted CI evidence pending. Next: Record a passing Windows ARM64 native CI run
 * **windows-arm64 / J thread synchronisation** (IMPLEMENTED): Verified locally on native Windows 11 24H2 ARM64 (8/8 normal + --gc-stress); hosted CI evidence pending. Next: Record a passing Windows ARM64 native CI run
