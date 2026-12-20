@@ -1,0 +1,82 @@
+yobu "kiso/aot/elf";
+yobu "kiso/aot/x86_64";
+yobu "kiso/convert";
+yobu "kiso/fs";
+yobu "kiso/os";
+yobu "kiso/string";
+yobu "kiso/testing";
+
+waza cache_word(code: x86_64.Assembler, address: int64, value: int64) -> unit {
+    x86_64.mov_ri(code, x86_64.rcx, address);
+    x86_64.mov_ri(code, x86_64.rdx, value);
+    x86_64.mov_store(code, x86_64.rcx, 0, x86_64.rdx);
+}
+
+waza check_cache_alloc(code: x86_64.Assembler, size: int64, address: int64, bound: int64) -> unit {
+    x86_64.mov_ri(code, x86_64.rax, size);
+    x86_64.call(code, "rt.alloc.locked");
+    x86_64.cmp_ri(code, x86_64.rax, address);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.trap.memory");
+    x86_64.mov_ri(code, x86_64.rcx, gc_state());
+    x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, large_fail_min);
+    x86_64.cmp_ri(code, x86_64.rdx, bound);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.trap.memory");
+    cache_word(code, address, size * 256);
+}
+
+waza test_large_fail_min_reuse_after_sweep() -> unit {
+    testing.expect(large_fail_min >= mut_stackcount + 8 && large_fail_min + 8 <= mut_main_record
+        && (large_fail_min / 8) * 8 == large_fail_min, "large_fail_min 的布局");
+    // 在独立 ELF 的 BSS 内构造小堆，直接执行实际分配器和清扫代码。
+    kaku code = x86_64.assembler();
+    x86_64.label(code, "mutators");
+    kaku heap = elf.data_base + 8192;
+    cache_word(code, elf.data_base, heap + 8192);
+    cache_word(code, elf.data_base + 8, heap + 163840);
+    cache_word(code, gc_state() + 24, heap);
+    cache_word(code, gc_state(), heap);
+    cache_word(code, heap, 8192 * 256);
+    check_cache_alloc(code, 12288, heap + 8192, 12288);
+    // 用堆外哨兵块检测同尺寸和更大请求是否误读链表。
+    cache_word(code, heap + 163840, 24576 * 256);
+    cache_word(code, gc_state(), heap + 163840);
+    check_cache_alloc(code, 12288, heap + 20480, 12288);
+    check_cache_alloc(code, 16384, heap + 32768, 12288);
+    cache_word(code, gc_state(), heap);
+    check_cache_alloc(code, 8192, heap, 12288);
+    check_cache_alloc(code, 10240, heap + 49152, 10240);
+    emit_gc_sweep(code);
+    check_cache_alloc(code, 32768, heap, 0);
+    // 分裂后余下 26624 字节，前两次因余量过小失败，第三次须精确复用。
+    check_cache_alloc(code, 26616, heap + 59392, -26616);
+    check_cache_alloc(code, 26608, heap + 86008, -26608);
+    cache_word(code, heap + 163840, 32768 * 256);
+    cache_word(code, gc_state(), heap + 163840);
+    check_cache_alloc(code, 26608, heap + 112616, -26608);
+    cache_word(code, gc_state(), heap + 32768);
+    check_cache_alloc(code, 26624, heap + 32768, -26608);
+    emit_exit(code, 0);
+    x86_64.label(code, "rt.trap.memory");
+    emit_exit(code, 1);
+    emit_gc_alloc(code);
+    kaku assembled = x86_64.assemble(code);
+    testing.expect(assembled.error == "", "分配器测试汇编");
+    kaku image = elf.executable(elf.ImageSpec { code: assembled.bytes, entry_offset: 0, bss_size: 212992 });
+    testing.expect(image.error == "", "生成分配器测试 ELF");
+    kaku cpu = fs.read_all("/proc/cpuinfo");
+    moshi (cpu.error != mu) { kaesu; }
+    kaku info = string.from_utf8(cpu.data);
+    moshi (info == mu) { kaesu; }
+    moshi (!string.contains(info, "x86_64") && !string.contains(info, "cpu family")) { kaesu; }
+    kaku dir = string.concat("/tmp/mio-large-fail-", convert.format_int(os.pid()));
+    kaku created = fs.create_dir(dir);
+    moshi (created.error != mu) { testing.fail("创建测试目录"); kaesu; }
+    moshi (os.chmod(dir, 448) != 0) { os.remove_dir(dir); testing.fail("保护测试目录"); kaesu; }
+    kaku path = string.concat(dir, "/probe");
+    kaku written = fs.write_all(path, image.bytes);
+    kaku status = -1;
+    moshi (written.error == mu && os.chmod(path, 448) == 0) { status = os.spawn(path, [path]); }
+    os.remove(path);
+    os.remove_dir(dir);
+    testing.expect(status == 0, "大块失败下界、清扫失效和精确复用");
+}
