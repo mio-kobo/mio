@@ -215,18 +215,44 @@ waza emit_gc_alloc(code: x86_64.Assembler) -> unit {
     // large list: first block with size == need or size >= need + 24, unlinked; remainder re-inserted
     x86_64.label(code, "rt.alloc.large");
     x86_64.mov_data(code, x86_64.rcx, gc_state());
+    kaku exhausted = "rt.alloc.bump";
+    moshi (threaded) {
+        // 已计费且持有堆锁。无符号比较仅命中正下界，负值取反后只匹配原请求。
+        exhausted = "rt.alloc.large_miss";
+        x86_64.mov_load(code, x86_64.r9, x86_64.rcx, large_fail_min);
+        x86_64.test_rr(code, x86_64.r9, x86_64.r9);
+        x86_64.jcc(code, x86_64.cc_e, "rt.alloc.large_probe");
+        x86_64.cmp_rr(code, x86_64.rax, x86_64.r9);
+        x86_64.jcc(code, x86_64.cc_ae, "rt.alloc.bump");
+        x86_64.neg_r(code, x86_64.r9);
+        x86_64.cmp_rr(code, x86_64.rax, x86_64.r9);
+        x86_64.jcc(code, x86_64.cc_e, "rt.alloc.bump");
+        x86_64.label(code, "rt.alloc.large_probe");
+        x86_64.mov_rr(code, x86_64.r9, x86_64.rax);
+    }
     x86_64.mov_rr(code, x86_64.r8, x86_64.rcx);
     x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, 0);
     x86_64.label(code, "rt.alloc.large_scan");
     x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
-    x86_64.jcc(code, x86_64.cc_e, "rt.alloc.bump");
+    x86_64.jcc(code, x86_64.cc_e, exhausted);
     x86_64.mov_load(code, x86_64.r10, x86_64.rdx, 0);
     x86_64.shr_ri(code, x86_64.r10, 8);
     x86_64.sub_rr(code, x86_64.r10, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_b, "rt.alloc.large_next");
     x86_64.jcc(code, x86_64.cc_e, "rt.alloc.large_take");
     x86_64.cmp_ri(code, x86_64.r10, 24);
-    x86_64.jcc(code, x86_64.cc_b, "rt.alloc.large_next");
+    moshi (threaded) {
+        // 余量仅 8 或 16 字节时不能分裂，但更大请求可能恰好匹配，不能降低缓存下界。
+        x86_64.jcc(code, x86_64.cc_ae, "rt.alloc.large_take");
+        x86_64.mov_rr(code, x86_64.r9, x86_64.rax);
+        x86_64.neg_r(code, x86_64.r9);
+        x86_64.jmp(code, "rt.alloc.large_next");
+        x86_64.label(code, "rt.alloc.large_miss");
+        x86_64.mov_store(code, x86_64.rcx, large_fail_min, x86_64.r9);
+        x86_64.jmp(code, "rt.alloc.bump");
+    } sore {
+        x86_64.jcc(code, x86_64.cc_b, "rt.alloc.large_next");
+    }
     x86_64.label(code, "rt.alloc.large_take");
     x86_64.mov_load(code, x86_64.r9, x86_64.rdx, 16);
     x86_64.cmp_rr(code, x86_64.r8, x86_64.rcx);
@@ -258,6 +284,12 @@ waza emit_gc_alloc(code: x86_64.Assembler) -> unit {
     x86_64.jmp(code, "rt.alloc.remainder_push");
     x86_64.label(code, "rt.alloc.remainder_large");
     x86_64.mov_data(code, x86_64.r8, gc_state());
+    moshi (threaded) {
+        // rcx 仍为零。有符号比较使负值在大块入链时总是失效。
+        x86_64.cmp_load(code, x86_64.r10, x86_64.r8, large_fail_min);
+        x86_64.jcc(code, x86_64.cc_l, "rt.alloc.remainder_push");
+        x86_64.mov_store(code, x86_64.r8, large_fail_min, x86_64.rcx);
+    }
     x86_64.label(code, "rt.alloc.remainder_push");
     x86_64.mov_load(code, x86_64.rcx, x86_64.r8, 0);
     x86_64.mov_store(code, x86_64.r9, 16, x86_64.rcx);
@@ -503,6 +535,10 @@ waza emit_gc_sweep(code: x86_64.Assembler) -> unit {
     x86_64.mov_data(code, x86_64.rcx, gc_state());
     x86_64.mov_ri(code, x86_64.rax, 0);
     x86_64.mov_store(code, x86_64.rcx, 0, x86_64.rax);
+    moshi (mutators_enabled(code)) {
+        // TLAB 尾部在本次清扫才入链，重建前统一失效。
+        x86_64.mov_store(code, x86_64.rcx, large_fail_min, x86_64.rax);
+    }
     x86_64.mov_data(code, x86_64.rdx, bins_base());
     x86_64.mov_ri(code, x86_64.r8, 66);
     x86_64.label(code, "rt.gc.clear_bins");

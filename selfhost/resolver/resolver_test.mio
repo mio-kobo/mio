@@ -1,3 +1,4 @@
+yobu "selfhost/progress";
 yobu "kiso/array";
 yobu "kiso/string";
 yobu "kiso/testing";
@@ -228,4 +229,16 @@ waza test_binding_table_falls_back_for_foreign_bindings() -> unit {
     testing.expect(!table.complete, "foreign binding detected");
     testing.expect(lookup_binding(result, table, 5, 900) == 3, "scan fallback finds the foreign binding");
     testing.expect(lookup_binding(result, table, 5, 901) == -1, "scan fallback misses absent nodes");
+}
+
+waza test_compile_imports_keep_members_but_skip_foreign_locals() -> unit {
+    kaku lib = resolve_program("lib", parse_source("koukai waza identity(arg: int64) -> int64 { kaku local = arg; kaesu local; } koukai waza other() -> int64 { kaesu 3; }"));
+    kaku app = parse_source("yobu \"lib\"; waza run() -> int64 { kaesu lib.identity(lib.other()); }");
+    kaku files = [SourceFile { file_id: 0, path: "app.mio", ast: app.ast, root: app.root }];
+    kaku full = resolve_package("app", files, [lib]);
+    kaku compact = resolve_imports("app", files, [lib], progress.context(), iie);
+    testing.expect(len(compact.errors) == 0 && len(compact.bindings) == len(full.bindings), "member remapping");
+    testing.expect(symbol_named(full, "arg", 1) >= 0 && symbol_named(full, "local", 0) >= 0, "analysis keeps foreign symbols");
+    testing.expect(symbol_named(compact, "arg", 1) < 0 && symbol_named(compact, "local", 0) < 0, "compiler skips foreign function bodies");
+    testing.expect(symbol_named(compact, "other", 4) >= 0, "later export remains visible");
 }

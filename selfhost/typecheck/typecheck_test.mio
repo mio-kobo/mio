@@ -237,6 +237,28 @@ waza test_cross_file_and_package_constants() -> unit {
     );
 }
 
+waza test_diamond_import_keeps_one_signature() -> unit {
+    kaku leaf_source = parser.parse(string.to_bytes("koukai waza value() -> int64 { kaesu 42; }"));
+    kaku leaf = resolver.resolve_package("leaf",
+        [resolver.SourceFile { file_id: 0, path: "leaf.mio", ast: leaf_source.ast, root: leaf_source.root }], []);
+    kaku leaf_types = check_package(leaf, []);
+
+    kaku branch_source = parser.parse(string.to_bytes("yobu \"leaf\"; koukai waza read() -> int64 { kaesu leaf.value(); }"));
+    kaku branch_files = [resolver.SourceFile {
+        file_id: 0, path: "branch.mio", ast: branch_source.ast, root: branch_source.root
+    }];
+    kaku left = resolver.resolve_package("left", branch_files, [leaf]);
+    kaku right = resolver.resolve_package("right", branch_files, [leaf]);
+    kaku left_types = check_package(left, [leaf_types]);
+    kaku right_types = check_package(right, [leaf_types]);
+
+    kaku app_source = parser.parse(string.to_bytes("yobu \"left\"; yobu \"right\"; chant(left.read() + right.read());"));
+    kaku app = resolver.resolve_package("app",
+        [resolver.SourceFile { file_id: 0, path: "app.mio", ast: app_source.ast, root: app_source.root }], [left, right]);
+    kaku checked = check_package(app, [left_types, right_types]);
+    testing.expect(len(checked.errors) == 0 && len(checked.signatures) == 3, "shared signature is imported once");
+}
+
 waza test_equality_operand_contract() -> unit {
     kaku valid = check_source("kaku n: int64? = 1; chant(1 == 2); chant(hai != iie); chant(n == mu);");
     testing.expect(

@@ -1,0 +1,24 @@
+yobu "kiso/encoding/mochi";
+yobu "selfhost/frontend";
+yobu "selfhost/parser";
+yobu "selfhost/pipeline";
+yobu "selfhost/shio/parallel";
+
+waza build_jobs(entry: string, bunko: string, host: string, target: string, jobs: int64,
+    cache: string, stress: bool, verbose: bool) -> pipeline.NativeBuildResult {
+    moshi (cache != "" || jobs <= 1 || host != "linux-amd64") {
+        kaesu pipeline.build_shio_source(".", entry, bunko, target, jobs, cache, stress, verbose);
+    }
+    kaku pools: []parallel.Pool = [];
+    kaku checked = frontend.compile_with_workers(".", entry, bunko, target == "linux-amd64" || target == "darwin-arm64",
+        host, jobs, waza (paths: []string, slots: []parser.ParseResult?) -> bool {
+            kaesu parallel.parse(pools, jobs, paths, slots);
+        });
+    parallel.close(pools);
+    moshi (checked.error != "") { kaesu pipeline.NativeBuildResult { bytes: [], error: checked.error }; }
+    kaku decoded = mochi.decode(checked.bytes);
+    moshi (decoded.error != mu) { kaesu pipeline.NativeBuildResult { bytes: [], error: "E_IR frontend produced invalid Mochi" }; }
+    kaku file = decoded.value;
+    moshi (file == mu) { kaesu pipeline.NativeBuildResult { bytes: [], error: "E_IR frontend produced invalid Mochi" }; }
+    kaesu pipeline.emit_shio_native(checked.bytes, file, target, stress);
+}

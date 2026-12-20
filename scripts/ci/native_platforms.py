@@ -74,6 +74,9 @@ TARGET_ONLY_PACKAGES = {"bunko/kiso/thread": ("linux-amd64", "darwin-arm64", "li
 ECHO_SERVER = "examples/tcp_echo_server.mio"
 ECHO_CLIENT = "examples/tcp_echo_client.mio"
 
+# The parser pool test imports thread primitives even when the CLI parses inline.
+TARGET_ONLY_PACKAGES["selfhost/shio/parallel"] = ("linux-amd64", "darwin-arm64")
+
 
 def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()

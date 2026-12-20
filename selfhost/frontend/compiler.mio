@@ -25,8 +25,7 @@ koukai kata AnalysisSource { path: string; bytes: []uint8; package_path: string;
 koukai kata AnalysisResult { resolved: []resolver.ResolvedPackage; checked: []typecheck.TypeCheckResult; sources: []AnalysisSource; diagnostics: []AnalysisDiagnostic; error: string; }
 
 koukai kata ShioBuild {
-    workers: int64;
-    temporary_root: string;
+    parallel: bool;
     cache_path: string;
     context: string;
     stamp: []shio.Snapshot;
@@ -255,7 +254,11 @@ waza read_package_source(state: PackageState, file_path: string, key: string, em
     kaesu source.data;
 }
 
-waza load_package(state: PackageState, root: string, requested: string) -> unit {
+kata ParsedBatch { first: int64; slots: []parser.ParseResult?; }
+
+waza inline_only(paths: []string, slots: []parser.ParseResult?) -> bool { kaesu iie; }
+
+waza load_package(state: PackageState, root: string, requested: string, batch: ([]string, []parser.ParseResult?) -> bool) -> unit {
     kaku package_path=source_package_identity(root, requested, state.bunko_root);
     moshi(!progress.checkpoint(state.work)){state.failed[0]=hai;state.diagnostic[0]="E_CANCELLED native service request";kaesu;}
     moshi (state.failed[0] || contains(state.paths, package_path)) { kaesu; }
@@ -303,36 +306,42 @@ waza load_package(state: PackageState, root: string, requested: string) -> unit 
         }
     }
     moshi (len(names) == 0) { state.failed[0] = hai; state.diagnostic[0] = string.concat("E_INPUT empty package: ", package_path); array.truncate(state.visiting, len(state.visiting) - 1); kaesu; }
-    kaku inputs: [][]uint8 = [];
-    kaku parsed_files: []parser.ParseResult? = [];
-    moshi (len(state.shio_build) != 0 && state.shio_build[0].workers > 1 && len(names) > 1 && !host_is_windows()) {
-        kaku at = 0;
-        aida (at < len(names) && !state.failed[0]) {
-            kaku file = path.join(directory, names[at]);
-            moshi (!embedded) { file = source_file_identity(file); }
-            array.push(inputs, read_package_source(state, file, path.join(package_path, names[at]), embedded));
-            at = at + 1;
-        }
-        moshi (state.failed[0]) {
-            array.truncate(state.visiting, len(state.visiting) - 1);
-            kaesu;
-        }
-        parsed_files = shio.parse_in_workers(inputs, state.shio_build[0].workers, state.shio_build[0].temporary_root, iie);
-    }
+    // Read and parse in order until the already consumed prefix alone
+    // justifies a batch. No stat pass, source buffers or slots on a miss.
+    kaku pending: ParsedBatch? = mu;
+    kaku bytes = 0;
+    kaku candidate = len(state.shio_build) != 0 && state.shio_build[0].parallel && !embedded && len(state.overlays) == 0 && len(names) > 4;
     kaku files: []resolver.SourceFile = [];
     kaku dependencies: []string = [];
     kaku index = 0;
     aida (index < len(names)) {
         kaku file_path = path.join(directory, names[index]);
         moshi(!embedded){file_path=source_file_identity(file_path);}
-        kaku data: []uint8 = [];
-        moshi (len(inputs) != 0) { data = inputs[index]; }
-        sore { data = read_package_source(state, file_path, path.join(package_path, names[index]), embedded); }
-        moshi (state.failed[0]) { nukeru; }
+        moshi (candidate && shio.large_batch(len(names) - index, bytes)) {
+            kaku paths: []string = [];
+            kaku at = index;
+            aida (at < len(names)) {
+                array.push(paths, source_file_identity(path.join(directory, names[at])));
+                at = at + 1;
+            }
+            kaku slots: []parser.ParseResult? = [];
+            aida (len(slots) < len(paths)) { array.push(slots, mu); }
+            // 旧版 Mochi 需要从后续指令判断间接调用是否返回值。
+            kaku published = batch(paths, slots);
+            moshi (published) { pending = ParsedBatch { first: index, slots: slots }; }
+            candidate = iie;
+        }
         kaku cached: parser.ParseResult? = mu;
-        moshi (len(parsed_files) != 0) { cached = parsed_files[index]; }
+        kaku current = pending;
+        moshi (current != mu) { cached = current.slots[index - current.first]; }
+        kaku data: []uint8 = [];
         kaku parsed = parser.ParseResult { ast: parser.AstArena { nodes: [] }, root: -1, tokens: [], errors: [] };
-        moshi (cached == mu) { parsed = parser.parse_with_progress(data, state.work); }
+        moshi (cached == mu) {
+            data = read_package_source(state, file_path, path.join(package_path, names[index]), embedded);
+            moshi (state.failed[0]) { nukeru; }
+            moshi (candidate) { bytes = bytes + len(data); }
+            parsed = parser.parse_with_progress(data, state.work);
+        }
         sore { parsed = cached; }
         moshi(progress.cancelled(state.work)){state.failed[0]=hai;state.diagnostic[0]="E_CANCELLED native service request";array.truncate(state.visiting,len(state.visiting)-1);kaesu;}
         moshi (state.analysis_mode) { kaku file_id = len(files); moshi (parsed.root < 0) { file_id = -1; } array.push(state.sources, AnalysisSource { path: file_path, bytes: data, package_path: package_path, file_id: file_id }); }
@@ -402,7 +411,7 @@ waza load_package(state: PackageState, root: string, requested: string) -> unit 
     }
     index = 0;
     aida (index < len(dependencies)) {
-        load_package(state, root, dependencies[index]);
+        load_package(state, root, dependencies[index], batch);
         moshi (state.analysis_mode && state.failed[0] && !progress.cancelled(state.work)) { import_failure(state, files, dependencies[index], state.diagnostic[0]); state.failed[0] = iie; }
         index = index + 1;
     }
@@ -451,7 +460,7 @@ waza check_loaded_package(state: PackageState, root: string, package_path: strin
                 }
                 fi = fi + 1;
             }
-            kaku resolved = resolver.resolve_package_with_progress(package_path, files, resolved_dependencies,state.work);
+            kaku resolved = resolver.resolve_imports(package_path, files, resolved_dependencies, state.work, state.analysis_mode);
             moshi(progress.cancelled(state.work)){state.failed[0]=hai;state.diagnostic[0]="E_CANCELLED native service request";kaesu;}
             kaku checked = typecheck.check_package_with_progress(resolved, checked_dependencies,state.work);
             moshi(progress.cancelled(state.work)){state.failed[0]=hai;state.diagnostic[0]="E_CANCELLED native service request";kaesu;}
@@ -512,13 +521,26 @@ koukai waza compile_source(root: string, entry: string, bunko_root: string) -> F
 
 koukai waza compile_source_target(root: string, entry: string, bunko_root: string, allow_c: bool) -> FrontendResult {
     kaku state = source_state(bunko_root, "");
-    kaesu compile_state(state, root, entry, allow_c);
+    kaesu compile_state(state, root, entry, allow_c, inline_only);
 }
 
 koukai waza compile_source_shio(root: string, entry: string, bunko_root: string, allow_c: bool, build: ShioBuild) -> FrontendResult {
     kaku state = source_state(bunko_root, "");
     array.push(state.shio_build, build);
-    kaesu compile_state(state, root, entry, allow_c);
+    kaesu compile_state(state, root, entry, allow_c, inline_only);
+}
+
+// Thread-capable drivers supply an ordinary local function argument. Never
+// capture the compiler, its progress state or a callback in a worker entry.
+koukai waza compile_with_workers(root: string, entry: string, bunko_root: string, allow_c: bool,
+    host: string, lanes: int64, batch: ([]string, []parser.ParseResult?) -> bool) -> FrontendResult {
+    kaku state = source_state(bunko_root, "");
+    moshi (shio.supports_workers(host, lanes)) {
+        array.push(state.shio_build, ShioBuild {
+            parallel: hai, cache_path: "", context: "", stamp: [], source_paths: [], manifest_allowed: [iie], summaries: []
+        });
+    }
+    kaesu compile_state(state, root, entry, allow_c, batch);
 }
 
 koukai waza compile_tests(root: string, entry: string, bunko_root: string, allow_c: bool) -> TestsResult {
@@ -529,7 +551,7 @@ koukai waza compile_tests(root: string, entry: string, bunko_root: string, allow
         aida (at < len(listing.entries)) { moshi (!listing.entries[at].is_dir && string.has_suffix(listing.entries[at].name, ".mio")) { any = hai; } at = at + 1; }
         moshi (!any) { kaesu TestsResult { bytes: [], tests: [], error: "" }; }
     }
-    kaku compiled = compile_state(state, root, entry, allow_c);
+    kaku compiled = compile_state(state, root, entry, allow_c, inline_only);
     kaesu TestsResult { bytes: compiled.bytes, tests: state.tests, error: compiled.error };
 }
 
@@ -556,7 +578,7 @@ koukai waza compile_tests_dispatched(root: string, entry: string, bunko_root: st
     string.write_string(source, "    testing.expect(iie, \"E_TEST unknown test selection\");\n}\n");
     kaku overlay = SourceOverlay { path: path.join(directory, "mio_test_dispatch_test.mio"), bytes: string.to_bytes(string.builder_string(source)) };
     kaku state = source_state_options(bunko_root, source_package_identity(root, entry, bunko_root), [overlay], iie);
-    kaku compiled = compile_state(state, root, entry, allow_c);
+    kaku compiled = compile_state(state, root, entry, allow_c, inline_only);
     kaesu TestsResult { bytes: compiled.bytes, tests: state.tests, error: compiled.error };
 }
 
@@ -573,7 +595,7 @@ koukai waza analyze_source(root: string, entry: string, bunko_root: string, over
 koukai waza analyze_source_with_progress(root: string, entry: string, bunko_root: string, overlays: []SourceOverlay, include_tests: bool, work: progress.Context) -> AnalysisResult {
     kaku test_entry = ""; moshi (include_tests) { test_entry = source_package_identity(root, entry, bunko_root); }
     kaku state = source_state_progress(bunko_root, test_entry, overlays, hai,work);
-    load_package(state, root, entry); kaku error = ""; moshi (state.failed[0]) { error = state.diagnostic[0]; }
+    load_package(state, root, entry, inline_only); kaku error = ""; moshi (state.failed[0]) { error = state.diagnostic[0]; }
     kaesu AnalysisResult { resolved: state.resolved, checked: state.checked, sources: state.sources, diagnostics: state.diagnostics, error: error };
 }
 
@@ -659,8 +681,8 @@ waza check_pending_packages(state: PackageState, root: string) -> unit {
     }
 }
 
-waza compile_state(state: PackageState, root: string, entry: string, allow_c: bool) -> FrontendResult {
-    load_package(state, root, entry);
+waza compile_state(state: PackageState, root: string, entry: string, allow_c: bool, batch: ([]string, []parser.ParseResult?) -> bool) -> FrontendResult {
+    load_package(state, root, entry, batch);
     moshi (state.failed[0]) { kaesu FrontendResult { bytes: [], error: state.diagnostic[0] }; }
     moshi (len(state.shio_build) != 0 && state.shio_build[0].cache_path != "") {
         kaku build = state.shio_build[0];
@@ -695,7 +717,13 @@ waza compile_state(state: PackageState, root: string, entry: string, allow_c: bo
     }
     kaku natives = native_layouts(); add_socket_layouts(natives, state.resolved); kaku testing_runtime = iie; kaku os_runtime = iie; kaku thread_runtime = iie; kaku package_index = 0;
     aida (package_index < len(state.resolved)) {
-        kaku symbols = state.resolved[package_index].symbols; kaku symbol_index = 0;
+        // Resolution is complete. Codegen only consumes the bindings, symbols,
+        // files and captures. Release the scope hash tables before lowering.
+        kaku module = state.resolved[package_index];
+        array.truncate(module.scopes, 0);
+        array.truncate(module.members, 0);
+        array.truncate(module.dependencies, 0);
+        kaku symbols = module.symbols; kaku symbol_index = 0;
         aida (symbol_index < len(symbols)) {
             moshi (symbols[symbol_index].package_path == "mio/testing/runtime" && symbols[symbol_index].name == "report") { testing_runtime = hai; }
             moshi (symbols[symbol_index].package_path == "mio/os/runtime") { os_runtime = hai; }
@@ -705,30 +733,7 @@ waza compile_state(state: PackageState, root: string, entry: string, allow_c: bo
         package_index = package_index + 1;
     }
     moshi (testing_runtime) { codegen.add_report_layout(natives); }
-    moshi (thread_runtime) {
-        array.push(natives, codegen.NativeFunctionLayout { package_path: "mio/thread/runtime", name: "start",
-            binding_key: "$mma::mio/thread/runtime::start::a3d1240461811d5cb81abc2a8540289381e974014b9673e90fde86ab68e0b5a0", parameter_count: 1, returns_value: hai });
-        array.push(natives, codegen.NativeFunctionLayout { package_path: "mio/thread/runtime", name: "join",
-            binding_key: "$mma::mio/thread/runtime::join::b15568a4df58d4355f98d16e65c34ee8bcb7acdc6bee95cdfc64e1fa36946600", parameter_count: 1, returns_value: hai });
-        array.push(natives, codegen.NativeFunctionLayout { package_path: "mio/thread/runtime", name: "join_status",
-            binding_key: "$mma::mio/thread/runtime::join_status::e1e7f17901b77414d6ee92dad5ab45a52e52ca578aa8d3ad9b67008198a23c07", parameter_count: 0, returns_value: hai });
-        array.push(natives, codegen.NativeFunctionLayout { package_path: "mio/thread/runtime", name: "words_new",
-            binding_key: "$mma::mio/thread/runtime::words_new::2d442928cf15b11422d9812e734deb33200ebfa5553356bb4c38613afb3e0a40", parameter_count: 1, returns_value: hai });
-        array.push(natives, codegen.NativeFunctionLayout { package_path: "mio/thread/runtime", name: "words_free",
-            binding_key: "$mma::mio/thread/runtime::words_free::ac68c7c9ef3695b7255576336208b6f56ce093398520340f92bb07d61895a659", parameter_count: 2, returns_value: hai });
-        array.push(natives, codegen.NativeFunctionLayout { package_path: "mio/thread/runtime", name: "word_get",
-            binding_key: "$mma::mio/thread/runtime::word_get::8af87688970e58bad000d36e06ba1f0227af3a16c04b0fc00772057c70b14682", parameter_count: 2, returns_value: hai });
-        array.push(natives, codegen.NativeFunctionLayout { package_path: "mio/thread/runtime", name: "word_set",
-            binding_key: "$mma::mio/thread/runtime::word_set::1f324e2e20def45450776395bd16a6c6669ffcc6a6ef60b5c01751bf33819306", parameter_count: 3, returns_value: hai });
-        array.push(natives, codegen.NativeFunctionLayout { package_path: "mio/thread/runtime", name: "word_cas",
-            binding_key: "$mma::mio/thread/runtime::word_cas::0419470a865f4221eba43d76ec966762d3f528dcef2399c7000a7081eabb9b1d", parameter_count: 4, returns_value: hai });
-        array.push(natives, codegen.NativeFunctionLayout { package_path: "mio/thread/runtime", name: "word_add",
-            binding_key: "$mma::mio/thread/runtime::word_add::a14dc46a52f2e8c25a4b9717b59aecfec1ab1cbe884534026f3cfa6db6d1f1b7", parameter_count: 3, returns_value: hai });
-        array.push(natives, codegen.NativeFunctionLayout { package_path: "mio/thread/runtime", name: "word_wait",
-            binding_key: "$mma::mio/thread/runtime::word_wait::6d1cd1973e5e31558f21d3f6310709fe58b6445a223a33a7023e93693a2f8a42", parameter_count: 3, returns_value: hai });
-        array.push(natives, codegen.NativeFunctionLayout { package_path: "mio/thread/runtime", name: "word_wake",
-            binding_key: "$mma::mio/thread/runtime::word_wake::aa512d8bd82f76f25c5bf4771fb6b8bc4947685a189c054081f100547eb0ecb6", parameter_count: 3, returns_value: hai });
-    }
+    moshi (thread_runtime) { codegen.add_thread_layouts(natives); }
     moshi (os_runtime) {
         array.push(natives, codegen.NativeFunctionLayout {package_path:"mio/os/runtime",name:"real_path",binding_key:"$mma::mio/os/runtime::real_path::a45d9b7aef28d85d1466309e6a9a98b654726a1bef371c90bca683b2ecf21318",parameter_count:2,returns_value:hai});
         array.push(natives, codegen.NativeFunctionLayout { package_path: "mio/os/runtime", name: "stdin_wait", binding_key: "$mma::mio/os/runtime::stdin_wait::ef54322c57791e5008c09839db29d0913e109a8d2c1ed9b499ed05a73016289c", parameter_count: 1, returns_value: hai });

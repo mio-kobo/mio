@@ -1,0 +1,145 @@
+yobu "kiso/array";
+yobu "selfhost/lsp/framing";
+yobu "kiso/encoding/json";
+yobu "kiso/fs";
+yobu "mio/os/runtime";
+
+// The RPC session owns the transport. Compiler checkpoints use a static call
+// because an indirect function field makes parser publication unsafe (E0705).
+// status:  [0]=pending queue scan cursor, [1]=tracked cancellation seen,
+//          [2]=content change seen, [3]=request kind (0 plain, 1 semantic, 2 versioned,
+//          3 diagnostics)
+// text:    [0]=tracked request id, [1]=transport error
+// frames:  complete JSON-RPC frames in arrival order (the rpc dispatch queue)
+// ready:   service frames collected for the session owner to dispatch next
+koukai kata Stdio {
+    status: []int64;
+    text: []string;
+    input: fs.File;
+    buffer: framing.FrameBuffer;
+    chunk: []uint8;
+    frames: [][]uint8;
+    ready: [][]uint8;
+}
+
+koukai waza attach(work: Context, input: fs.File) -> unit {
+    clear(work);
+    array.push(work.service, Stdio {
+        status: [0, 0, 0, 0], text: ["", ""], input: input,
+        buffer: framing.frame_buffer(), chunk: array.make[uint8](4096, uint8(0)),
+        frames: [], ready: []
+    });
+}
+
+// track names the request a semantic or versioned call is serving. The caller
+// passes whether the session already recorded a cancellation for this id, so a
+// previously dispatched $/cancelRequest still stops the new invocation.
+koukai waza track(work: Stdio, id: string, request_kind: int64, already_cancelled: bool) -> unit {
+    work.text[0] = id;
+    work.status[3] = request_kind;
+    work.status[2] = 0;
+    moshi (already_cancelled) { work.status[1] = 1; } sore { work.status[1] = 0; }
+}
+
+// classify inspects one notification frame. It returns 1 for a cancellation,
+// 2 for a document sync change and 0 otherwise, raising the tracked
+// cancellation bit when a cancellation names the request being served.
+waza classify(work: Stdio, frame: []uint8) -> int64 {
+    kaku document = json.parse(frame);
+    kaku root = document.root;
+    moshi (document.error != "" || root < 0) { kaesu 0; }
+    kaku id = json.member(document, root, "id");
+    moshi (id >= 0 && document.values[id].kind != 0) { kaesu 0; }
+    kaku method = json.text(document, json.member(document, root, "method"));
+    moshi (method == "$/cancelRequest") {
+        kaku params = json.member(document, root, "params");
+        moshi (params >= 0) {
+            kaku target = json.render(document, json.member(document, params, "id"));
+            moshi (target != "" && target == work.text[0]) { work.status[1] = 1; }
+        }
+        kaesu 1;
+    }
+    moshi (method == "textDocument/didOpen" || method == "textDocument/didChange" ||
+        method == "textDocument/didSave" || method == "textDocument/didClose" ||
+        method == "workspace/didChangeWatchedFiles" || method == "workspace/didChangeConfiguration") { kaesu 2; }
+    kaesu 0;
+}
+
+// collect moves framed messages into the ordered queue. Cancellations always
+// bypass the queue; document sync notifications bypass it only while nothing
+// is waiting, matching the session dispatch rules. Without the service flag
+// every frame stays in the ordered queue.
+waza collect(work: Stdio, service: bool) -> unit {
+    aida (work.text[1] == "") {
+        kaku frame = framing.next_buffered_frame(work.buffer);
+        moshi (frame == mu) { kaesu; }
+        moshi (frame.error != "") { work.text[1] = frame.error; kaesu; }
+        moshi (frame.eof) { work.buffer.ended[0] = hai; kaesu; }
+        moshi (service) {
+            kaku kind = classify(work, frame.bytes);
+            moshi (kind == 1) { array.push(work.ready, frame.bytes); tsuzuku; }
+            moshi (kind == 2 && len(work.frames) == 0) {
+                work.status[2] = 1;
+                array.push(work.ready, frame.bytes);
+                tsuzuku;
+            }
+        }
+        array.push(work.frames, frame.bytes);
+    }
+}
+
+waza scan_pending(work: Stdio) -> unit {
+    // Compiler checkpoints never reparse an unchanged backlog: the scan cursor
+    // walks the ordered queue once, the same window rule the session applies.
+    kaku at = work.status[0];
+    aida (at < len(work.frames)) {
+        classify(work, work.frames[at]);
+        work.status[0] = at + 1;
+        at = at + 1;
+    }
+}
+
+// read_some performs one non-blocking stdin read and frames the result.
+waza read_some(work: Stdio, service: bool) -> unit {
+    kaku received = fs.read(work.input, work.chunk, 0, len(work.chunk));
+    moshi (received.error != mu || received.count < 0 || received.count > len(work.chunk)) { work.text[1] = "lsp: stdin read failed"; kaesu; }
+    moshi (!framing.feed_frames(work.buffer, work.chunk, 0, received.count)) { work.text[1] = "lsp: invalid input buffer"; kaesu; }
+    moshi (received.eof) { work.buffer.ended[0] = hai; }
+    moshi (received.count == 0 && !received.eof) { work.text[1] = "lsp: stdin made no progress"; kaesu; }
+    collect(work, service);
+}
+
+// service_tick bounds each checkpoint's I/O work so a continuously writing
+// client cannot starve compiler work. Partial frames remain buffered.
+koukai waza service_tick(work: Stdio) -> bool {
+    scan_pending(work);
+    kaku at = 0;
+    aida (at < 32 && !work.buffer.ended[0] && work.text[1] == "") {
+        kaku ready = runtime.stdin_ready();
+        moshi (ready == 0) { nukeru; }
+        moshi (ready < 0) { moshi (ready == -4) { at = at + 1; tsuzuku; } work.text[1] = "lsp: stdin poll failed"; nukeru; }
+        read_some(work, hai);
+        at = at + 1;
+    }
+    moshi (work.text[1] != "") { kaesu iie; }
+    moshi (work.status[1] != 0 && work.status[3] == 1) { kaesu iie; }
+    moshi (work.status[2] != 0 && (work.status[3] == 2 || work.status[3] == 3)) { kaesu iie; }
+    kaesu hai;
+}
+
+koukai waza wait(work: Stdio, timeout_ms: int64) -> int64 {
+    kaku ready = runtime.stdin_wait(timeout_ms);
+    moshi (ready > 0) { read_some(work, iie); }
+    kaesu ready;
+}
+
+// take_frame dequeues the oldest ordered frame and keeps the scan cursor in
+// step; the caller adjusts its dispatch cursor the same way.
+koukai waza take_frame(work: Stdio) -> []uint8 {
+    kaku result = work.frames[0];
+    kaku at = 0;
+    aida (at + 1 < len(work.frames)) { work.frames[at] = work.frames[at + 1]; at = at + 1; }
+    array.truncate(work.frames, len(work.frames) - 1);
+    moshi (work.status[0] > 0) { work.status[0] = work.status[0] - 1; }
+    kaesu result;
+}
