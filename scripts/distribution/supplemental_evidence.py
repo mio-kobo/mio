@@ -1,4 +1,4 @@
-"""Restore the original native bootstrap logs omitted from the v2.1.0 Release."""
+"""Restore original bootstrap logs from the release archive or retained evidence."""
 import gzip
 import hashlib
 import json
@@ -10,7 +10,7 @@ import tempfile
 import zlib
 
 from package import digest
-from seed_evidence import NATIVE_V21, REPOSITORY, SEED_LOGS, seed_identity
+from seed_evidence import NATIVE_V21, REPOSITORY, SEED_LOGS, seed_identity, seed_logs
 from stable_release import authenticate_report
 
 STABLE_TAG = 'v2.1.0'
@@ -20,6 +20,8 @@ ARCHIVE = f'{LOG_DIR}.tar.gz'
 MAX_ARCHIVE_SIZE = 1024 * 1024
 MAX_LOG_ARCHIVE_SIZE = 16 * 1024 * 1024
 MAX_APPLEDOUBLE_SIZE = 64 * 1024
+# Original logs from distribution-pr.yml run 50530161044, attempt 1.
+V220_LOGS = Path(__file__).with_name('evidence') / 'v2.2.0' / ARCHIVE
 APPLEDOUBLE_HEADER = b'\x00\x05\x16\x07\x00\x02\x00\x00'
 RELEASE_PURL = f'pkg:github/{REPOSITORY}@{EVIDENCE_TAG}'
 PAX_KEYS = {b'LIBARCHIVE.xattr.com.apple.provenance', b'SCHILY.xattr.com.apple.provenance'}
@@ -216,8 +218,8 @@ def restore_logs(assets, tag, source):
             staged.rename(destination)
         return
 
-    # v2.1.1 and later publish the original logs as a normal Release asset. The
-    # signed inventory is authenticated before the archive is even downloaded.
+    # Authenticate the inventory before reading the original logs from a
+    # published archive or the pinned copy for the immutable v2.2.0 gap.
     evidence, kind = authenticate_report(assets, tag, source)
     identity = seed_identity(kind)
     destination = assets / identity.log_dir
@@ -225,14 +227,18 @@ def restore_logs(assets, tag, source):
         raise ValueError('supplemental log destination is a symlink')
     if destination.is_dir():
         return
-    hashes = {f'{identity.log_dir}/{name}': evidence['files'][f'{identity.log_dir}/{name}'] for name in SEED_LOGS}
+    names = seed_logs(tag[1:], kind)
+    hashes = {f'{identity.log_dir}/{name}': evidence['files'][f'{identity.log_dir}/{name}'] for name in names}
     archive = f'{identity.log_dir}.tar.gz'
     with tempfile.TemporaryDirectory(dir=assets) as temp:
         directory = Path(temp)
-        logs = read_logs(download_release_logs(directory, tag, archive), hashes,
-                         MAX_LOG_ARCHIVE_SIZE, allow_appledouble=(tag == 'v2.1.2'))
+        if tag == 'v2.2.0':
+            archive_path = V220_LOGS
+        else:
+            archive_path = download_release_logs(directory, tag, archive)
+        logs = read_logs(archive_path, hashes, MAX_LOG_ARCHIVE_SIZE, allow_appledouble=(tag == 'v2.1.2'))
         staged = directory / identity.log_dir
         staged.mkdir()
-        for name in SEED_LOGS:
+        for name in names:
             (staged / name).write_bytes(logs[f'{identity.log_dir}/{name}'])
         staged.rename(destination)

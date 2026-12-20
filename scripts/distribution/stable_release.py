@@ -9,8 +9,8 @@ import shutil
 import subprocess
 
 from package import digest, write_json
-from seed_evidence import (GF4, NATIVE_V21, REPOSITORY, SEED_KINDS, SEED_LOGS, TARGETS, WORKFLOW,
-                           seed_identity, stable_version, validate_seed)
+from seed_evidence import (GF4, NATIVE_V21, REPOSITORY, SEED_KINDS, TARGETS, WORKFLOW,
+                           seed_identity, seed_logs, stable_version, validate_seed)
 
 REPORT = 'release-verification.json'
 BUNDLE = 'release-verification.sigstore.json'
@@ -42,7 +42,7 @@ def reports():
 def evidence_files(version, kind=GF4):
     identity = seed_identity(kind)
     return set(payloads(version) + reports() + [
-        identity.report_name, *(f'{identity.log_dir}/{name}' for name in SEED_LOGS),
+        identity.report_name, *(f'{identity.log_dir}/{name}' for name in seed_logs(version, kind)),
         'docker-verification.json', 'chocolatey-verification.json', 'SHA256SUMS',
         *[f'apt-container-{i}-verification.json' for i in range(3)],
     ])
@@ -51,7 +51,7 @@ def evidence_files(version, kind=GF4):
 def check_seed_artifact(report_path, logs, source, version, run, kind=GF4):
     seed = json.loads(report_path.read_text())
     validate_seed(seed, source, version, run, kind)
-    for name in SEED_LOGS:
+    for name in seed_logs(version, kind):
         if digest(logs / name) != seed['logs'][name]:
             raise ValueError('Trusted seed log does not match its report: ' + name)
 
@@ -90,7 +90,7 @@ def assemble(downloads, output, version, kind=GF4):
     shutil.copyfile(seed / identity.report_name, output / identity.report_name)
     logs = output / identity.log_dir
     logs.mkdir()
-    for name in SEED_LOGS:
+    for name in seed_logs(version, kind):
         shutil.copyfile(seed / 'logs' / name, logs / name)
     for i in range(3):
         shutil.copyfile(downloads / f'apt-container-{i}-{suffix}' / 'package-manager-verification.json',

@@ -9,9 +9,8 @@ versions solely to exercise manager upgrades; shipped compiler bytes are unchang
 ## Stable inputs and review boundary
 
 `package-managers.yml` reads an **already published** stable GitHub Release for
-any supported version (`v2.1+`, including future majors). Manual dispatch is
-always dry run. It resolves the release tag to its permanent version archive
-branch (`v2.1.2` -> `Mio-2.1.2`, `v3.0.0` -> `Mio-3.0.0`) and requires the tag
+any version with a reviewed bootstrap profile. Manual dispatch defaults to a dry
+run. The workflow resolves the release tag to its permanent version archive branch (`v2.1.2` -> `Mio-2.1.2`, `v3.0.0` -> `Mio-3.0.0`) and requires the tag
 to be that branch's exact tip. The historical, already published v2.1.0 tag is
 the only exception and may remain an ancestor of `Mio-2.1`. Release branches do
 not need to be merged into the default branch. A missing branch, moved branch,
@@ -30,20 +29,22 @@ a `<target>-native-report.json`, `<target>-verification.json` or
 `<target>-package-manager-verification.json` report that the Release omitted,
 the gate copies the byte-identical attested report pinned under `evidence/<tag>/`
 and accepts it only when its SHA-256 equals the signed inventory entry. Payload
-archives, seed evidence and the signed release evidence itself are never restored
-this way; their absence fails closed. `evidence/v2.1.2/README.md` records the
-provenance of the only pinned release.
+archives and the signed release evidence itself must come from the Release.
+`evidence/v2.1.2/README.md` records the provenance of the pinned v2.1.2 reports.
+For v2.2.0 the gate restores the original seed logs from a copy of the tagged
+Actions run artifact under `scripts/distribution/evidence/v2.2.0/`. The gate
+checks every restored log against the signed inventory and the seed report.
 
 For stable builds, follow the [trusted bootstrap and release verification instructions](../../docs/testing.md#stable-distribution-and-trusted-gf4).
 Use the complete `mio-stable-release-assets-<run>-<attempt>` artifact from the
 tagged run. The package-manager gate verifies the GitHub Actions attestation
-against the exact tag and source commit, then compares the frozen GF4 origin
-report with the natively tested B/C/D compiler in each package.
+against the exact tag and source commit, then compares the trusted seed report
+with the natively tested B/C/D compiler in each package.
 
 Generated output includes both Formulae with real archive hashes, both WinGet
 Inno multi-file manifests, and both AMD64 Debian packages. No fake stable Formula or
-placeholder SHA is committed. Actual manager install tests must pass for each
-platform before cross-repository proposal jobs run. All generated files and real
+placeholder SHA is committed. Homebrew, APT, and Chocolatey install tests must
+pass before cross-repository proposal jobs run. All generated files and real
 manager reports are downloadable Actions artifacts.
 
 ## Activation (maintainer actions, not performed by this PR)
@@ -65,9 +66,11 @@ no new repository or permission workaround is needed.
    is imported only into a temporary mode-0700 directory and removed on exit.
 4. Run a dry run for the existing stable tag and inspect all artifacts/results.
 5. Set repository variable `MIO_PACKAGE_PUBLISH_ENABLED=true`. Future published
-   Release events can request environment approval and open distribution PRs.
-   They never merge them. Enable GitHub Pages on the APT repository only after
-   reviewing its signed snapshot; publish the key fingerprint independently.
+   Release events can open distribution PRs through the `package-managers` environment.
+   To process an existing release with the current workflow, dispatch on `Mio-2.1`
+   with the exact `tag` and `propose_packages=true`. This opens review PRs only.
+   Enable GitHub Pages on the APT repository after reviewing its signed snapshot.
+   Publish the key fingerprint independently.
 6. Submit the generated `winget/manifests/m/MioKobo/...` tree for review manually
    to `microsoft/winget-pkgs`. No Microsoft submission credentials are used.
 
@@ -214,7 +217,7 @@ Maintainer submission:
    version is already present. Public CCR endpoints may miss private entries.
    For the v2.1.0 repair, check both entries and confirm that any package whose
    content needs updating is Waiting, Pending, Responded, or Updated.
-2. Dry-run `package-managers.yml` on the default branch with the existing
+2. Dry-run `package-managers.yml` on `Mio-2.1` with the existing
    published tag. The workflow resolves the correct version archive branch from
    the tag; no branch name is passed manually. Inspect the generated nupkg files,
    hashes and Windows lifecycle evidence. Dry runs verify locally generated
@@ -223,7 +226,7 @@ Maintainer submission:
    reviewers and protected branch policies for `Mio-2.1`. Store
    `CHOCOLATEY_API_KEY` as that environment's secret. Enable
    `MIO_CHOCOLATEY_PUBLISH_ENABLED` after maintainer review.
-4. Dispatch `package-managers.yml` from the default branch with the tag and
+4. Dispatch `package-managers.yml` from `Mio-2.1` with the tag and
    `submit_chocolatey` enabled, then approve the protected environment. Enable
    `resubmit_chocolatey_v2_1_0` only to authorize the repair of `mio` and
    `mio-core` v2.1.0.
