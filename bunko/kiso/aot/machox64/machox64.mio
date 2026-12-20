@@ -92,6 +92,10 @@ waza section(out: []uint8, name: string, segment_name: string, addr: int64, size
 }
 
 koukai waza executable(spec: ImageSpec) -> ImageResult {
+    kaesu executable_with_data(spec, 0);
+}
+
+waza executable_with_data(spec: ImageSpec, backed_data: int64) -> ImageResult {
     moshi (len(spec.code) == 0) { kaesu ImageResult { bytes: [], error: "EMPTY_TEXT" }; }
     moshi (spec.entry_offset < 0 || spec.entry_offset >= len(spec.code)) { kaesu ImageResult { bytes: [], error: "INVALID_ENTRY" }; }
     moshi (spec.bss_size < 0 || spec.bss_size > maximum_bss_size) { kaesu ImageResult { bytes: [], error: "INVALID_BSS" }; }
@@ -106,6 +110,7 @@ koukai waza executable(spec: ImageSpec) -> ImageResult {
     // sizes: PAGEZERO 72, TEXT 72+80, DATA 72+80, LINKEDIT 72, DYLINKER 32, BUILD_VERSION 24, SYMTAB 24, DYSYMTAB 80, MAIN 24
     kaku command_bytes = 72 + 152 + 72 + 32 + 24 + 24 + 80 + 24;
     moshi (has_data) { command_bytes = command_bytes + 152; }
+    moshi (backed_data > 0 && backed_data < spec.bss_size) { command_bytes = command_bytes + 80; }
     moshi (header_size + command_bytes > code_offset) { kaesu ImageResult { bytes: [], error: "LOAD_COMMANDS_TOO_LARGE" }; }
     kaku out: []uint8 = array.with_capacity[uint8](file_size);
     // mach_header_64
@@ -122,11 +127,21 @@ koukai waza executable(spec: ImageSpec) -> ImageResult {
     section(out, "__text", "__TEXT", text_base + code_offset, len(spec.code), code_offset, 4, 2147484672);
     kaku linkedit_vm = text_base + file_size;
     moshi (has_data) {
-        segment(out, "__DATA", data_base, data_size, 0, 0, 3, 3, 1);
-        section(out, "__bss", "__DATA", data_base, spec.bss_size, 0, 3, 1);
+        moshi (backed_data > 0) {
+            kaku sections = 1;
+            moshi (backed_data < spec.bss_size) { sections = 2; }
+            segment(out, "__DATA", data_base, data_size, file_size, backed_data, 3, 3, sections);
+            section(out, "__data", "__DATA", data_base, backed_data, file_size, 3, 0);
+            moshi (sections == 2) {
+                section(out, "__bss", "__DATA", data_base + backed_data, spec.bss_size - backed_data, 0, 3, 1);
+            }
+        } sore {
+            segment(out, "__DATA", data_base, data_size, 0, 0, 3, 3, 1);
+            section(out, "__bss", "__DATA", data_base, spec.bss_size, 0, 3, 1);
+        }
         linkedit_vm = data_base + data_size;
     }
-    segment(out, "__LINKEDIT", linkedit_vm, page_size, file_size, 0, 1, 1, 0);
+    segment(out, "__LINKEDIT", linkedit_vm, page_size, file_size + backed_data, 0, 1, 1, 0);
     // LC_LOAD_DYLINKER "/usr/lib/dyld"
     put(out, 14, 4);
     put(out, 32, 4);
@@ -166,6 +181,115 @@ koukai waza executable(spec: ImageSpec) -> ImageResult {
     put64(out, 0);
     aida (len(out) < code_offset) { array.push(out, uint8(0)); }
     array.append_all(out, spec.code);
-    aida (len(out) < file_size) { array.push(out, uint8(0)); }
+    aida (len(out) < file_size + backed_data) { array.push(out, uint8(0)); }
     kaesu ImageResult { bytes: out, error: "" };
+}
+
+waza get32(bytes: []uint8, at: int64) -> int64 {
+    kaesu int64(bytes[at]) + int64(bytes[at + 1]) * 256 + int64(bytes[at + 2]) * 65536 + int64(bytes[at + 3]) * 16777216;
+}
+waza set32(bytes: []uint8, at: int64, value: int64) -> unit {
+    kaku x = value;
+    moshi (x < 0) { x = x + 4294967296; }
+    kaku i = 0;
+    aida (i < 4) {
+        bytes[at + i] = uint8(x - (x / 256) * 256);
+        x = x / 256;
+        i = i + 1;
+    }
+}
+waza uleb(bytes: []uint8, value: int64) -> unit {
+    kaku x = value;
+    aida (x >= 128) {
+        array.push(bytes, uint8(x - (x / 128) * 128 + 128));
+        x = x / 128;
+    }
+    array.push(bytes, uint8(x));
+}
+
+// 为 darwin-amd64 线程运行时生成带 libSystem.B.dylib 动态符号绑定的 Mach-O。
+// 导入槽位所在页由文件提供，固定地址保持不变。将空的 LC_SYMTAB (24B) + LC_DYSYMTAB (80B)
+// 原地替换为等长的 LC_LOAD_DYLIB (56B) + LC_DYLD_INFO_ONLY (48B)。
+// 每个导入符号绑定到 __DATA 段（segment 2）内 import_offset + index * 8 的 8 字节槽位。
+koukai waza executable_linked(spec: ImageSpec, symbols: []string, import_offset: int64) -> ImageResult {
+    moshi (len(symbols) == 0 || import_offset < 0 || import_offset > spec.bss_size - len(symbols) * 8) {
+        kaesu ImageResult { bytes: [], error: "INVALID_IMPORTS" };
+    }
+    moshi (import_offset - (import_offset / 8) * 8 != 0) {
+        kaesu ImageResult { bytes: [], error: "INVALID_IMPORT_OFFSET" };
+    }
+    kaku base = executable_with_data(spec, align(import_offset + len(symbols) * 8, page_size));
+    moshi (base.error != "") { kaesu base; }
+    kaku bytes = base.bytes;
+    kaku at = header_size;
+    kaku index = 0;
+    kaku sym = -1;
+    kaku link = -1;
+    aida (index < get32(bytes, 16)) {
+        kaku cmd = get32(bytes, at);
+        kaku size = get32(bytes, at + 4);
+        moshi (cmd == 2) { sym = at; }
+        moshi (cmd == 25 && bytes[at + 10] == uint8(76)) { link = at; }
+        at = at + size;
+        index = index + 1;
+    }
+    moshi (sym < 0 || link < 0 || get32(bytes, sym + 24) != 11 || get32(bytes, sym + 28) != 80) {
+        kaesu ImageResult { bytes: [], error: "UNEXPECTED_STATIC_COMMANDS" };
+    }
+    index = 0;
+    aida (index < 104) {
+        bytes[sym + index] = uint8(0);
+        index = index + 1;
+    }
+    // LC_LOAD_DYLIB "/usr/lib/libSystem.B.dylib" (56 bytes)
+    set32(bytes, sym, 12);
+    set32(bytes, sym + 4, 56);
+    set32(bytes, sym + 8, 24);
+    set32(bytes, sym + 16, 65536);
+    set32(bytes, sym + 20, 65536);
+    kaku path = string.to_bytes("/usr/lib/libSystem.B.dylib");
+    index = 0;
+    aida (index < len(path)) {
+        bytes[sym + 24 + index] = path[index];
+        index = index + 1;
+    }
+    // LC_DYLD_INFO_ONLY (48 bytes)
+    kaku info = sym + 56;
+    set32(bytes, info, 2147483682);
+    set32(bytes, info + 4, 48);
+    kaku stream: []uint8 = [];
+    array.push(stream, uint8(17)); // BIND_OPCODE_SET_DYLIB_ORDINAL_IMM | 1
+    array.push(stream, uint8(81)); // BIND_OPCODE_SET_TYPE_IMM | BIND_TYPE_POINTER
+    index = 0;
+    aida (index < len(symbols)) {
+        kaku name = string.to_bytes(symbols[index]);
+        moshi (len(name) < 2 || name[0] != uint8(95)) {
+            kaesu ImageResult { bytes: [], error: "INVALID_IMPORT_SYMBOL" };
+        }
+        array.push(stream, uint8(64)); // BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM
+        kaku ni = 0;
+        aida (ni < len(name)) {
+            moshi (name[ni] == uint8(0)) {
+                kaesu ImageResult { bytes: [], error: "INVALID_IMPORT_SYMBOL" };
+            }
+            array.push(stream, name[ni]);
+            ni = ni + 1;
+        }
+        array.push(stream, uint8(0));
+        array.push(stream, uint8(114)); // BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | 2 (__DATA)
+        uleb(stream, import_offset + index * 8);
+        array.push(stream, uint8(144)); // BIND_OPCODE_DO_BIND
+        index = index + 1;
+    }
+    array.push(stream, uint8(0)); // BIND_OPCODE_DONE
+    kaku offset = len(bytes);
+    set32(bytes, info + 16, offset);
+    set32(bytes, info + 20, len(stream));
+    array.append_all(bytes, stream);
+    aida (len(bytes) - (len(bytes) / 16) * 16 != 0) {
+        array.push(bytes, uint8(0));
+    }
+    set32(bytes, link + 32, align(len(bytes) - offset, page_size));
+    set32(bytes, link + 48, len(bytes) - offset);
+    kaesu ImageResult { bytes: bytes, error: "" };
 }
