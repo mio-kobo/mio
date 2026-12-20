@@ -693,6 +693,10 @@ waza check_pending_packages(state: PackageState, root: string) -> unit {
 
 waza compile_state(state: PackageState, root: string, entry: string, allow_c: bool, batch: ([]string, []parser.ParseResult?) -> bool) -> FrontendResult {
     load_package(state, root, entry, batch);
+    // 所有包解析完成后立即发送空批次关闭 worker 池，避免空闲线程在 resolve/typecheck/lower 期间空转并拖慢 safepoint。
+    moshi (len(state.shio_build) != 0 && state.shio_build[0].parallel) {
+        moshi (batch([], [])) {}
+    }
     moshi (state.failed[0]) { kaesu FrontendResult { bytes: [], error: state.diagnostic[0] }; }
     moshi (len(state.shio_build) != 0 && state.shio_build[0].cache_path != "") {
         kaku build = state.shio_build[0];
