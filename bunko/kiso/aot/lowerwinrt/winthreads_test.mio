@@ -1,0 +1,32 @@
+yobu "kiso/encoding/mochi";
+yobu "kiso/string";
+yobu "kiso/testing";
+
+waza has_symbol(bytes: []uint8, name: string) -> bool {
+    kaku symbol = string.to_bytes(name);
+    kaku at = 0;
+    aida (at + len(symbol) < len(bytes)) {
+        kaku i = 0;
+        aida (i < len(symbol) && symbol[i] == bytes[at + i]) { i = i + 1; }
+        moshi (i == len(symbol) && bytes[at + i] == uint8(0)) { kaesu hai; }
+        at = at + 1;
+    }
+    kaesu iie;
+}
+
+waza test_windows_amd64_thread_imports_follow_the_native_declaration() -> unit {
+    kaku file = mochi.File { version: 14, constants: [], global_count: 0, instructions: [], functions: [] };
+    kaku plain = compile(file);
+    kaku entry = mochi.Function {
+        id: 0, name: "$mma::mio/thread/runtime::start::fixture", name_bytes: [],
+        parameter_count: 1, local_count: 1, returns_value: hai, captures: [], instructions: []
+    };
+    kaku threaded_file = mochi.File { version: 14, constants: [], global_count: 0, instructions: [], functions: [entry] };
+    kaku threaded = compile_with_gc_threshold(threaded_file, 4096);
+    testing.expect(plain.error == "" && threaded.error == "", "Windows AMD64 lowers both runtime variants");
+    testing.expect(has_symbol(plain.bytes, "WriteConsoleW") && !has_symbol(plain.bytes, "CreateThread")
+        && !has_symbol(plain.bytes, "WaitOnAddress"), "plain image requires only the existing WinRT libraries");
+    testing.expect(has_symbol(threaded.bytes, "CreateThread") && has_symbol(threaded.bytes, "TlsGetValue")
+        && has_symbol(threaded.bytes, "WaitOnAddress") && has_symbol(threaded.bytes, "WakeByAddressAll"),
+        "threaded image imports native thread, TLS and address wait APIs");
+}

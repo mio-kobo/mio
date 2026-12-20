@@ -1,3 +1,4 @@
+yobu "kiso/aot/lowerlinux";
 yobu "kiso/aot/pe";
 yobu "kiso/aot/lower/types";
 yobu "kiso/aot/x86_64";
@@ -146,11 +147,12 @@ waza emit_trap(code: x86_64.Assembler, label: string, text_label: string, text: 
     data_string(code, text_label, text);
 }
 
-waza emit_runtime(code: x86_64.Assembler, ctx: WinContext) -> unit {
+waza emit_runtime(code: x86_64.Assembler, ctx: WinContext, gc_threshold: int64, thread_import_base: int64) -> unit {
     emit_win_runtime(code, ctx);
     emit_print_int(code, ctx);
     emit_print_bool(code);
-    emit_gc_runtime(code);
+    emit_gc_runtime(code, gc_threshold);
+    moshi (lowerlinux.windows_threads(code)) { emit_win_threads(code, ctx, thread_import_base); }
     emit_string_equal(code);
     emit_print_string(code);
     emit_fail_string(code);
@@ -1358,7 +1360,8 @@ waza emit_function(code: x86_64.Assembler, ctx: WinContext, file: mochi.File, an
     moshi (win64c.is_external(function.name)) { win64abi.emit(code, ctx.patches, ctx.frames, function, function_label(index), import_slot); kaesu ""; }
     moshi (len(function.instructions) == 0) {
         kaku operation = native_operation(function.name);
-        kaku routine = native_routine(operation);
+        kaku routine = lowerlinux.thread_routine(operation);
+        moshi (routine == "") { routine = native_routine(operation); }
         moshi (routine == "") { routine = socket_routine(function.name); }
         moshi (routine == "") { routine = "rt.os_unsupported"; }
         moshi (routine != "rt.os_unsupported" && function.parameter_count > 6) { kaesu "UNSUPPORTED_NATIVE_ARITY"; }
@@ -1411,7 +1414,7 @@ koukai waza compile(file: mochi.File) -> LowerResult { kaesu compile_with_gc_thr
 
 koukai waza compile_with_gc_threshold(file: mochi.File, gc_threshold: int64) -> LowerResult {
     moshi (gc_threshold < 4096) { kaesu failed("INVALID_GC_THRESHOLD"); }
-    moshi (mochi.has_thread_natives(file)) { kaesu failed("UNSUPPORTED_THREADS_TARGET"); }
+    kaku threads = mochi.has_thread_natives(file);
     kaku analysis = types.analyze_types(file);
     kaku reached = types.reachable_functions(file);
     kaku sockets = iie;
@@ -1425,10 +1428,16 @@ koukai waza compile_with_gc_threshold(file: mochi.File, gc_threshold: int64) -> 
             name: "KERNEL32.dll", symbols: ["GetStdHandle", "WriteFile", "ExitProcess", "VirtualAlloc", "CreateFileW", "ReadFile", "CloseHandle", "MultiByteToWideChar", "GetLastError", "GetFileAttributesW", "CreateDirectoryW", "FindFirstFileW", "FindNextFileW", "FindClose", "WideCharToMultiByte", "GetCommandLineW", "GetEnvironmentStringsW", "DeleteFileW", "RemoveDirectoryW", "GetCurrentProcessId", "GetTickCount64", "GetFullPathNameW", "GetModuleFileNameW", "CreateProcessW", "WaitForSingleObject", "GetExitCodeProcess", "TerminateProcess", "GetStartupInfoW", "PeekNamedPipe", "GetFileType", "Sleep", "GetConsoleMode", "WriteConsoleW"] }
     ];
     moshi (sockets) { array.push(imports, winsock_imports()); }
+    kaku thread_import_base = 0;
+    moshi (threads) { thread_import_base = add_thread_imports(imports); }
     kaku plan = win64abi.imports(file, reached, imports);
     moshi (plan.error != "") { kaesu failed(plan.error); }
     kaku ctx = WinContext { patches: [], frames: [], sockets: sockets };
     kaku code = x86_64.assembler();
+    moshi (threads) {
+        x86_64.label(code, "windows_threads");
+        x86_64.label(code, "mutators");
+    }
     kaku begin = open_frame(code, "start", 0);
     // The loader's rbp is replaced by 0: the collector's frame walk ends at the main program frame.
     x86_64.mov_ri(code, x86_64.rax, 0);
@@ -1436,6 +1445,7 @@ koukai waza compile_with_gc_threshold(file: mochi.File, gc_threshold: int64) -> 
     x86_64.mov_ri(code, x86_64.rcx, initial_sp_cell());
     x86_64.mov_store(code, x86_64.rcx, 0, x86_64.rsp);
     x86_64.call(code, "rt.init");
+    moshi (threads) { x86_64.call(code, "rt.mut_init"); }
     x86_64.call(code, "rt.win_args");
     x86_64.mov_ri(code, x86_64.rcx, gc_state());
     x86_64.mov_ri(code, x86_64.rax, gc_threshold);
@@ -1457,7 +1467,7 @@ koukai waza compile_with_gc_threshold(file: mochi.File, gc_threshold: int64) -> 
         moshi (failure != "") { kaesu failed(failure); }
         index = index + 1;
     }
-    emit_runtime(code, ctx);
+    emit_runtime(code, ctx, gc_threshold, thread_import_base);
     emit_globals_map(code, file, analysis);
     emit_string_constants(code, file);
     kaku assembled = x86_64.assemble(code);

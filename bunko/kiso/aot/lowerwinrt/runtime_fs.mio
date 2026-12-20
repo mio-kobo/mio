@@ -1,3 +1,4 @@
+yobu "kiso/aot/lowerlinux";
 yobu "kiso/aot/pe";
 yobu "kiso/aot/x86_64";
 yobu "kiso/array";
@@ -87,6 +88,7 @@ waza emit_fs_support(code: x86_64.Assembler) -> unit {
     x86_64.label(code, "rt.fs_alloc_dir");
     x86_64.mov_ri(code, x86_64.r10, directory_slots());
     x86_64.label(code, "rt.fs_alloc.start");
+    moshi (lowerlinux.windows_threads(code)) { x86_64.call(code, "rt.mut_lock_acquire"); }
     x86_64.mov_ri(code, x86_64.rcx, handle_table_base());
     x86_64.mov_ri(code, x86_64.rdx, 0);
     x86_64.label(code, "rt.fs_alloc.scan");
@@ -103,17 +105,19 @@ waza emit_fs_support(code: x86_64.Assembler) -> unit {
     x86_64.jmp(code, "rt.fs_alloc.scan");
     x86_64.label(code, "rt.fs_alloc.found");
     x86_64.mov_store(code, x86_64.rax, 0, x86_64.rdi);
-    x86_64.mov_store(code, x86_64.rax, 8, x86_64.rsi);
     x86_64.mov_load(code, x86_64.r9, x86_64.rax, 16);
     x86_64.add_ri(code, x86_64.r9, 1);
     x86_64.mov_store(code, x86_64.rax, 16, x86_64.r9);
+    x86_64.mov_store(code, x86_64.rax, 8, x86_64.rsi);
     x86_64.mov_rr(code, x86_64.rax, x86_64.r9);
     x86_64.shl_ri(code, x86_64.rax, 16);
     x86_64.add_rr(code, x86_64.rax, x86_64.rdx);
     x86_64.add_ri(code, x86_64.rax, 1);
+    moshi (lowerlinux.windows_threads(code)) { x86_64.call(code, "rt.mut_lock_release"); }
     x86_64.ret(code);
     x86_64.label(code, "rt.fs_alloc.full");
     x86_64.mov_ri(code, x86_64.rax, 0);
+    moshi (lowerlinux.windows_threads(code)) { x86_64.call(code, "rt.mut_lock_release"); }
     x86_64.ret(code);
 
     // rt.resource_lookup: rdi = token -> rax = slot address, or 0 when the token is stale, closed or invalid
@@ -815,10 +819,10 @@ waza operation_name(operation: string) -> string {
 }
 
 waza native_operation(name: string) -> string {
-    kaku prefixes: []string = ["$mma::mio/fs/runtime::", "$mma::mio/os/runtime::"];
-    kaku labels: []string = ["fs:", "os:"];
+    kaku prefixes: []string = ["$mma::mio/fs/runtime::", "$mma::mio/os/runtime::", "$mma::mio/thread/runtime::"];
+    kaku labels: []string = ["fs:", "os:", "thread:"];
     kaku which = 0;
-    aida (which < 2) {
+    aida (which < len(prefixes)) {
         moshi (string.has_prefix(name, prefixes[which])) {
             kaku bytes = string.to_bytes(name);
             kaku at = string.byte_len(prefixes[which]);
