@@ -501,8 +501,28 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
     }
     moshi(old_mark_proto_enabled(c)){wr_ctx(c,p,first,9,0);wr_addr(c,9,9,8696);kaku link_slot=0;aida(link_slot<3){wr_ctx(c,p,first,10,link_slot);emit(c,arm64.str_x(9,10,8704));link_slot=link_slot+1;}}
     wr_call(c,"thread_attach");attached_restore(c);
+    // 普通线程构建（无 --observe / worker_evidence）下，若全局 epoch owner == 0（无人持有 stopped epoch），
+    // 直接跳过 attached_save、pthread_getspecific 与 gc_mutator_poll，避免 -j 1 与无竞争轮询的 TLS/协议开销。
+    kaku fast_poll = !wr_observed(c) && arm64.assembler_label_word(c, "worker_evidence") < 0;
     kaku names=["attached_roots_publish","attached_roots_poll","attached_heap_enter"];
-    i=0;aida(i<3){attached_save(c,names[i]);moshi(i>0){wr_obs_begin(c,p,first);}wr_current(c,p,first);wr_increment(c,0,488);
+    i=0;aida(i<3){
+        moshi (fast_poll && (i == 0 || i == 1)) {
+            kaku slow_lbl = string.concat(names[i], "_slow");
+            arm64.assembler_label(c, names[i]);
+            emit(c, arm64.stp_pre_x(9, 10, 31, -16));
+            wr_ctx(c, p, first, 9, 0);
+            emit(c, arm64.add_imm_x(9, 9, 400 + gc.gc_registry_owner, iie));
+            emit(c, arm64.ldar_x(10, 9));
+            arm64.assembler_cbnz_x(c, 10, slow_lbl);
+            emit(c, arm64.ldp_post_x(9, 10, 31, 16));
+            emit(c, arm64.ret());
+            arm64.assembler_label(c, slow_lbl);
+            emit(c, arm64.ldp_post_x(9, 10, 31, 16));
+            attached_save(c, string.concat(names[i], "_enter"));
+        } sore {
+            attached_save(c,names[i]);
+        }
+        moshi(i>0){wr_obs_begin(c,p,first);}wr_current(c,p,first);wr_increment(c,0,488);
         moshi(i==1){wr_increment(c,0,480);move_x(c,1,24);wr_call(c,"gc_mutator_poll");wr_obs_end(c,p,first,1);}
         moshi(i==2){move_x(c,1,24);wr_call(c,"gc_heap_enter");wr_obs_end(c,p,first,0);}
         attached_restore(c);i=i+1;
@@ -511,7 +531,22 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
     // to continue a straight-line run of this thread's own epoch. The thread that owns the epoch is the only one that can clear the owner word, so
     // when the owner is this thread nothing is released and only the shadow-root head is republished (release store, as gc_mutator_poll does);
     // when the epoch is not owned any more (a blocking native in the previous opcode ended it) this is exactly gc_mutator_poll.
-    attached_save(c,"attached_roots_retain");wr_current(c,p,first);wr_increment(c,0,488);
+    moshi (fast_poll) {
+        arm64.assembler_label(c, "attached_roots_retain");
+        emit(c, arm64.stp_pre_x(9, 10, 31, -16));
+        wr_ctx(c, p, first, 9, 0);
+        emit(c, arm64.add_imm_x(9, 9, 400 + gc.gc_registry_owner, iie));
+        emit(c, arm64.ldar_x(10, 9));
+        arm64.assembler_cbnz_x(c, 10, "attached_roots_retain_slow");
+        emit(c, arm64.ldp_post_x(9, 10, 31, 16));
+        emit(c, arm64.ret());
+        arm64.assembler_label(c, "attached_roots_retain_slow");
+        emit(c, arm64.ldp_post_x(9, 10, 31, 16));
+        attached_save(c, "attached_roots_retain_enter");
+    } sore {
+        attached_save(c,"attached_roots_retain");
+    }
+    wr_current(c,p,first);wr_increment(c,0,488);
     emit(c,arm64.ldr_x(9,0,gc.thread_registry));emit(c,arm64.add_imm_x(9,9,gc.gc_registry_owner,iie));emit(c,arm64.ldar_x(10,9));emit(c,arm64.cmp_x(10,0));arm64.assembler_b_cond(c,1,"attached_retain_not_owner");
     emit(c,arm64.add_imm_x(9,0,gc.thread_shadow,iie));emit(c,arm64.stlr_x(24,9));
     moshi(wr_observed(c)){wr_num(c,11,wr_obs+wr_obs_retained);emit(c,arm64.add_x(11,0,11));emit(c,arm64.ldr_x(12,11,0));emit(c,arm64.add_imm_x(12,12,1,iie));emit(c,arm64.str_x(12,11,0));}
