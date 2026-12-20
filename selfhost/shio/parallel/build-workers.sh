@@ -4,7 +4,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 || $# -gt 2 ]]; then
-    echo "usage: $0 <darwin-arm64|linux-arm64|linux-amd64|windows-arm64> [output]" >&2
+    echo "usage: $0 <darwin-arm64|linux-arm64|linux-amd64|windows-amd64|windows-arm64> [output]" >&2
     exit 2
 fi
 
@@ -13,7 +13,7 @@ case "$target" in
     darwin-arm64|linux-arm64|linux-amd64)
         default_output="build/mio-${target}"
         ;;
-    windows-arm64)
+    windows-amd64|windows-arm64)
         default_output="build/mio-${target}.exe"
         ;;
     *)
