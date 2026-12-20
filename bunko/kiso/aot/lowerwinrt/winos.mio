@@ -432,13 +432,18 @@ waza emit_descriptor_handle(code: x86_64.Assembler, ctx: WinContext, tag: string
 waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     kaku begin = open_frame(code, "rt.syscall", 0);
     x86_64.and_ri(code, x86_64.rsp, -16);
-    x86_64.sub_ri(code, x86_64.rsp, 144);
+    x86_64.sub_ri(code, x86_64.rsp, 160);
     x86_64.mov_store(code, x86_64.rsp, 64, x86_64.rdi);
     x86_64.mov_store(code, x86_64.rsp, 72, x86_64.rsi);
     x86_64.mov_store(code, x86_64.rsp, 80, x86_64.rdx);
     x86_64.mov_store(code, x86_64.rsp, 88, x86_64.r8);
     x86_64.mov_store(code, x86_64.rsp, 96, x86_64.r9);
     x86_64.mov_store(code, x86_64.rsp, 104, x86_64.r10);
+    moshi (lowerlinux.windows_threads(code)) {
+        // [rsp+144] 记录本次系统调用是否持有共享路径/目录缓冲锁。
+        x86_64.xor_rr(code, x86_64.rcx, x86_64.rcx);
+        x86_64.mov_store(code, x86_64.rsp, 144, x86_64.rcx);
+    }
     x86_64.cmp_ri(code, x86_64.rax, 0);
     x86_64.jcc(code, x86_64.cc_e, "rt.syscall.read");
     x86_64.cmp_ri(code, x86_64.rax, 1);
@@ -507,6 +512,11 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.jmp(code, "rt.syscall.out");
     // close(fd)
     x86_64.label(code, "rt.syscall.close");
+    moshi (lowerlinux.windows_threads(code)) {
+        x86_64.call(code, "rt.mut_lock_acquire");
+        x86_64.mov_ri(code, x86_64.rcx, 1);
+        x86_64.mov_store(code, x86_64.rsp, 144, x86_64.rcx);
+    }
     x86_64.mov_load(code, x86_64.rcx, x86_64.rsp, 64);
     x86_64.mov_ri(code, x86_64.rax, 0);
     x86_64.cmp_ri(code, x86_64.rcx, 2);
@@ -533,6 +543,12 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.jmp(code, "rt.syscall.out");
     // open(path, flags, mode): flags 0 = read, 577 = create+truncate for write, 1089 = create+append for write
     x86_64.label(code, "rt.syscall.open");
+    moshi (lowerlinux.windows_threads(code)) {
+        // 线程镜像保护全局 scratch_path()/dir_state()，防止并发打开串路径。
+        x86_64.call(code, "rt.mut_lock_acquire");
+        x86_64.mov_ri(code, x86_64.rcx, 1);
+        x86_64.mov_store(code, x86_64.rsp, 144, x86_64.rcx);
+    }
     x86_64.mov_load(code, x86_64.rsi, x86_64.rsp, 64);
     x86_64.lea_label(code, x86_64.rdi, "rt.text.dev_stdin");
     x86_64.mov_ri(code, x86_64.rdx, 0);
@@ -685,6 +701,11 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.ret(code);
     // stat(path, buf): only st_mode (offset 24) is filled: 0x41ED for directories, 0x81A4 otherwise
     x86_64.label(code, "rt.syscall.stat");
+    moshi (lowerlinux.windows_threads(code)) {
+        x86_64.call(code, "rt.mut_lock_acquire");
+        x86_64.mov_ri(code, x86_64.rcx, 1);
+        x86_64.mov_store(code, x86_64.rsp, 144, x86_64.rcx);
+    }
     emit_path_to_wide(code, ctx);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_e, "rt.syscall.einval");
@@ -705,6 +726,11 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.jmp(code, "rt.syscall.out");
     // mkdir(path, mode)
     x86_64.label(code, "rt.syscall.mkdir");
+    moshi (lowerlinux.windows_threads(code)) {
+        x86_64.call(code, "rt.mut_lock_acquire");
+        x86_64.mov_ri(code, x86_64.rcx, 1);
+        x86_64.mov_store(code, x86_64.rsp, 144, x86_64.rcx);
+    }
     emit_path_to_wide(code, ctx);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_e, "rt.syscall.einval");
@@ -718,6 +744,11 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.jmp(code, "rt.syscall.out");
     // getdents(fd, buffer, count): Linux linux_dirent64 records (ino 8, off 8, reclen 2, type 1, name) built from FindNextFileW
     x86_64.label(code, "rt.syscall.getdents");
+    moshi (lowerlinux.windows_threads(code)) {
+        x86_64.call(code, "rt.mut_lock_acquire");
+        x86_64.mov_ri(code, x86_64.rcx, 1);
+        x86_64.mov_store(code, x86_64.rsp, 144, x86_64.rcx);
+    }
     x86_64.mov_load(code, x86_64.rcx, x86_64.rsp, 64);
     x86_64.call(code, "rt.syscall.dir_slot");
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
@@ -819,6 +850,11 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.jmp(code, "rt.syscall.out");
     // unlink / rmdir(path)
     x86_64.label(code, "rt.syscall.unlink");
+    moshi (lowerlinux.windows_threads(code)) {
+        x86_64.call(code, "rt.mut_lock_acquire");
+        x86_64.mov_ri(code, x86_64.rcx, 1);
+        x86_64.mov_store(code, x86_64.rsp, 144, x86_64.rcx);
+    }
     emit_path_to_wide(code, ctx);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_e, "rt.syscall.einval");
@@ -830,6 +866,11 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.mov_ri(code, x86_64.rax, 0);
     x86_64.jmp(code, "rt.syscall.out");
     x86_64.label(code, "rt.syscall.rmdir");
+    moshi (lowerlinux.windows_threads(code)) {
+        x86_64.call(code, "rt.mut_lock_acquire");
+        x86_64.mov_ri(code, x86_64.rcx, 1);
+        x86_64.mov_store(code, x86_64.rsp, 144, x86_64.rcx);
+    }
     emit_path_to_wide(code, ctx);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_e, "rt.syscall.einval");
@@ -849,6 +890,11 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.jmp(code, "rt.syscall.out");
     // fullpath(cpath, buffer, capacity): absolute path of an EXISTING file or directory as UTF-8 with '/' separators
     x86_64.label(code, "rt.syscall.fullpath");
+    moshi (lowerlinux.windows_threads(code)) {
+        x86_64.call(code, "rt.mut_lock_acquire");
+        x86_64.mov_ri(code, x86_64.rcx, 1);
+        x86_64.mov_store(code, x86_64.rsp, 144, x86_64.rcx);
+    }
     x86_64.mov_load(code, x86_64.rax, x86_64.rsp, 64);
     x86_64.mov_load8(code, x86_64.rcx, x86_64.rax, 0);
     x86_64.test_rr(code, x86_64.rcx, x86_64.rcx);
@@ -975,6 +1021,15 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.label(code, "rt.syscall.einval");
     x86_64.mov_ri(code, x86_64.rax, -22);
     x86_64.label(code, "rt.syscall.out");
+    moshi (lowerlinux.windows_threads(code)) {
+        x86_64.mov_load(code, x86_64.rcx, x86_64.rsp, 144);
+        x86_64.test_rr(code, x86_64.rcx, x86_64.rcx);
+        x86_64.jcc(code, x86_64.cc_e, "rt.syscall.unlocked");
+        x86_64.mov_store(code, x86_64.rsp, 144, x86_64.rax);
+        x86_64.call(code, "rt.mut_lock_release");
+        x86_64.mov_load(code, x86_64.rax, x86_64.rsp, 144);
+        x86_64.label(code, "rt.syscall.unlocked");
+    }
     x86_64.mov_load(code, x86_64.rdi, x86_64.rsp, 64);
     x86_64.mov_load(code, x86_64.rsi, x86_64.rsp, 72);
     x86_64.mov_load(code, x86_64.rdx, x86_64.rsp, 80);
