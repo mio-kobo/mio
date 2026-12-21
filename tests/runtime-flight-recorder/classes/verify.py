@@ -10,14 +10,15 @@ from typing import NamedTuple
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from format.verify import checksum
-from geometry.verify import Config, signed, vector
+from geometry.verify import HEADER_BYTES, Config, signed, vector
 from harness import ROOT, run
 from header.verify import header, with_crc
 
 MAX = (1 << 52) - 1
-CAPS = (4, 2, 2, 2)
-OFFSETS = (64, 448, 672, 896)
-STRIDE = 1120
+CAPS = (4, 2, 2, 2, 2)
+OFFSETS = (64, 448, 672, 896, 1120)
+STRIDE = 1344
+FIRST_CRITICAL_ROW = HEADER_BYTES + OFFSETS[0] + 64
 
 
 class Row(NamedTuple):
@@ -46,7 +47,7 @@ def image(meta=Meta(), rows=(), cls=1, slot=0, sealed=True):
     producers = 129 if slot else 1
     prefix, _ = vector(Config(producers=producers, caps=CAPS, sealed=sealed))
     data = bytearray(prefix) + bytearray(STRIDE * producers)
-    base = 320 + STRIDE * slot
+    base = HEADER_BYTES + STRIDE * slot
     start = base + OFFSETS[cls - 1]
     struct.pack_into('<3Q', data, base, *meta[4:])
     struct.pack_into('<4Q', data, start, *meta[:4])
@@ -68,11 +69,11 @@ EMPTY_INVALID = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
 
 def windows():
     empty = Meta()
-    for cls in range(1, 5):
+    for cls in range(1, len(CAPS) + 1):
         yield f'empty-{cls}', image(), 'window', 0, cls, window(empty, cls=cls)
     meta = Meta(head=1, last=1, issued=1)
-    for kind in range(1, 27):
-        cls = 2 if kind == 12 else 3 if kind in (24, 25) else 4 if kind in (21, 22) else 1
+    for kind in range(1, 35):
+        cls = 2 if kind == 12 else 3 if kind in (24, 25) else 4 if kind in (21, 22) else 5 if kind >= 27 else 1
         row = Row(1, 1, kind=kind)
         yield f'kind-{kind}', image(meta, [row], cls), 'window', 0, cls, window(meta, [row], cls)
     for kind, cls in ((12, 1), (3, 2), (21, 3), (24, 4), (0, 1), (27, 2)):
@@ -83,8 +84,8 @@ def windows():
         yield f'bad-{attr}-{value}', image(meta, [bad]), 'window', 0, 1, window(meta, invalid=1)
     for seq in (0, 9):
         data = image(meta, [Row(1, 1)])
-        struct.pack_into('<Q', data, 448, seq)
-        struct.pack_into('<Q', data, 520, checksum(data[448:520]))
+        struct.pack_into('<Q', data, FIRST_CRITICAL_ROW, seq)
+        struct.pack_into('<Q', data, FIRST_CRITICAL_ROW + 72, checksum(data[FIRST_CRITICAL_ROW:FIRST_CRITICAL_ROW + 72]))
         yield f'bad-sequence-{seq}', data, 'window', 0, 1, window(meta, invalid=1)
 
     rows = [Row(1, 1, 4), Row(2, 3, 5), Row(3, 4, 6)]
@@ -93,7 +94,7 @@ def windows():
                          ('crc', rows[1]._replace(tick=777))]:
         data = image(meta, [rows[0], middle, rows[2]])
         if name == 'crc':
-            data[448 + 80 + 72] ^= 32
+            data[FIRST_CRITICAL_ROW + 80 + 72] ^= 32
         yield name, data, 'window', 0, 1, window(meta, [rows[0], rows[2]], invalid=1)
     meta = Meta(head=3, last=6, issued=6, filtered=3)
     data = image(meta, [Row(1, 4), Row(2, 4), Row(3, 5)])
@@ -110,13 +111,13 @@ def windows():
     for sealed in (False, True):
         for changed in (8, 48, 80):
             data = image(meta, rows, 2, sealed=sealed)
-            at = 320 + OFFSETS[1] + 64
+            at = HEADER_BYTES + OFFSETS[1] + 64
             updated = image(meta, [replacement], 2, sealed=sealed)
             data[at:at+changed] = updated[at:at+changed]
             yield f'wrap-{sealed}-{changed}', data, 'window', 0, 2, window(meta, rows[1:], 2, missing=int(not sealed), invalid=int(sealed))
     data = image(meta, rows, 2, sealed=False)
     new = image(meta, [replacement], 2, sealed=False)
-    at = 320 + OFFSETS[1] + 64
+    at = HEADER_BYTES + OFFSETS[1] + 64
     data[at+80:at+160] = new[at:at+80]
     yield 'nonoldest-next', data, 'window', 0, 2, window(meta, rows[:1], 2, invalid=1)
     for sealed in (False, True):
@@ -148,7 +149,7 @@ def windows():
         meta = Meta(head=4, filtered=18, last=last, issued=22)
         data = image(meta, rows)
         for i in (2, 3):
-            data[448 + 80 * i + 72] ^= 1
+            data[FIRST_CRITICAL_ROW + 80 * i + 72] ^= 1
         yield f'damaged-suffix-{last}', data, 'window', 0, 1, window(meta, rows[:2], invalid=2, bad=bad)
     # Two classes publish independently in one file, even with equal ticks.
     critical = Meta(head=2, last=6, issued=6)
@@ -156,16 +157,16 @@ def windows():
     alloc = Meta(head=4, last=5, issued=6, overwritten=2)
     alloc_rows = [Row(3, 4, kind=12), Row(4, 5, kind=12)]
     data = image(critical, critical_rows)
-    start, end = 320 + OFFSETS[1], 320 + OFFSETS[2]
+    start, end = HEADER_BYTES + OFFSETS[1], HEADER_BYTES + OFFSETS[2]
     data[start:end] = image(alloc, alloc_rows, 2)[start:end]
     yield 'critical-survives-alloc-wrap', data, 'window', 0, 1, window(critical, critical_rows)
     yield 'alloc-wrapped-alone', data, 'window', 0, 2, window(alloc, alloc_rows, 2)
     filtered = Meta(filtered=1, issued=1)
     yield 'filter-only', image(filtered, cls=3), 'window', 0, 3, window(filtered, cls=3)
-    for at in (320+24, 320+OFFSETS[0]+32):
+    for at in (HEADER_BYTES+24, HEADER_BYTES+OFFSETS[0]+32):
         data = image(); data[at] = 1
         yield f'reserved-{at}', data, 'window', 0, 1, window(empty, bad=1)
-    for slot, cls in ((-1, 1), (1, 1), (0, 0), (0, 5)):
+    for slot, cls in ((-1, 1), (1, 1), (0, 0), (0, len(CAPS)+1)):
         yield f'bounds-{slot}-{cls}', image(), 'window', slot, cls, EMPTY_INVALID
     for op in ('short-input', 'changed-offset'):
         yield op, image(), op, 0, 1, EMPTY_INVALID
@@ -173,9 +174,9 @@ def windows():
 
 def files():
     data = image()
-    for n in (7, 128, 319, 320, 383, 447, 1440-1, 1441):
+    for n in (7, 128, HEADER_BYTES-1, HEADER_BYTES, HEADER_BYTES+63, HEADER_BYTES+127, len(data)-1, len(data)+1):
         body = data[:n] if n <= len(data) else data + b'X'
-        key = 'truncated_header' if n < 320 else 'read_records' if n < len(data) else 'trailing_bytes'
+        key = 'truncated_header' if n < HEADER_BYTES else 'read_records' if n < len(data) else 'trailing_bytes'
         yield f'v2-file-{n}', body, [f'trace.{key}', 'status=corrupt' if n > len(data) else 'status=incomplete', 0, 0, 'iie', 'iie']
     v1 = with_crc(header())
     for n in (128, 32959, 32960):
@@ -184,7 +185,7 @@ def files():
         yield f'unknown-prefix-{n}', b'X'*n, ['trace.truncated_header' if n < 128 else 'trace.invalid_magic',
                                              'status=incomplete' if n < 128 else 'status=corrupt', 0, 0, 'iie', 'iie']
     field = bytearray(data); struct.pack_into('<Q', field, 128, 1)
-    yield 'unsupported-capability', signed(field[:320]) + field[320:], ['trace.invalid_header', 'status=corrupt', 0, 0, 'iie', 'iie']
+    yield 'unsupported-capability', signed(field[:HEADER_BYTES]) + field[HEADER_BYTES:], ['trace.invalid_header', 'status=corrupt', 0, 0, 'iie', 'iie']
     yield 'open-error', None, ['trace.open_failed', '', 0, 0, 'iie', 'iie']
 
 

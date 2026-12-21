@@ -9,14 +9,14 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from geometry.verify import Config, LIMIT, vector
+from geometry.verify import CLASS_COUNT, HEADER_BYTES, Config, LIMIT, vector
 from harness import ROOT, run
 
 
 def largest(producers):
     powers = (1 << n for n in range(20))
-    return max((total, caps) for caps in itertools.combinations_with_replacement(powers, 4)
-               if (total := 320 + producers * (320 + 80 * sum(caps))) <= LIMIT)
+    return max((total, caps) for caps in itertools.combinations_with_replacement(powers, CLASS_COUNT)
+               if (total := HEADER_BYTES + producers * (64 * (1 + CLASS_COUNT) + 80 * sum(caps))) <= LIMIT)
 
 
 def digest_file(path):
@@ -40,7 +40,7 @@ def main():
         def check(name, slot, expected):
             nonlocal count
             mode = 'file' if expected[0] else 'window'
-            actual = run([witness, path, mode, str(slot), '4'], work, timeout=30)
+            actual = run([witness, path, mode, str(slot), str(CLASS_COUNT)], work, timeout=30)
             want = ('\n'.join(map(str, expected)) + '\n').encode()
             if actual != want:
                 raise ValueError(f'{name}: got {actual!r}, expected {want!r}')
