@@ -47,6 +47,31 @@ koukai waza darwin_layout(parameters: []int64) -> DarwinLayout {
     kaesu DarwinLayout { arguments: arguments, stack_bytes: darwin_align(stack, 16), stack_used: stack };
 }
 
+// Linux AAPCS64 的溢出标量参数固定占用 8 字节槽，与 Darwin ARM64 的自然对齐紧凑排列不同。
+koukai waza aapcs64_layout(parameters: []int64) -> DarwinLayout {
+    kaku arguments = array.with_capacity[DarwinArgument](len(parameters));
+    kaku gp = 0;
+    kaku fp = 0;
+    kaku stack = 0;
+    kaku at = 0;
+    aida (at < len(parameters)) {
+        kaku kind = parameters[at];
+        kaku size = darwin_scalar_size(kind);
+        moshi (darwin_floating(kind) && fp < 8) {
+            array.push(arguments, DarwinArgument { bank: darwin_fp, offset: fp, size: size });
+            fp = fp + 1;
+        } sore { moshi (!darwin_floating(kind) && gp < 8) {
+            array.push(arguments, DarwinArgument { bank: darwin_gp, offset: gp, size: size });
+            gp = gp + 1;
+        } sore {
+            array.push(arguments, DarwinArgument { bank: darwin_stack, offset: stack, size: 8 });
+            stack = stack + 8;
+        } }
+        at = at + 1;
+    }
+    kaesu DarwinLayout { arguments: arguments, stack_bytes: darwin_align(stack, 16), stack_used: stack };
+}
+
 // The unnamed arguments in Apple's scalar variadic ABI always occupy
 // 8-byte stack slots after the naturally packed fixed stack arguments.
 koukai waza darwin_variadic_layout(fixed: DarwinLayout, count: int64) -> DarwinLayout {
