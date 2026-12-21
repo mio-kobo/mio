@@ -2828,6 +2828,10 @@ koukai waza compile_linux_arm64_with_c(file: mochi.File, capacity: int64, gc_str
 koukai waza compile_windows_arm64(file: mochi.File, capacity: int64, gc_stress: bool) -> LowerResult {
     kaesu compile_worker_target(file,gc_stress,capacity,iie,iie,iie,[],iie,32768,iie,iie,2,hai,0,iie);
 }
+// Windows ARM64 C ABI 入口：仅在系统 C 链接路径（selfhost/pipeline/cabi_windows_arm64.mio）调用。
+koukai waza compile_windows_arm64_with_c(file: mochi.File, capacity: int64, gc_stress: bool) -> LowerResult {
+    kaesu compile_worker_target(file,gc_stress,capacity,iie,iie,iie,[],iie,32768,iie,iie,2,hai,0,hai);
+}
 // Windows ARM64 原生线程目标：复用协作式 worker 运行时与 Win32 IAT 线程层（winthreads.mio）。
 koukai waza compile_windows_arm64_threads(file: mochi.File, capacity: int64, gc_stress: bool,
     start_id: int64, join_id: int64) -> LowerResult {
@@ -2884,11 +2888,11 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
         kaku function = file.functions[scan];
         moshi (cabi.is_external(function.name)) {
             kaku signature = cabi.signature(function.name, function.parameter_count, function.returns_value);
-            // 间接调用和 []uint8 数据指针参数在 Linux 后端（linux-amd64 与 linux-arm64）开放。
-            kaku is_linux_arm64 = abi == 1 || abi == 4;
-            kaku linux_only = signature.indirect; kaku lp = 0;
-            aida (lp < len(signature.parameters)) { moshi (signature.parameters[lp] == 109) { linux_only = hai; } lp = lp + 1; }
-            moshi (!allow_c || !signature.valid || (!is_linux_arm64 && linux_only) || len(function.instructions) != 0 ||
+            // 间接调用和 []uint8 数据指针参数在 Linux（linux-amd64/linux-arm64）与 Windows ARM64 后端开放。
+            kaku is_aapcs64_c = abi == 1 || abi == 4 || abi == 2 || abi == 5;
+            kaku extended_only = signature.indirect; kaku lp = 0;
+            aida (lp < len(signature.parameters)) { moshi (signature.parameters[lp] == 109) { extended_only = hai; } lp = lp + 1; }
+            moshi (!allow_c || !signature.valid || (!is_aapcs64_c && extended_only) || len(function.instructions) != 0 ||
                 len(function.captures) != 0 || function.local_count != function.parameter_count) {
                 kaesu failed(LowerError.UnsupportedNative((scan + 1) * 1000000));
             }
