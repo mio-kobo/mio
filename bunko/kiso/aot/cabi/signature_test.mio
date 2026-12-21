@@ -43,3 +43,14 @@ waza test_export_and_indirect_call_signatures() -> unit {
     testing.expect(!export_signature("$export::mio_ffi_v1_state:gg", 1, hai).valid, "runtime export names are reserved");
     testing.expect(!export_signature("$export::mio_buffer:gm", 1, hai).valid, "exports only accept scalar parameters");
 }
+
+waza test_darwin_bytes_param_layout() -> unit {
+    testing.expect(param_code("[]", "uint8") == "m", "[]uint8 uses param code m");
+    testing.expect(param_code("[]", "int64") == "", "other slice types are rejected");
+    // 前 8 个参数占满 x0-x7 后，第 9 个 []uint8（109）溢出到 8 字节对齐栈槽。
+    kaku params: []int64 = [109, 103, 103, 103, 103, 103, 103, 103, 109];
+    kaku layout = darwin_layout(params);
+    testing.expect(layout.arguments[0].bank == darwin_gp && layout.arguments[0].offset == 0 && layout.arguments[0].size == 8, "first []uint8 in x0");
+    testing.expect(layout.arguments[8].bank == darwin_stack && layout.arguments[8].offset == 0 && layout.arguments[8].size == 8, "9th []uint8 spills to stack");
+    testing.expect(layout.stack_bytes == 16 && layout.stack_used == 8, "stack aligned to 16B");
+}

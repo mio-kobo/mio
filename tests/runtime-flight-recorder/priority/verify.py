@@ -10,11 +10,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from geometry.verify import Config, vector
+from geometry.verify import HEADER_BYTES, Config, vector
 from harness import build_private_driver, checksum, run
 from publication.verify import limits, require
 
-CAPS = (16, 8, 4, 2)
+CAPS = (16, 8, 4, 2, 2)
 
 
 def history(mode):
@@ -32,19 +32,19 @@ def check_capture(path, mode):
     require(hz > 1, 'runtime did not replace placeholder clock frequency')
     header, _ = vector(Config(flags=0, hz=hz, runtime='priority-test',
                               build='native hook witness', caps=CAPS))
-    require(data[:320] == header and len(data) == 640 + 80*sum(CAPS), 'incorrect header or mapping length')
+    require(data[:HEADER_BYTES] == header and len(data) == HEADER_BYTES + 64*(1 + len(CAPS)) + 80*sum(CAPS), 'incorrect header or mapping length')
     grouped = [[] for _ in CAPS]
     program = history(mode)
     for ordinal, fields in enumerate(program, 1):
         kind = fields[0]
         c = 1 if kind == 12 else 2 if kind in (24, 25) else 3 if kind in (21, 22) else 0
         grouped[c].append((ordinal, fields))
-    expect = bytearray(header) + bytearray(len(data) - 320)
-    struct.pack_into('<3Q', expect, 320, len(program), 0, 11)
-    at, ticks, gcticks = 384, {}, {}
+    expect = bytearray(header) + bytearray(len(data) - HEADER_BYTES)
+    struct.pack_into('<3Q', expect, HEADER_BYTES, len(program), 0, 11)
+    at, ticks, gcticks = HEADER_BYTES + 64, {}, {}
     for cap, group in zip(CAPS, grouped):
         head = len(group)
-        struct.pack_into('<4Q', expect, at, head, max(0, head-cap), 0, group[-1][0])
+        struct.pack_into('<4Q', expect, at, head, max(0, head-cap), 0, group[-1][0] if group else 0)
         for seq, (ordinal, fields) in enumerate(group, 1):
             if seq <= head - cap:
                 continue

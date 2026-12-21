@@ -2884,11 +2884,15 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
         kaku function = file.functions[scan];
         moshi (cabi.is_external(function.name)) {
             kaku signature = cabi.signature(function.name, function.parameter_count, function.returns_value);
-            // 间接调用和 []uint8 数据指针参数在 Linux 后端（linux-amd64 与 linux-arm64）开放。
+            // Darwin 和 Linux ARM64 支持 []uint8 参数，间接 C 调用仅在 Linux ARM64 放行。
             kaku is_linux_arm64 = abi == 1 || abi == 4;
-            kaku linux_only = signature.indirect; kaku lp = 0;
-            aida (lp < len(signature.parameters)) { moshi (signature.parameters[lp] == 109) { linux_only = hai; } lp = lp + 1; }
-            moshi (!allow_c || !signature.valid || (!is_linux_arm64 && linux_only) || len(function.instructions) != 0 ||
+            kaku is_darwin_arm64 = abi == 0 || abi == 3;
+            kaku unsupported = signature.indirect && !is_linux_arm64;
+            moshi (!is_linux_arm64 && !is_darwin_arm64) {
+                kaku lp = 0;
+                aida (lp < len(signature.parameters)) { moshi (signature.parameters[lp] == 109) { unsupported = hai; } lp = lp + 1; }
+            }
+            moshi (!allow_c || !signature.valid || unsupported || len(function.instructions) != 0 ||
                 len(function.captures) != 0 || function.local_count != function.parameter_count) {
                 kaesu failed(LowerError.UnsupportedNative((scan + 1) * 1000000));
             }

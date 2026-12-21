@@ -77,6 +77,9 @@ ECHO_CLIENT = "examples/tcp_echo_client.mio"
 # The parser pool test imports thread primitives even when the CLI parses inline.
 TARGET_ONLY_PACKAGES["selfhost/shio/parallel"] = ("linux-amd64", "darwin-arm64")
 
+# 即使只运行纯 Mio 测试，GPU 包也要通过 C ABI 声明检查。
+TARGET_ONLY_PACKAGES["bunko/kiso/gpu"] = ("darwin-arm64", "linux-amd64", "linux-arm64")
+
 
 def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -1580,6 +1583,34 @@ def linux_dynamic_libraries(report, cli, work):
     report.check("linux-dynamic-libraries", "FAIL" if problems else "PASS", "native", ("; ".join(problems) + " | " if problems else "") + "%d PASS, %d FAIL" % (len(passed), len(failed)))
 
 
+def gpu_c_abi(report, cli, work):
+    work.mkdir(parents=True, exist_ok=True)
+    native = ROOT / "bunko/kiso/gpu/native"
+    obj = work / "gpu.o"
+    image = work / "gpu-guards"
+    if report.target == "darwin-arm64":
+        compile_args = ["xcrun", "--sdk", "macosx", "clang", "-arch", "arm64", "-fobjc-arc",
+                        "-O2", "-Wall", "-Wextra", "-I", native / "include", "-c", native / "metal/mio_gpu_metal.m", "-o", obj]
+        linker_args = ["-framework", "Metal", "-framework", "Foundation"]
+    else:
+        compile_args = ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC",
+                        "-I", native / "include", "-c", native / "cuda/mio_gpu_cuda.c", "-o", obj]
+        linker_args = ["-ldl"]
+
+    code, out, err, _ = run(report, "gpu-c-abi-object", compile_args)
+    if code != 0:
+        report.check("gpu-c-abi-guards", "FAIL", "native", brief(err or out))
+        return
+    ok, reason, _ = cli_build(report, "gpu-c-abi-build", cli, ROOT / "tests/ffi/gpu/guards.mio",
+                              report.target, image, extra=("--link", obj, *linker_args))
+    if not ok:
+        report.check("gpu-c-abi-guards", "FAIL", "native", reason)
+        return
+    code, out, err, _ = run(report, "gpu-c-abi-run", [image])
+    ok = code == 0 and out == "gpu C ABI guards: ok\n"
+    report.check("gpu-c-abi-guards", "PASS" if ok else "FAIL", "native", "" if ok else brief(err or out))
+
+
 def linux_c_abi(report, cli, work):
     """Linux x86-64 (System V AMD64) C ABI acceptance (docs/linux-amd64-c-ffi.md), non-required until it has a CI history. tests/ffi/linux-amd64/run.py
     compiles real C fixtures with the host GCC (and Clang when installed) into objects, a static archive and a shared library, links them into Mio
@@ -2017,6 +2048,7 @@ def linux(args, target="linux-amd64"):
     os_process_protocol(report, cli, work)
     mio_test_protocol(report, cli, work)
     native_mio_test(report, cli, skips_allowed=True, target=target)
+    gpu_c_abi(report, cli, work / "gpu-c-abi")
     contract(report, cli, target, reference=str(refvm))
     contract(report, cli, target, reference=str(refvm), suite="differential")
     if target == "linux-amd64":
@@ -2230,6 +2262,7 @@ def follower(args, target):
             else:
                 skipped_darwin_thread_stress(report)
             darwin_c_abi(report, cli, work / "c-abi")
+            gpu_c_abi(report, cli, work / "gpu-c-abi")
             darwin_dylib(report, cli)
             if core is not None:
                 darwin_dylib(report, core, full=False)

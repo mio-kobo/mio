@@ -11,19 +11,19 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from format.verify import checksum
-from geometry.verify import Config, vector
+from geometry.verify import HEADER_BYTES, Config, vector
 
 
 def sample(mode, count):
     cls = 4 if mode == 'scheduler' else 3
-    caps = [2, 1, 1, 1]
+    caps = [2, 1, 1, 1, 1]
     caps[cls - 1] = count
     header, _ = vector(Config(caps=tuple(caps)))
     total = struct.unpack_from('<Q', header, 16)[0]
     data = bytearray(total)
-    data[:320] = header
-    struct.pack_into('<Q', data, 320, count + 2)
-    meta = [320 + struct.unpack_from('<Q', header, 216 + 32*i)[0] for i in range(4)]
+    data[:HEADER_BYTES] = header
+    struct.pack_into('<Q', data, HEADER_BYTES, count + 2)
+    meta = [HEADER_BYTES + struct.unpack_from('<Q', header, 216 + 32*i)[0] for i in range(len(caps))]
 
     def write(c, seq, prod, kind, site):
         row = struct.pack('<9Q', seq, prod*10, 0, kind, 0, 0, 0, prod, site)

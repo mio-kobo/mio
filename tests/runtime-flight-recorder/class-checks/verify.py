@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from checks.verify import capture
 from format.verify import checksum
-from geometry.verify import Config, vector
+from geometry.verify import HEADER_BYTES, Config, vector
 from harness import ROOT, run
 
 START, END, GC, GC_END, MARK, MARK_END, SWEEP, SWEEP_END, REQ, ACK, UNACK, ALLOC = range(1, 13)
@@ -31,10 +31,10 @@ class E(NamedTuple):
     tick: int = -1
 
 
-def stream(main, worker=(), *, caps=(16, 2, 2, 2), seal=True, cycle_hint=None):
+def stream(main, worker=(), *, caps=(16, 2, 2, 2, 2), seal=True, cycle_hint=None):
     prods = 129 if worker else 1
     prefix, _ = vector(Config(producers=prods, caps=caps, sealed=seal))
-    stride = 320 + 80 * sum(caps)
+    stride = 64 * (1 + len(caps)) + 80 * sum(caps)
     data = bytearray(prefix) + bytearray(prods * stride)
     # Class totals are computed from the independent source history and its
     # retained suffix. They do not depend on trace.read_class or the checker.
@@ -42,11 +42,11 @@ def stream(main, worker=(), *, caps=(16, 2, 2, 2), seal=True, cycle_hint=None):
     duplicates = 0
     for slot, program in enumerate([main, worker] if worker else [main]):
         retained = [deque(maxlen=cap) for cap in caps]
-        head, filtered = [0]*4, [0]*4
+        head, filtered = [0]*len(caps), [0]*len(caps)
         cycle, generation = 0, 0
         for ordinal, op in enumerate(program, 1):
             e = E(op) if isinstance(op, int) else op
-            c = 1 if e.kind == ALLOC else 2 if e.kind in (LOCK, UNLOCK) else 3 if e.kind in (21,22) else 0
+            c = 1 if e.kind == ALLOC else 2 if e.kind in (LOCK, UNLOCK) else 3 if e.kind in (21,22) else 4 if 27 <= e.kind <= 34 else 0
             if e.kind == GC:
                 cycle = ordinal
             actor = slot if e.actor < 0 else e.actor
@@ -60,7 +60,7 @@ def stream(main, worker=(), *, caps=(16, 2, 2, 2), seal=True, cycle_hint=None):
             body = struct.pack('<9Q', head[c], tick, actor, e.kind, int(e.kind == GC), context, 0, e.ordinal or ordinal, 0)
             record = body + struct.pack('<Q', checksum(body) ^ int(e.bad))
             retained[c].append((head[c], tick, e.ordinal or ordinal, e.bad, record))
-        base = 320 + slot*stride
+        base = HEADER_BYTES + slot*stride
         struct.pack_into('<3Q', data, base, len(program), generation, cycle if slot or cycle_hint is None else cycle_hint)
         at = base+64
         all_ordinals = []
@@ -105,7 +105,7 @@ def cases():
     # An ALLOC preceding the oldest retained critical row cannot be the lost GC_START.
     old = [START, GC, ALLOC, MARK, MARK_END, SWEEP, SWEEP_END, GC_END, END]
     for hint, bad in ((2, 0), (3, 1)):
-        yield f'cycle-hint-in-critical-prefix-{hint}', old, [], dict(caps=(4,2,2,2),cycle_hint=hint), dict(bad=bad, insufficient='+')
+        yield f'cycle-hint-in-critical-prefix-{hint}', old, [], dict(caps=(4,2,2,2,2),cycle_hint=hint), dict(bad=bad, insufficient='+')
     # No retained row occupies ordinal 8, but all critical rows are present.
     hidden = [START, *gc_cycle(), E(ALLOC, filtered=True), END]
     yield 'cycle-hint-in-noncritical-gap', hidden, [], dict(cycle_hint=8), dict(local_ticks=50, bad=1, insufficient='+')
@@ -120,7 +120,7 @@ def cases():
     yield 'lock-proved-held', [START, END], w, {}, dict(local_confirmed='+', confirmed='+', seq=[6], insufficient='+')
     phases = [GC, E(MARK, filtered=True), MARK_END, SWEEP, SWEEP_END, GC_END]
     yield 'critical-phase-filter', [START, *phases, END], [], {}, dict(local_insufficient='+', insufficient='+')
-    yield 'critical-cycle-overwritten', main, [], dict(caps=(4,2,2,2)), dict(local_insufficient='+', insufficient='+')
+    yield 'critical-cycle-overwritten', main, [], dict(caps=(4,2,2,2,2)), dict(local_insufficient='+', insufficient='+')
     # The checksum alone is wrong. A hidden phase could have been legal.
     yield 'critical-phase-checksum', [START,GC,E(MARK,bad=True),MARK_END,SWEEP,SWEEP_END,GC_END,END], [], {}, dict(local_insufficient='+', insufficient='+', bad=1)
     # Both candidates for ordinal two are excluded from protocol evidence.
