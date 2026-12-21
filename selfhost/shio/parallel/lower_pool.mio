@@ -1,0 +1,269 @@
+yobu "kiso/aot/arm64";
+yobu "kiso/aot/lower";
+yobu "kiso/aot/macho";
+yobu "kiso/array";
+yobu "kiso/encoding/mochi";
+yobu "kiso/thread";
+
+// 每 worker 负责一组按 stride 切分的普通 Darwin ARM64 函数 chunk。
+// 每个 worker 独立解码 Mochi 并运行 prepare_darwin_functions，避免跨线程共享可变状态或锁竞争。
+kata LowerSliceTask {
+    mochi_bytes: []uint8;
+    worker_id: int64;
+    stride: int64;
+}
+
+kata LowerSliceResult {
+    worker_id: int64;
+    chunks: []lower.FunctionChunk;
+    rule_hits: int64;
+    ok: bool;
+}
+
+koukai kata LowerPoolResult {
+    lowered: lower.LowerResult;
+    rule_hits: int64;
+    used_workers: int64;
+}
+
+waza clone_bytes(source: []uint8) -> []uint8 {
+    kaku copy = array.with_capacity[uint8](len(source));
+    kaku at = 0;
+    aida (at < len(source)) {
+        array.push(copy, source[at]);
+        at = at + 1;
+    }
+    kaesu copy;
+}
+
+// 按值重建可变数组存储，使所有权检查器可静态证明 LowerSliceResult 可通过 yuzuru 安全移交。
+waza own_chunk(src: lower.FunctionChunk) -> lower.FunctionChunk {
+    kaku words: []uint32 = [];
+    array.reserve(words, len(src.words));
+    kaku wi = 0;
+    aida (wi < len(src.words)) { array.push(words, src.words[wi]); wi = wi + 1; }
+    kaku labels: []arm64.Label = [];
+    array.reserve(labels, len(src.labels));
+    kaku li = 0;
+    aida (li < len(src.labels)) {
+        kaku lbl = src.labels[li];
+        array.push(labels, arm64.Label { name: lbl.name, word: lbl.word });
+        li = li + 1;
+    }
+    kaku fixups: []arm64.Fixup = [];
+    array.reserve(fixups, len(src.fixups));
+    kaku fi = 0;
+    aida (fi < len(src.fixups)) {
+        kaku fix = src.fixups[fi];
+        array.push(fixups, arm64.Fixup { at_word: fix.at_word, target: fix.target, kind: fix.kind, operand: fix.operand });
+        fi = fi + 1;
+    }
+    kaku patches: []macho.AddressPatch = [];
+    array.reserve(patches, len(src.patches));
+    kaku pi = 0;
+    aida (pi < len(src.patches)) {
+        kaku p = src.patches[pi];
+        array.push(patches, macho.AddressPatch {
+            at_word: p.at_word, add_at_word: p.add_at_word,
+            target: p.target, target_offset: p.target_offset, register: p.register
+        });
+        pi = pi + 1;
+    }
+    kaesu lower.FunctionChunk {
+        id: src.id,
+        words: words,
+        labels: labels,
+        fixups: fixups,
+        patches: patches,
+        first_loop_word: src.first_loop_word,
+        first_loop_label_count: src.first_loop_label_count,
+        error: src.error,
+        rule_hits: src.rule_hits
+    };
+}
+
+waza make_lower_lane(tasks: thread.Channel<LowerSliceTask>, done: thread.Channel<LowerSliceResult>) -> () -> int64 {
+    kaesu waza () -> int64 {
+        aida (hai) {
+            kaku next = thread.receive[LowerSliceTask](tasks);
+            moshi (next.closed) { nukeru; }
+            kaku task = next.item;
+            kaku decoded = mochi.decode(task.mochi_bytes);
+            kaku file = decoded.value;
+            kaku chunks: []lower.FunctionChunk = [];
+            kaku local_hits = 0;
+            kaku ok = iie;
+            moshi (decoded.error == mu) {
+                moshi (file != mu) {
+                    kaku prepared = lower.prepare_darwin_functions(file);
+                    moshi (prepared.error == mu) {
+                        kaku fn_count = len(prepared.file.functions);
+                        kaku id = task.worker_id;
+                        ok = hai;
+                        aida (id < fn_count) {
+                            kaku chunk = lower.lower_darwin_function_chunk(prepared, id);
+                            local_hits = local_hits + chunk.rule_hits;
+                            array.push(chunks, own_chunk(chunk));
+                            id = id + task.stride;
+                        }
+                    }
+                }
+            }
+            kaku reply = LowerSliceResult {
+                worker_id: task.worker_id,
+                chunks: chunks,
+                rule_hits: local_hits,
+                ok: ok
+            };
+            moshi (!thread.send[LowerSliceResult](done, yuzuru reply).sent) { nukeru; }
+        }
+        kaesu 0;
+    };
+}
+
+waza empty_chunk(id: int64) -> lower.FunctionChunk {
+    kaesu lower.FunctionChunk {
+        id: id,
+        words: [],
+        labels: [],
+        fixups: [],
+        patches: [],
+        first_loop_word: -1,
+        first_loop_label_count: -1,
+        error: mu,
+        rule_hits: 0
+    };
+}
+
+// 并行 lower 普通 Darwin ARM64 模块的所有函数，再按原始函数下标 0..N-1 确定性归并。
+// 当 lanes <= 1 或函数数量过少时直接回退到单线程原路径，确保零额外开销与逐字节一致。
+koukai waza lower_darwin_parallel(
+    mochi_bytes: []uint8,
+    file: mochi.File,
+    capacity: int64,
+    gc_stress: bool,
+    lanes: int64
+) -> LowerPoolResult {
+    kaku fn_count = len(file.functions);
+    moshi (lanes <= 1 || fn_count < 8) {
+        kaesu LowerPoolResult {
+            lowered: lower.compile_with_heap(file, capacity, gc_stress),
+            rule_hits: 0,
+            used_workers: 1
+        };
+    }
+    kaku workers = lanes;
+    moshi (workers > fn_count) { workers = fn_count; }
+    kaku tasks = thread.channel_new_checked[LowerSliceTask](
+        workers,
+        LowerSliceTask { mochi_bytes: [], worker_id: -1, stride: 1 }
+    ).channel;
+    moshi (tasks == mu) {
+        kaesu LowerPoolResult {
+            lowered: lower.compile_with_heap(file, capacity, gc_stress),
+            rule_hits: 0,
+            used_workers: 1
+        };
+    }
+    kaku done = thread.channel_new_checked[LowerSliceResult](
+        workers,
+        LowerSliceResult { worker_id: -1, chunks: [], rule_hits: 0, ok: iie }
+    ).channel;
+    moshi (done == mu) {
+        thread.destroy[LowerSliceTask](tasks);
+        kaesu LowerPoolResult {
+            lowered: lower.compile_with_heap(file, capacity, gc_stress),
+            rule_hits: 0,
+            used_workers: 1
+        };
+    }
+    kaku handles: []int64 = [];
+    aida (len(handles) < workers) {
+        kaku handle = thread.start(make_lower_lane(tasks, done));
+        moshi (handle < 0) { nukeru; }
+        array.push(handles, handle);
+    }
+    kaku active = len(handles);
+    moshi (active <= 1) {
+        thread.close[LowerSliceTask](tasks);
+        thread.close[LowerSliceResult](done);
+        kaku ji = 0;
+        aida (ji < active) { thread.join_checked(handles[ji]); ji = ji + 1; }
+        thread.destroy[LowerSliceTask](tasks);
+        thread.destroy[LowerSliceResult](done);
+        kaesu LowerPoolResult {
+            lowered: lower.compile_with_heap(file, capacity, gc_stress),
+            rule_hits: 0,
+            used_workers: 1
+        };
+    }
+
+    // 主线程在派发任务后同步运行一次 prepare，供最终串行合并使用。
+    kaku wi = 0;
+    kaku sent = 0;
+    aida (wi < active) {
+        kaku copy = clone_bytes(mochi_bytes);
+        kaku task = LowerSliceTask { mochi_bytes: copy, worker_id: wi, stride: active };
+        moshi (!thread.send[LowerSliceTask](tasks, yuzuru task).sent) { nukeru; }
+        sent = sent + 1;
+        wi = wi + 1;
+    }
+    kaku prepared = lower.prepare_darwin_functions(file);
+    kaku ordered: []lower.FunctionChunk = [];
+    kaku filled = array.make[bool](fn_count, iie);
+    kaku oi = 0;
+    aida (oi < fn_count) {
+        array.push(ordered, empty_chunk(oi));
+        oi = oi + 1;
+    }
+    kaku all_ok = sent == active && prepared.error == mu;
+    kaku total_hits = 0;
+    kaku received = 0;
+    aida (received < sent) {
+        kaku reply = thread.receive[LowerSliceResult](done);
+        moshi (reply.closed) { all_ok = iie; nukeru; }
+        kaku item = reply.item;
+        moshi (!item.ok) { all_ok = iie; }
+        total_hits = total_hits + item.rule_hits;
+        kaku ci = 0;
+        aida (ci < len(item.chunks)) {
+            kaku chunk = item.chunks[ci];
+            moshi (chunk.id >= 0 && chunk.id < fn_count) {
+                ordered[chunk.id] = chunk;
+                filled[chunk.id] = hai;
+            } sore {
+                all_ok = iie;
+            }
+            ci = ci + 1;
+        }
+        received = received + 1;
+    }
+    thread.close[LowerSliceTask](tasks);
+    thread.close[LowerSliceResult](done);
+    kaku ji = 0;
+    aida (ji < active) {
+        thread.join_checked(handles[ji]);
+        ji = ji + 1;
+    }
+    thread.destroy[LowerSliceTask](tasks);
+    thread.destroy[LowerSliceResult](done);
+
+    kaku check = 0;
+    aida (check < fn_count) {
+        moshi (!filled[check]) { all_ok = iie; }
+        check = check + 1;
+    }
+    moshi (!all_ok) {
+        kaesu LowerPoolResult {
+            lowered: lower.compile_with_heap(file, capacity, gc_stress),
+            rule_hits: 0,
+            used_workers: 1
+        };
+    }
+    kaku merged = lower.compile_darwin_with_chunks(file, capacity, gc_stress, prepared, ordered);
+    kaesu LowerPoolResult {
+        lowered: merged,
+        rule_hits: total_hits,
+        used_workers: active
+    };
+}

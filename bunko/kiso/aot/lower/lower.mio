@@ -1411,8 +1411,34 @@ waza emit_call(code: arm64.Assembler, patches: []macho.AddressPatch,
     kaesu hai;
 }
 
+koukai kata FunctionChunk {
+    id: int64;
+    words: []uint32;
+    labels: []arm64.Label;
+    fixups: []arm64.Fixup;
+    patches: []macho.AddressPatch;
+    first_loop_word: int64;
+    first_loop_label_count: int64;
+    error: LowerError?;
+    rule_hits: int64;
+}
+
+koukai kata PreparedFunctions {
+    file: mochi.File;
+    type_result: types.TypeAnalysis;
+    ids: []int64;
+    reachable: []bool;
+    error: LowerError?;
+}
+
 waza emit_block(code: arm64.Assembler, patches: []macho.AddressPatch, file: mochi.File,
     type_result: types.TypeAnalysis, ids: []int64, data: []uint8, prefix: string, function_id: int64, scalar_library: bool) -> LowerError? {
+    kaesu emit_block_ex(code, patches, file, type_result, ids, data, prefix, function_id, scalar_library, iie, [], []);
+}
+
+waza emit_block_ex(code: arm64.Assembler, patches: []macho.AddressPatch, file: mochi.File,
+    type_result: types.TypeAnalysis, ids: []int64, data: []uint8, prefix: string, function_id: int64, scalar_library: bool,
+    defer_first_loop: bool, first_loop_out: []int64, aligned_origin: []int64) -> LowerError? {
     kaku offset = 0;
     kaku targets = jump_targets(data); kaku loop_headers = collect_loop_headers(data); kaku held = iie; kaku run = 0;
     kaku compact = wr_tlab_enabled(code);
@@ -1423,9 +1449,24 @@ waza emit_block(code: arm64.Assembler, patches: []macho.AddressPatch, file: moch
         // every instruction exhausts the bootstrap heap on the full CLI.
         moshi (targets[offset]) {
             // 对回边循环头按 16 字节对齐（以 ARM64 NOP 填充），降低取指抖动。
+            // 并行 function lowering 时将首个循环头对齐延迟到串行归并阶段按真实 base_word 计算，确保逐字节一致。
             moshi (loop_headers[offset]) {
-                aida ((len(code.words) / 4) * 4 != len(code.words)) {
-                    emit(code, arm64.Instruction { word: uint32(3573751839), error: mu });
+                moshi (defer_first_loop) {
+                    moshi (first_loop_out[0] < 0) {
+                        first_loop_out[0] = len(code.words);
+                        first_loop_out[1] = len(code.labels);
+                        aligned_origin[0] = len(code.words);
+                    } sore {
+                        kaku rel = len(code.words) - aligned_origin[0];
+                        aida ((rel / 4) * 4 != rel) {
+                            emit(code, arm64.Instruction { word: uint32(3573751839), error: mu });
+                            rel = len(code.words) - aligned_origin[0];
+                        }
+                    }
+                } sore {
+                    aida ((len(code.words) / 4) * 4 != len(code.words)) {
+                        emit(code, arm64.Instruction { word: uint32(3573751839), error: mu });
+                    }
                 }
             }
             arm64.assembler_label(code, block_label(prefix, offset));
@@ -2846,10 +2887,179 @@ waza compile_worker_target(input_file: mochi.File, gc_stress: bool, capacity: in
         worker_bindings, old_proto, queue_slots, full_sweep, release_fault, abi, retention, lock_stress, allow_c, mu);
 }
 
+// 预处理只读的类型分析、字符串表和可达性集合，供并行 worker 或串行合并复用。
+koukai waza prepare_darwin_functions(input_file: mochi.File) -> PreparedFunctions {
+    kaku malformed = instruction_error(input_file);
+    moshi (malformed != mu) {
+        kaesu PreparedFunctions { file: input_file, type_result: types.analyze_types(input_file), ids: [], reachable: [], error: malformed };
+    }
+    kaku specialized = types.specialize_calls(input_file, types.analyze_types(input_file));
+    kaku file = specialized.file;
+    kaku type_result = specialized.analysis;
+    moshi (type_result.error_detail != 0) {
+        kaesu PreparedFunctions { file: file, type_result: type_result, ids: [], reachable: [], error: LowerError.UnsafeType(type_result.error_detail) };
+    }
+    kaesu PreparedFunctions {
+        file: file,
+        type_result: type_result,
+        ids: string_ids(file.constants),
+        reachable: types.reachable_functions(file),
+        error: mu
+    };
+}
+
+waza failed_chunk(id: int64, kind: LowerError) -> FunctionChunk {
+    kaesu FunctionChunk {
+        id: id, words: [], labels: [], fixups: [], patches: [],
+        first_loop_word: -1, first_loop_label_count: -1, error: kind, rule_hits: 0
+    };
+}
+
+// 单独 lower 一个普通 Darwin ARM64 函数到局部缓冲，零共享可变状态。
+koukai waza lower_darwin_function_chunk(prepared: PreparedFunctions, id: int64) -> FunctionChunk {
+    kaku prep_error = prepared.error;
+    moshi (prep_error != mu) { kaesu failed_chunk(id, prep_error); }
+    kaku file = prepared.file;
+    moshi (id < 0 || id >= len(file.functions)) { kaesu failed_chunk(id, LowerError.InvalidFunction()); }
+    kaku function = file.functions[id];
+    moshi (function.id != id) { kaesu failed_chunk(id, LowerError.UnsupportedClosure()); }
+    kaku native_op = nativefs.operation(function.name);
+    kaku external = cabi.is_external(function.name);
+    moshi (external) { kaesu failed_chunk(id, LowerError.UnsupportedNative((id + 1) * 1000000)); }
+    moshi (len(function.instructions) == 0 && native_op == nativefs.op_none && !types.is_testing_report(function.name)) {
+        kaesu failed_chunk(id, LowerError.UnsupportedNative((id + 1) * 1000000));
+    }
+    kaku code = arm64.assembler();
+    // 分配函数私有的单调标签命名空间，避免合并时局部标签重名。
+    code.next_label[0] = (id + 1) * 1000000;
+    kaku patches: []macho.AddressPatch = [];
+    kaku first_loop_out = [-1, -1];
+    kaku aligned_origin = [0];
+    arm64.assembler_label(code, function_label(id));
+    moshi (!prepared.reachable[id]) {
+        arm64.assembler_b(code, "runtime_error");
+    } sore {
+        kaku problem = emit_function_prologue(code, function);
+        moshi (problem != mu) { kaesu failed_chunk(id, problem); }
+        moshi (types.is_testing_report(function.name)) {
+            moshi (function.parameter_count != 2 || function.returns_value || len(function.captures) != 0) {
+                kaesu failed_chunk(id, LowerError.UnsupportedNative((id + 1) * 1000000));
+            }
+            emit_testing_report(code, patches, file.global_count, prepared.type_result, id, types.is_testing_packet(function.name));
+        } sore {
+            moshi (native_op != nativefs.op_none) {
+                moshi (!emit_native_body(code, patches, prepared.type_result, function, native_op)) {
+                    kaesu failed_chunk(id, LowerError.UnsupportedNative((id + 1) * 1000000));
+                }
+            } sore {
+                problem = emit_block_ex(code, patches, file, prepared.type_result, prepared.ids,
+                    function.instructions, string.concat(function_label(id), "_"), id, iie,
+                    hai, first_loop_out, aligned_origin);
+                moshi (problem != mu) { kaesu failed_chunk(id, problem); }
+            }
+        }
+        emit_function_epilogue(code, id);
+    }
+    kaesu FunctionChunk {
+        id: id,
+        words: code.words,
+        labels: code.labels,
+        fixups: code.fixups,
+        patches: patches,
+        first_loop_word: first_loop_out[0],
+        first_loop_label_count: first_loop_out[1],
+        error: mu,
+        rule_hits: 0
+    };
+}
+
+// 使用外部预计算的 FunctionChunk 数组完成 Darwin ARM64 确定性合并与汇编。
+koukai waza compile_darwin_with_chunks(input_file: mochi.File, capacity: int64, gc_stress: bool,
+    prepared: PreparedFunctions, chunks: []FunctionChunk) -> LowerResult {
+    kaesu compile_worker_recording_ex(input_file, gc_stress, capacity, iie, iie, iie, [], iie, 32768, iie, iie, 0, hai, 0, iie, mu, prepared, hai, chunks);
+}
+
+waza merge_function_chunk(code: arm64.Assembler, patches: []macho.AddressPatch, chunk: FunctionChunk) -> LowerError? {
+    kaku chunk_error = chunk.error;
+    moshi (chunk_error != mu) { kaesu chunk_error; }
+    kaku base_word = len(code.words);
+    kaku flw = chunk.first_loop_word;
+    kaku fll = chunk.first_loop_label_count;
+    kaku pad = 0;
+    moshi (flw >= 0) {
+        kaku pos = base_word + flw;
+        kaku rem = pos - (pos / 4) * 4;
+        moshi (rem != 0) { pad = 4 - rem; }
+    }
+    kaku wi = 0;
+    aida (wi < len(chunk.words)) {
+        moshi (flw >= 0 && wi == flw) {
+            kaku pi = 0;
+            aida (pi < pad) {
+                array.push(code.words, uint32(3573751839));
+                pi = pi + 1;
+            }
+        }
+        array.push(code.words, chunk.words[wi]);
+        wi = wi + 1;
+    }
+    // 末尾空标签（循环头位于函数末尾且未追加指令）同样需要补齐 NOP。
+    moshi (flw >= 0 && flw == len(chunk.words)) {
+        kaku pi = 0;
+        aida (pi < pad) {
+            array.push(code.words, uint32(3573751839));
+            pi = pi + 1;
+        }
+    }
+    kaku li = 0;
+    aida (li < len(chunk.labels)) {
+        kaku lbl = chunk.labels[li];
+        kaku shift = base_word;
+        moshi (flw >= 0 && li >= fll) { shift = shift + pad; }
+        kaku lerr = arm64.assembler_label_at(code, lbl.name, lbl.word + shift);
+        moshi (lerr != mu) { kaesu LowerError.EncodeFailure(); }
+        li = li + 1;
+    }
+    kaku fi = 0;
+    aida (fi < len(chunk.fixups)) {
+        kaku fix = chunk.fixups[fi];
+        kaku shift = base_word;
+        moshi (flw >= 0 && fix.at_word >= flw) { shift = shift + pad; }
+        arm64.assembler_add_fixup(code, arm64.Fixup { at_word: fix.at_word + shift, target: fix.target, kind: fix.kind, operand: fix.operand });
+        fi = fi + 1;
+    }
+    kaku pi = 0;
+    aida (pi < len(chunk.patches)) {
+        kaku patch = chunk.patches[pi];
+        kaku shift = base_word;
+        moshi (flw >= 0 && patch.at_word >= flw) { shift = shift + pad; }
+        kaku add_shift = base_word;
+        moshi (flw >= 0 && patch.add_at_word >= flw) { add_shift = add_shift + pad; }
+        array.push(patches, macho.AddressPatch {
+            at_word: patch.at_word + shift,
+            add_at_word: patch.add_at_word + add_shift,
+            target: patch.target,
+            target_offset: patch.target_offset,
+            register: patch.register
+        });
+        pi = pi + 1;
+    }
+    kaesu mu;
+}
+
 waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity: int64,
     observation: bool, adaptive: bool, attached: bool, worker_bindings: []int64, old_proto: bool,
     queue_slots: int64, full_sweep: bool, release_fault: bool, abi: int64, retention: bool,
     lock_stress: int64, allow_c: bool, recording: RecordingImage?) -> LowerResult {
+    kaesu compile_worker_recording_ex(input_file, gc_stress, capacity, observation, adaptive, attached,
+        worker_bindings, old_proto, queue_slots, full_sweep, release_fault, abi, retention, lock_stress, allow_c, recording, mu, iie, []);
+}
+
+waza compile_worker_recording_ex(input_file: mochi.File, gc_stress: bool, capacity: int64,
+    observation: bool, adaptive: bool, attached: bool, worker_bindings: []int64, old_proto: bool,
+    queue_slots: int64, full_sweep: bool, release_fault: bool, abi: int64, retention: bool,
+    lock_stress: int64, allow_c: bool, recording: RecordingImage?,
+    external_prepared: PreparedFunctions?, use_external_chunks: bool, external_chunks: []FunctionChunk) -> LowerResult {
     moshi (recording != mu) {
         moshi (!recording_threads_valid(input_file, attached, worker_bindings)) {
             kaesu failed(LowerError.UnsupportedThreads());
@@ -2896,12 +3106,31 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
         }
         scan = scan + 1;
     }
-    kaku malformed = instruction_error(file); moshi (malformed != mu) { kaesu failed(malformed); }
-    kaku specialized = types.specialize_calls(file, types.analyze_types(file));
-    file = specialized.file;
-    kaku type_result = specialized.analysis;
-    moshi (type_result.error_detail != 0) { kaesu failed(LowerError.UnsafeType(type_result.error_detail)); }
-    kaku worker_reachable=types.reachable_functions(file);
+    kaku type_result = types.TypeAnalysis {
+        arena: types.TypeArena { parent: [], revision: [], kind: [], nullable: [], struct_arity: [],
+            struct_exact: [], fields: [], array_width: [], array_descriptor: [], integer_descriptor: [],
+            map_written: [], targets: [], variants: [], trace: [], context: [], nullable_origins: [] },
+        globals: [], locals: [], returns: [], upvalues: [], cells: [], blocks: [], error_detail: 0
+    };
+    kaku ids: []int64 = [];
+    kaku function_reachable: []bool = [];
+    moshi (external_prepared != mu) {
+        kaku prep_error = external_prepared.error;
+        moshi (prep_error != mu) { kaesu failed(prep_error); }
+        file = external_prepared.file;
+        type_result = external_prepared.type_result;
+        ids = external_prepared.ids;
+        function_reachable = external_prepared.reachable;
+    } sore {
+        kaku malformed = instruction_error(file); moshi (malformed != mu) { kaesu failed(malformed); }
+        kaku specialized = types.specialize_calls(file, types.analyze_types(file));
+        file = specialized.file;
+        type_result = specialized.analysis;
+        moshi (type_result.error_detail != 0) { kaesu failed(LowerError.UnsafeType(type_result.error_detail)); }
+        ids = string_ids(file.constants);
+        function_reachable = types.reachable_functions(file);
+    }
+    kaku worker_reachable = function_reachable;
     kaku wi=0;aida(wi<len(worker_bindings)){
       moshi(worker_bindings[wi]>=0){
         kaku node=type_result.locals[worker_bindings[wi]][0];kaku kind=types.type_kind(type_result,node);
@@ -2916,7 +3145,6 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
       }
         wi=wi+1;
     }
-    kaku ids = string_ids(file.constants);
     kaku code = arm64.assembler();
     moshi (abi == 1 || abi == 4) { arm64.assembler_label(code, "linux_abi"); }
     moshi (abi == 4) { arm64.assembler_label(code, "linux_thread_abi"); }
@@ -3046,8 +3274,15 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
     moshi (os_state >= 0) { adapter_base = adapter_base + 3; }
     moshi (abi == 2 || abi == 5) { emit_windows_abi_runtime(code, patches, adapter_base); emit_windows_init(code, patches, adapter_base); emit_windows_args(code, patches); emit_windows_start(code); }
 
-    kaku function_reachable = types.reachable_functions(file);
     kaku id = 0;
+    moshi (use_external_chunks) {
+        moshi (len(external_chunks) != len(file.functions)) { kaesu failed(LowerError.InvalidFunction()); }
+        aida (id < len(file.functions)) {
+            kaku merge_err = merge_function_chunk(code, patches, external_chunks[id]);
+            moshi (merge_err != mu) { kaesu failed(merge_err); }
+            id = id + 1;
+        }
+    } sore {
     aida (id < len(file.functions)) {
         kaku function = file.functions[id];
         moshi (function.id != id) { kaesu failed(LowerError.UnsupportedClosure()); }
@@ -3082,6 +3317,7 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
             } } } emit_function_epilogue(code, id);
         }
         id = id + 1;
+    }
     }
     emit_print_int64(code);
     emit_print_bool_nil(code);
