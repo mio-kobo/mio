@@ -22,7 +22,7 @@ enum {
     CUDA_ERROR_NOT_READY = 600,
     CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED = 704,
 
-    CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING = 41,
+    CU_DEVICE_ATTRIBUTE_INTEGRATED = 18,
     CU_STREAM_NON_BLOCKING = 1,
     CU_MEM_ATTACH_GLOBAL = 1,
     CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK = 0,
@@ -437,7 +437,8 @@ void *mio_gpu_device_create(int32_t index) {
     out->name[sizeof(out->name) - 1] = '\0';
 
     int unified = 0;
-    if (g_cu.cuDeviceGetAttribute(&unified, CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING, dev) == CUDA_SUCCESS) {
+    /* 查询物理集成内存（Jetson/iGPU），而非 UVA 虚拟地址统一（独立显卡 UVA 也为 1） */
+    if (g_cu.cuDeviceGetAttribute(&unified, CU_DEVICE_ATTRIBUTE_INTEGRATED, dev) == CUDA_SUCCESS) {
         out->unified = unified ? 1 : 0;
     }
 
