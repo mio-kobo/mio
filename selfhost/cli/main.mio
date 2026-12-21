@@ -64,8 +64,8 @@ waza add_link_option(options: []string, option: string, value: string, target: s
         array.append_all(options, ["-Xlinker", "-rpath", "-Xlinker", value]);
         kaesu "";
     }
-    // -F 和 -framework 是 Darwin 的 Framework 机制，Linux ELF 没有对应物，直接拒绝而不是传给链接器。
-    moshi ((target == "linux-amd64" || target == "linux-arm64") && (option == "-F" || option == "-framework")) {
+    // -F 和 -framework 是 Darwin 的 Framework 机制，Linux ELF 和 Windows COFF 没有对应物，直接拒绝而不是传给链接器。
+    moshi ((target == "linux-amd64" || target == "linux-arm64" || target == "windows-arm64") && (option == "-F" || option == "-framework")) {
         kaesu "E_CABI -F and -framework apply to darwin-arm64 only";
     }
     moshi (option == "--link" || option == "-L" || option == "-F") {
@@ -76,6 +76,14 @@ waza add_link_option(options: []string, option: string, value: string, target: s
                 // ELF 目标：目标文件、静态库、共享库（含 libfoo.so.1 这类带版本号的名字）。
                 moshi (!fs.is_file(resolved) || !(string.has_suffix(value, ".o") || string.has_suffix(value, ".a") || string.has_suffix(value, ".so") || string.contains(value, ".so."))) {
                     kaesu error_message("E_CABI", i18n.key_err_link_type, ".o, .a, .so");
+                }
+                array.push(options, resolved);
+                kaesu "";
+            }
+            moshi (target == "windows-arm64") {
+                // Windows COFF/PE 目标：目标文件、静态库、导入库、DLL。
+                moshi (!fs.is_file(resolved) || !(string.has_suffix(value, ".o") || string.has_suffix(value, ".a") || string.has_suffix(value, ".obj") || string.has_suffix(value, ".lib") || string.has_suffix(value, ".dll"))) {
+                    kaesu error_message("E_CABI", i18n.key_err_link_type, ".o, .a, .obj, .lib, .dll");
                 }
                 array.push(options, resolved);
                 kaesu "";
@@ -586,9 +594,9 @@ waza run() -> unit {
                 moshi (pipeline.has_c_declarations(file)) { fail(cabi.target_error, 1); kaesu; }
             }
         }
-        moshi (target == "windows-arm64") { compiled = pipeline.build_windows_arm64_mochi(input.data, gc_stress); } sore { moshi (target == "darwin-amd64") { compiled = pipeline.build_darwin_amd64_mochi_linked(input.data, gc_stress, link_options); } sore { moshi (target == "linux-arm64") { compiled = pipeline.build_linux_arm64_mochi_linked(input.data, gc_stress, link_options); } sore { moshi (target == "linux-amd64") { compiled = pipeline.build_linux_mochi_linked(input.data, gc_stress, link_options); } sore { moshi (target == "windows-amd64") { compiled = pipeline.build_windows_mochi(input.data); } sore { compiled = pipeline.build_signed_mochi(input.data); } } } } }
+        moshi (target == "windows-arm64") { compiled = pipeline.build_windows_arm64_mochi_linked(input.data, gc_stress, link_options); } sore { moshi (target == "darwin-amd64") { compiled = pipeline.build_darwin_amd64_mochi_linked(input.data, gc_stress, link_options); } sore { moshi (target == "linux-arm64") { compiled = pipeline.build_linux_arm64_mochi_linked(input.data, gc_stress, link_options); } sore { moshi (target == "linux-amd64") { compiled = pipeline.build_linux_mochi_linked(input.data, gc_stress, link_options); } sore { moshi (target == "windows-amd64") { compiled = pipeline.build_windows_mochi(input.data); } sore { compiled = pipeline.build_signed_mochi(input.data); } } } } }
     }
-    sore { moshi (target == "windows-arm64") { compiled = pipeline.build_windows_arm64_source(".", entry, bunko, gc_stress); } sore { moshi (target == "darwin-amd64") { compiled = pipeline.build_darwin_amd64_source_linked(".", entry, bunko, gc_stress, link_options); } sore { moshi (target == "linux-arm64") { compiled = pipeline.build_linux_arm64_source_linked(".", entry, bunko, gc_stress, link_options); } sore { moshi (target == "linux-amd64") { compiled = pipeline.build_linux_source_linked(".", entry, bunko, gc_stress, link_options); } sore { moshi (target == "windows-amd64") { compiled = pipeline.build_windows_source_with_options(".", entry, bunko, gc_stress); } sore { compiled = pipeline.build_signed_source_linked(".", entry, bunko, gc_stress, observe, symbols, link_options); } } } } } }
+    sore { moshi (target == "windows-arm64") { compiled = pipeline.build_windows_arm64_source_linked(".", entry, bunko, gc_stress, link_options); } sore { moshi (target == "darwin-amd64") { compiled = pipeline.build_darwin_amd64_source_linked(".", entry, bunko, gc_stress, link_options); } sore { moshi (target == "linux-arm64") { compiled = pipeline.build_linux_arm64_source_linked(".", entry, bunko, gc_stress, link_options); } sore { moshi (target == "linux-amd64") { compiled = pipeline.build_linux_source_linked(".", entry, bunko, gc_stress, link_options); } sore { moshi (target == "windows-amd64") { compiled = pipeline.build_windows_source_with_options(".", entry, bunko, gc_stress); } sore { compiled = pipeline.build_signed_source_linked(".", entry, bunko, gc_stress, observe, symbols, link_options); } } } } } }
     }
     }
     }
