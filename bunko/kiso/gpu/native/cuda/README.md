@@ -47,13 +47,19 @@ ssh <user>@<linux-host> "cd <repo-path> && bash bunko/kiso/gpu/native/cuda/run_b
 
 ## M4 Pro Metal vs Linux x86 CUDA 同口径对比表
 
-| 指标 | M4 Pro Metal（已实测） | Linux x86 CUDA（待真机运行） |
-| --- | --- | --- |
-| 发射延迟（`64K` 边际 `1 → 100`） | `6.63 μs/pass` | 待 `run_bench.sh` 实测 |
-| 双流流水线（`4M × 20` 轮） | `2.03×` | 待 `run_bench.sh` 实测 |
-| 显存带宽（`16M` SAXPY） | `233–236 GB/s` | 待 `run_bench.sh` 实测 |
-| `PINNED` H2D / D2H 异步 DMA | 统一内存（共享地址） | 待 `run_bench.sh` 实测 |
-| GEMM `tiled`（`1024 / 2048`） | `1.90 TFLOPS`（`sg_f32_vec_pad_bk16`: `5.48 TFLOPS`） | 待 `run_bench.sh` 实测 |
+实测节点：`linux-x64`（Ubuntu 24.04 x86_64、`NVIDIA GeForce RTX 3080 10 GiB`、Driver `580.178.04`、CUDA `13.0`、`gcc 13.3.0`）。PTX（`nvcc -ptx`、`is_binary=true`）与 NVRTC（`libnvrtc.so.13`、`is_binary=false`）双路径均通过，GEMM 16 点抽样 `max_rel_err = 0.000e+00`。
+
+| 指标 | M4 Pro Metal（已实测） | RTX 3080 CUDA / PTX | RTX 3080 CUDA / NVRTC |
+| --- | --- | --- | --- |
+| 发射延迟（`64K` 边际 `1 → 100`） | `6.63 μs/pass` | **`2.16 μs/pass`**（均摊 `2.19`） | **`2.14 μs/pass`**（均摊 `2.17`） |
+| 双流流水线（`4M × 20` 轮） | `18.46 → 9.08 ms`（**`2.03×`**） | `3.147 → 3.026 ms`（`1.04×`） | `3.141 → 3.031 ms`（`1.04×`） |
+| 显存带宽（`16M` SAXPY `DEVICE`） | `233–236 GB/s` | **`680.44 GB/s`** | **`680.82 GB/s`** |
+| `PINNED` H2D 异步 DMA | 统一内存（共享地址） | **`24.60 GB/s`** | **`24.62 GB/s`** |
+| `PINNED` D2H 异步 DMA | 统一内存（共享地址） | **`26.32 GB/s`** | **`26.32 GB/s`** |
+| GEMM `naive`（`1024 / 2048`） | — | `1.697 / 1.744 TFLOPS` | `1.698 / 1.708 TFLOPS` |
+| GEMM `tiled`（`1024 / 2048`） | `1.90 TFLOPS`（`sg_f32_vec_pad_bk16`: `5.48 TFLOPS`） | `1.485 / 1.650 TFLOPS` | `1.485 / 1.585 TFLOPS` |
+
+> 说明：RTX 3080 上单条 `4M` SAXPY 已接近打满 GDDR6X 带宽，双流 `event_pipeline` 主要体现为消除部分主机同步开销（`1.04×`）；当前 `gemm_tiled_f32` 为纯基础 32×32 shared memory 版本，尚未做寄存器分块 / `float4` 向量化 / TF32 Tensor Core 优化。
 
 ## 分层边界
 
