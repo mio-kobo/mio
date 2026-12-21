@@ -1,9 +1,11 @@
 yobu "kiso/array";
 yobu "kiso/string";
 
-koukai teisu v2_header_bytes = 320;
+// 固定头 192B + 5 个 class 描述符（每个 32B）= 352B
+koukai teisu v2_header_bytes = 352;
 koukai teisu v2_record_bytes = 80;
-koukai teisu v2_class_count = 4;
+koukai teisu v2_class_count = 5;
+koukai teisu gpu_class = 5;
 koukai teisu v2_producer_header_bytes = 64;
 koukai teisu v2_class_header_bytes = 64;
 koukai teisu v2_default_budget = 16777216;
@@ -72,10 +74,19 @@ waza v2_checksum(data: []uint8) -> int64 {
     kaesu value;
 }
 
+waza v2_supported_platform(os: string, arch: string) -> bool {
+    kaesu (os == "darwin" && arch == "arm64") || (os == "linux" && arch == "amd64");
+}
+
 koukai waza encode_v2_header(config: V2Config) -> V2Encoding {
+    kaesu encode_v2_header_for(config, "darwin", "arm64");
+}
+
+koukai waza encode_v2_header_for(config: V2Config, os: string, arch: string) -> V2Encoding {
     kaku geometry = v2_geometry(config.producers, config.budget, config.capacities);
     moshi (geometry == mu) { kaesu V2Encoding { error: header_invalid, data: [] }; }
     moshi (config.flags < 0 || config.flags > 3 || config.tick_hz <= 0 ||
+        !v2_supported_platform(os, arch) ||
         !v2_printable(config.runtime, 16) || !v2_printable(config.build, 24)) {
         kaesu V2Encoding { error: header_invalid, data: [] };
     }
@@ -87,8 +98,8 @@ koukai waza encode_v2_header(config: V2Config) -> V2Encoding {
     put_word(data, 32, v2_header_bytes);
     put_word(data, 40, config.flags);
     put_word(data, 48, config.tick_hz);
-    put_text(data, 56, 8, "darwin");
-    put_text(data, 64, 8, "arm64");
+    put_text(data, 56, 8, os);
+    put_text(data, 64, 8, arch);
     put_text(data, 72, 16, config.runtime);
     put_text(data, 88, 24, config.build);
     moshi (config.sealed) { put_word(data, 120, completed); }
@@ -132,10 +143,13 @@ koukai waza decode_v2_header(data: []uint8, available: int64) -> V2HeaderResult 
         (seal != 0 && seal != completed) || word(data, 144) != v2_record_bytes ||
         word(data, 152) != v2_producer_header_bytes || word(data, 160) != v2_class_header_bytes ||
         word(data, 168) != v2_class_count || word(data, 184) != 0) { kaesu v2_error(header_invalid); }
+    kaku os = header_text(data, 56, 8);
+    kaku arch = header_text(data, 64, 8);
     kaku runtime = header_text(data, 72, 16);
     kaku build = header_text(data, 88, 24);
-    moshi (header_text(data, 56, 8) != "darwin" || header_text(data, 64, 8) != "arm64" ||
-        runtime == "" || build == "") { kaesu v2_error(header_invalid); }
+    moshi (!v2_supported_platform(os, arch) || runtime == "" || build == "") {
+        kaesu v2_error(header_invalid);
+    }
 
     kaku producers = word(data, 24);
     kaku budget = word(data, 136);
@@ -162,7 +176,8 @@ koukai waza decode_v2_header(data: []uint8, available: int64) -> V2HeaderResult 
 }
 
 koukai waza class_for_kind(kind: int64) -> int64 {
-    moshi (kind < process_start || kind > out_of_memory) { kaesu 0; }
+    moshi (kind < process_start || kind > gpu_cpu_sync) { kaesu 0; }
+    moshi (kind >= gpu_kernel && kind <= gpu_cpu_sync) { kaesu gpu_class; }
     moshi (kind == alloc) { kaesu 2; }
     moshi (kind == lock_acquire || kind == lock_release) { kaesu 3; }
     moshi (kind == wait_event || kind == wake_event) { kaesu 4; }
