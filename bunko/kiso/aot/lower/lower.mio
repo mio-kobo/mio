@@ -441,14 +441,16 @@ waza emit_shadow_push(code: arm64.Assembler, patches: []macho.AddressPatch,
     }
     emit_root_sources(code, source_base, source_offset, root);
     emit(code, arm64.add_imm_x(24, 31, 0, iie));
-    moshi (attached_roots_enabled(code)) { arm64.assembler_bl(code,"attached_roots_publish"); }
+    // 普通 worker 构建下，所有安全点（poll/retain/heap_enter/block_enter）均直接传递 x24 并 release-store thread_shadow；
+    // 跳过 emit_shadow_push/pop 处冗余的 attached_roots_publish（--observe / worker_evidence 仍保留）。
+    moshi (attached_roots_enabled(code) && !(worker_roots_enabled(code) && arm64.assembler_label_word(code,"worker_observe")<0 && arm64.assembler_label_word(code,"worker_evidence")<0)) { arm64.assembler_bl(code,"attached_roots_publish"); }
     kaesu bytes;
 }
 
 waza emit_shadow_pop(code: arm64.Assembler, bytes: int64) -> unit {
     emit(code, arm64.ldr_x(24, 31, 0));
     adjust_sp(code, bytes, iie);
-    moshi (attached_roots_enabled(code)) { arm64.assembler_bl(code,"attached_roots_publish"); }
+    moshi (attached_roots_enabled(code) && !(worker_roots_enabled(code) && arm64.assembler_label_word(code,"worker_observe")<0 && arm64.assembler_label_word(code,"worker_evidence")<0)) { arm64.assembler_bl(code,"attached_roots_publish"); }
 }
 
 waza emit_runtime_init(code: arm64.Assembler, capacity: int64, metadata_bytes: int64) -> unit {
@@ -778,7 +780,9 @@ waza heap_step_exempt(code:arm64.Assembler,type_result:types.TypeAnalysis,functi
     // their bodies allocate through runtime_alloc, which takes the allocation lock (a fast path that never collects) or, when it cannot, its own
     // Epoch, and then only initialize the fresh, unpublished object and pop/push this thread's operand stack. No barrier, remembered-set write or
     // store into a published object occurs (emit_object, emit_array_construct), so they need no Epoch of their own.
-    moshi(alloc_lock_enabled(code) && (opcode==30 || opcode==36 || opcode==38 || opcode==56 || opcode==57)){kaesu hai;}
+    // 仅通过 runtime_alloc 分配未发布新对象且不写已发布对象的构造/拷贝指令（含 41 空 map、58 array_with_capacity、62 array_copy、65 string/bytes 转换）
+    // 在 alloc_lock 构建下直接走 TLAB/分配锁快路径，无需外层 attached_heap_enter 进出 STW Epoch。
+    moshi(alloc_lock_enabled(code) && (opcode==30 || opcode==36 || opcode==38 || opcode==41 || opcode==56 || opcode==57 || opcode==58 || opcode==62 || opcode==65)){kaesu hai;}
     // Allocation-lock builds use the cooperative generational collector.
     // The Old concurrent marker and sweeper retain their epoch and SATB paths.
     moshi(alloc_lock_enabled(code) && (opcode==33 || opcode==35 || opcode==59 || opcode==61 || opcode==63 || opcode==64)){kaesu hai;}
