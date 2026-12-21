@@ -147,3 +147,40 @@ waza test_cache_round_trip() -> unit {
     testing.expect(hit.speedup_milli == 1159 && hit.z3_proven, "rule fields round trip");
     testing.expect(find_rule(decoded, "other-cpu", "7aff36bcd8121d98") == mu, "miss on different cpu");
 }
+
+waza test_clamp_nonneg_and_tag_unbox() -> unit {
+    // 1. clamp_nonneg: 枚举命中 2-op (cmp; csel) 与 3-op (sar; not; and)
+    kaku ctests = build_clamp_nonneg_tests(64, Word64 { hi: 125829120, lo: 54043195 });
+    testing.expect(len(ctests) == 64, "generated 64 clamp_nonneg tests");
+    kaku chits = search_clamp_nonneg_enum(ctests, 3);
+    kaku found_len2 = iie;
+    kaku found_len3 = iie;
+    kaku i = 0;
+    aida (i < len(chits)) {
+        kaku c = canonicalize(chits[i].insns);
+        moshi (len(c.insns) == 2) { found_len2 = hai; }
+        moshi (len(c.insns) == 3) { found_len3 = hai; }
+        i = i + 1;
+    }
+    testing.expect(found_len2 && found_len3, "clamp_nonneg finds 2-op csel and 3-op mask");
+
+    // 2. clamp_nonneg 规范化（含死指令消除 + 冗余 mov）与 SMT 生成
+    kaku clamp_noisy = [
+        pack_insn(OP_CMP_LT(), 0, 0, hai, 0),
+        pack_insn(OP_MUL(), 1, 0, hai, 4),
+        pack_insn(OP_CSEL(), 3, 2, iie, 0),
+        pack_insn(OP_MOV(), 0, 3, iie, 0)
+    ];
+    kaku cc = canonicalize(clamp_noisy);
+    testing.expect(len(cc.insns) == 2 && cc.dead_removed >= 2, "clamp_nonneg canonicalized to 2 insns");
+    kaku cq = build_equiv_query(clamp_nonneg_smt_spec(), cc.insns);
+    testing.expect(string.contains(cq, "(ite (bvslt r0 (_ bv0 64)) (_ bv0 64) r0)"), "clamp_nonneg SMT spec");
+    testing.expect(string.contains(cq, "(ite f0 (_ bv0 64) r0)"), "clamp_nonneg SMT csel");
+
+    // 3. tag_unbox 边界测试与 SMT 生成
+    kaku utests = build_tag_unbox_tests(64, Word64 { hi: 125829120, lo: 54043195 });
+    kaku unbox_seq = [pack_insn(OP_SAR(), 0, 0, hai, 1)];
+    testing.expect(test_candidate(unbox_seq, utests), "tag_unbox 1-op sar matches 64 tests");
+    kaku uq = build_equiv_query(tag_unbox_smt_spec(), unbox_seq);
+    testing.expect(string.contains(uq, "(bvashr r0 (_ bv1 64))"), "tag_unbox SMT spec");
+}

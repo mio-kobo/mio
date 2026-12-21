@@ -42,6 +42,102 @@ koukai waza build_abs_i64_tests(count: int64, seed: Word64) -> []TestVector {
     kaesu tests;
 }
 
+// 生成 clamp_nonneg(x) = max(x, 0) 核心边界 + 随机测试集
+koukai waza build_clamp_nonneg_tests(count: int64, seed: Word64) -> []TestVector {
+    kaku core = [
+        0, 1, -1, 2, -2, 3, -3, 7, -7, 10, -10, 63, -63, 64, -64,
+        9223372036854775807,
+        -9223372036854775807 - 1,
+        9223372036854775806,
+        -9223372036854775807,
+        2147483647, -2147483648, 2147483648, -2147483649
+    ];
+    kaku zero = Word64 { hi: 0, lo: 0 };
+    kaku tests: []TestVector = [];
+    kaku i = 0;
+    aida (i < len(core)) {
+        kaku x = w64_from_i64(core[i]);
+        array.push(tests, TestVector { in0: x, in1: zero, expected: clamp_nonneg_spec(x) });
+        i = i + 1;
+    }
+
+    kaku rng = [seed];
+    aida (len(tests) < count) {
+        kaku v = splitmix64_next(rng);
+        array.push(tests, TestVector { in0: v, in1: zero, expected: clamp_nonneg_spec(v) });
+    }
+    kaesu tests;
+}
+
+// 纯 Mio 结构化枚举：clamp_nonneg(x) = max(x, 0)（覆盖 2-op cmp/csel 与 3-op 无分支掩码）
+koukai waza search_clamp_nonneg_enum(tests: []TestVector, max_len: int64) -> []Candidate {
+    kaku hits: []Candidate = [];
+    kaku seed_id = 0;
+
+    // 2-op 条件选择骨架：cmp r0, imm; csel r0, r2(0), r0, lt
+    moshi (max_len >= 2) {
+        kaku ci = 0;
+        aida (ci < 4) {
+            kaku cand2 = [
+                pack_insn(OP_CMP_LT(), 0, 0, hai, ci),
+                pack_insn(OP_CSEL(), 0, 2, iie, 0)
+            ];
+            moshi (test_candidate(cand2, tests)) {
+                array.push(hits, Candidate { insns: cand2, seed_id: seed_id });
+            }
+            seed_id = seed_id + 1;
+            ci = ci + 1;
+        }
+    }
+
+    // 3-op 无分支掩码骨架：sar r2, r0, #63; not r2, r2; and r0, r0, r2
+    moshi (max_len >= 3) {
+        kaku ops = [OP_AND(), OP_OR(), OP_XOR(), OP_ADD(), OP_SUB()];
+        kaku oi = 0;
+        aida (oi < len(ops)) {
+            kaku cand3 = [
+                pack_insn(OP_SAR(), 2, 0, hai, 3),
+                pack_insn(OP_NOT(), 2, 2, iie, 0),
+                pack_insn(ops[oi], 0, 0, iie, 2)
+            ];
+            moshi (test_candidate(cand3, tests)) {
+                array.push(hits, Candidate { insns: cand3, seed_id: seed_id });
+            }
+            seed_id = seed_id + 1;
+            oi = oi + 1;
+        }
+    }
+
+    kaesu hits;
+}
+
+// 生成 tag_unbox(x) = x >>s 1 核心边界 + 随机测试集
+koukai waza build_tag_unbox_tests(count: int64, seed: Word64) -> []TestVector {
+    kaku core = [
+        0, 1, -1, 2, -2, 3, -3, 7, -7, 10, -10, 63, -63, 64, -64,
+        9223372036854775807,
+        -9223372036854775807 - 1,
+        9223372036854775806,
+        -9223372036854775807,
+        2147483647, -2147483648, 2147483648, -2147483649
+    ];
+    kaku zero = Word64 { hi: 0, lo: 0 };
+    kaku tests: []TestVector = [];
+    kaku i = 0;
+    aida (i < len(core)) {
+        kaku x = w64_from_i64(core[i]);
+        array.push(tests, TestVector { in0: x, in1: zero, expected: tag_unbox_spec(x) });
+        i = i + 1;
+    }
+
+    kaku rng = [seed];
+    aida (len(tests) < count) {
+        kaku v = splitmix64_next(rng);
+        array.push(tests, TestVector { in0: v, in1: zero, expected: tag_unbox_spec(v) });
+    }
+    kaesu tests;
+}
+
 // 首个不匹配立即早退
 koukai waza test_candidate(insns: []int64, tests: []TestVector) -> bool {
     kaku i = 0;
