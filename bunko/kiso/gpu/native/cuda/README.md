@@ -15,7 +15,7 @@
 | `mio_gpu_device_count` | `cuInit(0)` + `cuDeviceGetCount` |
 | `mio_gpu_device_create` / `destroy` | `cuDeviceGet` + `cuDevicePrimaryCtxRetain` / `cuCtxSetCurrent` / `cuDevicePrimaryCtxRelease_v2` |
 | `mio_gpu_device_backend` | 返回 `GPU_BACKEND_CUDA` (2) |
-| `mio_gpu_device_is_unified` | `cuDeviceGetAttribute(CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING)` |
+| `mio_gpu_device_is_unified` | `cuDeviceGetAttribute(CU_DEVICE_ATTRIBUTE_INTEGRATED)`（物理集成统一内存，独立显卡返回 `false`） |
 | `mio_gpu_device_name` | `cuDeviceGetName` |
 | `mio_gpu_device_memory_bytes` | `cuDeviceTotalMem_v2` |
 | `mio_gpu_stream_create` / `destroy` / `sync` | `cuStreamCreate(CU_STREAM_NON_BLOCKING)` / `cuStreamDestroy_v2` / `cuStreamSynchronize`（`flush` 返回 `GPU_OK` 空操作） |
