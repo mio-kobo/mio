@@ -1,0 +1,332 @@
+yobu "kiso/array";
+
+koukai kata CanonResult {
+    insns: []int64;
+    dead_removed: int64;
+    hash: Word64;
+}
+
+waza is_commutative(op: int64) -> bool {
+    kaesu op == OP_ADD() || op == OP_MUL() || op == OP_AND() || op == OP_OR() || op == OP_XOR();
+}
+
+waza is_idempotent_binop(op: int64) -> bool {
+    kaesu op == OP_OR() || op == OP_AND();
+}
+
+// FNV-1a 64-bit 稳定哈希（使用 Word64 精确模 2^64 算术）
+koukai waza fnv1a64_insns(insns: []int64) -> Word64 {
+    // offset basis = 0xcbf29ce484222325, prime = 0x00000100000001b3
+    kaku h = Word64 { hi: 3421674724, lo: 2216829733 };
+    kaku prime = Word64 { hi: 256, lo: 435 };
+    kaku i = 0;
+    aida (i < len(insns)) {
+        kaku w = insns[i];
+        kaku b0 = Word64 { hi: 0, lo: mod_i(w, 256) };
+        kaku b1 = Word64 { hi: 0, lo: mod_i(w / 256, 256) };
+        kaku b2 = Word64 { hi: 0, lo: mod_i(w / 65536, 256) };
+        kaku b3 = Word64 { hi: 0, lo: mod_i(w / 16777216, 256) };
+        h = w64_mul(w64_xor(h, b0), prime);
+        h = w64_mul(w64_xor(h, b1), prime);
+        h = w64_mul(w64_xor(h, b2), prime);
+        h = w64_mul(w64_xor(h, b3), prime);
+        i = i + 1;
+    }
+    kaesu h;
+}
+
+waza reg_bit(r: int64) -> int64 {
+    kaku idx = mod_i(r, 4);
+    moshi (idx == 0) { kaesu 1; }
+    moshi (idx == 1) { kaesu 2; }
+    moshi (idx == 2) { kaesu 4; }
+    kaesu 8;
+}
+
+waza has_reg_bit(mask: int64, r: int64) -> bool {
+    kaesu mod_i(mask / reg_bit(r), 2) == 1;
+}
+
+// Souper 风格规范化：恒等折叠 + 幂等折叠 + 复写传播 + 相邻 mov 下沉 + 反向活性 DCE + 交换律排序 + 临时寄存器重编号
+koukai waza canonicalize(raw_insns: []int64) -> CanonResult {
+    kaku seq: []DecodedInsn = [];
+    kaku dead = 0;
+
+    // 1. 剥离 nop、折叠基础恒等指令、归一化未用字段
+    kaku i = 0;
+    aida (i < len(raw_insns)) {
+        kaku d = decode_insn(raw_insns[i]);
+        moshi (d.op == OP_NOP()) {
+            i = i + 1;
+            tsuzuku;
+        }
+        moshi (d.op == OP_MOV() && d.dst == d.src1) {
+            dead = dead + 1;
+            i = i + 1;
+            tsuzuku;
+        }
+        moshi (d.op == OP_MOV() || d.op == OP_NEG() || d.op == OP_NOT() || d.op == OP_CNEG()) {
+            array.push(seq, DecodedInsn { op: d.op, dst: d.dst, src1: d.src1, use_imm: iie, rhs: 0 });
+            i = i + 1;
+            tsuzuku;
+        }
+        moshi (d.op == OP_CMP_LT()) {
+            array.push(seq, DecodedInsn { op: OP_CMP_LT(), dst: 0, src1: d.src1, use_imm: d.use_imm, rhs: d.rhs });
+            i = i + 1;
+            tsuzuku;
+        }
+        moshi ((d.op == OP_OR() || d.op == OP_AND() || d.op == OP_CSEL()) && !d.use_imm && d.src1 == (mod_i(d.rhs, 4))) {
+            moshi (d.dst == d.src1) {
+                dead = dead + 1;
+            } sore {
+                array.push(seq, DecodedInsn { op: OP_MOV(), dst: d.dst, src1: d.src1, use_imm: iie, rhs: 0 });
+            }
+            i = i + 1;
+            tsuzuku;
+        }
+        moshi ((d.op == OP_ADD() || d.op == OP_SUB() || d.op == OP_OR() || d.op == OP_XOR()) && d.use_imm && const_value(d.rhs) == 0) {
+            moshi (d.dst == d.src1) {
+                dead = dead + 1;
+            } sore {
+                array.push(seq, DecodedInsn { op: OP_MOV(), dst: d.dst, src1: d.src1, use_imm: iie, rhs: 0 });
+            }
+            i = i + 1;
+            tsuzuku;
+        }
+        moshi (d.op == OP_MUL() && d.use_imm && const_value(d.rhs) == 1) {
+            moshi (d.dst == d.src1) {
+                dead = dead + 1;
+            } sore {
+                array.push(seq, DecodedInsn { op: OP_MOV(), dst: d.dst, src1: d.src1, use_imm: iie, rhs: 0 });
+            }
+            i = i + 1;
+            tsuzuku;
+        }
+        moshi ((d.op == OP_SHL() || d.op == OP_SHR() || d.op == OP_SAR()) && d.use_imm && mod_i(const_value(d.rhs), 64) == 0) {
+            moshi (d.dst == d.src1) {
+                dead = dead + 1;
+            } sore {
+                array.push(seq, DecodedInsn { op: OP_MOV(), dst: d.dst, src1: d.src1, use_imm: iie, rhs: 0 });
+            }
+            i = i + 1;
+            tsuzuku;
+        }
+        array.push(seq, d);
+        i = i + 1;
+    }
+
+    // 2. 不动点循环：幂等折叠 + 复写传播 + 反向活性 DCE（含 ltFlag）+ 相邻 mov 下沉
+    kaku changed = hai;
+    aida (changed && len(seq) > 0) {
+        changed = iie;
+
+        // 2a. 相邻幂等 or/and 折叠（例如 or r2, r2, #1; or r2, r2, #1 -> or r2, r2, #1）
+        moshi (len(seq) >= 2) {
+            kaku folded: []DecodedInsn = [];
+            kaku fi = 0;
+            aida (fi < len(seq)) {
+                kaku cur = seq[fi];
+                moshi (len(folded) > 0) {
+                    kaku prev = folded[len(folded) - 1];
+                    moshi (is_idempotent_binop(cur.op) &&
+                           cur.op == prev.op &&
+                           cur.dst == prev.dst &&
+                           cur.src1 == prev.src1 &&
+                           cur.dst == cur.src1 &&
+                           cur.use_imm == prev.use_imm &&
+                           cur.rhs == prev.rhs) {
+                        dead = dead + 1;
+                        changed = hai;
+                        fi = fi + 1;
+                        tsuzuku;
+                    }
+                }
+                array.push(folded, cur);
+                fi = fi + 1;
+            }
+            seq = folded;
+        }
+
+        // 2b. 前向复写传播
+        kaku copy_of = [-1, -1, -1, -1];
+        kaku ci = 0;
+        aida (ci < len(seq)) {
+            kaku d = seq[ci];
+            kaku ns1 = d.src1;
+            moshi (copy_of[mod_i(ns1, 4)] >= 0) { ns1 = copy_of[mod_i(ns1, 4)]; }
+            kaku nrhs = d.rhs;
+            moshi (op_uses_rhs(d.op) && !d.use_imm && copy_of[mod_i(d.rhs, 4)] >= 0) {
+                nrhs = copy_of[mod_i(d.rhs, 4)];
+            }
+            moshi (ns1 != d.src1 || nrhs != d.rhs) {
+                d = DecodedInsn { op: d.op, dst: d.dst, src1: ns1, use_imm: d.use_imm, rhs: nrhs };
+                seq[ci] = d;
+                changed = hai;
+            }
+            moshi (op_writes_gpr(d.op)) {
+                kaku k = 0;
+                aida (k < 4) {
+                    moshi (copy_of[k] == d.dst) { copy_of[k] = -1; }
+                    k = k + 1;
+                }
+                copy_of[mod_i(d.dst, 4)] = -1;
+                moshi (d.op == OP_MOV() && d.dst != d.src1) {
+                    copy_of[mod_i(d.dst, 4)] = d.src1;
+                }
+            }
+            ci = ci + 1;
+        }
+
+        // 2c. 反向活性 DCE（输出固定为 r0，同时追踪 ltFlag）
+        kaku n = len(seq);
+        kaku live = [hai, iie, iie, iie];
+        kaku flag_live = iie;
+        kaku keep: []bool = [];
+        kaku live_after_mask: []int64 = [];
+        kaku zi = 0;
+        aida (zi < n) {
+            array.push(keep, hai);
+            array.push(live_after_mask, 0);
+            zi = zi + 1;
+        }
+
+        kaku bi = n - 1;
+        aida (bi >= 0) {
+            kaku insn = seq[bi];
+            kaku mask = 0;
+            moshi (live[0]) { mask = mask + 1; }
+            moshi (live[1]) { mask = mask + 2; }
+            moshi (live[2]) { mask = mask + 4; }
+            moshi (live[3]) { mask = mask + 8; }
+            live_after_mask[bi] = mask;
+
+            moshi (insn.op == OP_CMP_LT()) {
+                moshi (!flag_live) {
+                    keep[bi] = iie;
+                    dead = dead + 1;
+                    changed = hai;
+                } sore {
+                    flag_live = iie;
+                    live[mod_i(insn.src1, 4)] = hai;
+                    moshi (!insn.use_imm) { live[mod_i(insn.rhs, 4)] = hai; }
+                }
+                bi = bi - 1;
+                tsuzuku;
+            }
+
+            moshi (!op_writes_gpr(insn.op) || !live[mod_i(insn.dst, 4)]) {
+                keep[bi] = iie;
+                dead = dead + 1;
+                changed = hai;
+                bi = bi - 1;
+                tsuzuku;
+            }
+
+            live[mod_i(insn.dst, 4)] = iie;
+            live[mod_i(insn.src1, 4)] = hai;
+            moshi (op_uses_rhs(insn.op) && !insn.use_imm) {
+                live[mod_i(insn.rhs, 4)] = hai;
+            }
+            moshi (op_reads_flag(insn.op)) {
+                flag_live = hai;
+            }
+            bi = bi - 1;
+        }
+
+        // 2d. 消除冗余相邻 mov：op r3, ...; mov r0, r3 -> op r0, ...
+        kaku next_seq: []DecodedInsn = [];
+        kaku idx = 0;
+        aida (idx < n) {
+            moshi (!keep[idx]) {
+                idx = idx + 1;
+                tsuzuku;
+            }
+            kaku cur = seq[idx];
+            moshi (op_writes_gpr(cur.op) && cur.op != OP_MOV()) {
+                kaku j = idx + 1;
+                aida (j < n && !keep[j]) { j = j + 1; }
+                moshi (j < n) {
+                    kaku nxt = seq[j];
+                    moshi (nxt.op == OP_MOV() && nxt.src1 == cur.dst && !has_reg_bit(live_after_mask[j], cur.dst)) {
+                        array.push(next_seq, DecodedInsn {
+                            op: cur.op,
+                            dst: nxt.dst,
+                            src1: cur.src1,
+                            use_imm: cur.use_imm,
+                            rhs: cur.rhs
+                        });
+                        keep[j] = iie;
+                        dead = dead + 1;
+                        changed = hai;
+                        idx = idx + 1;
+                        tsuzuku;
+                    }
+                }
+            }
+            moshi (cur.op == OP_MOV() && cur.dst == cur.src1) {
+                dead = dead + 1;
+                changed = hai;
+                idx = idx + 1;
+                tsuzuku;
+            }
+            array.push(next_seq, cur);
+            idx = idx + 1;
+        }
+        seq = next_seq;
+    }
+
+    // 3. 交换律操作数排序（src1 <= rhs）
+    kaku si = 0;
+    aida (si < len(seq)) {
+        kaku d = seq[si];
+        moshi (is_commutative(d.op) && !d.use_imm) {
+            kaku r2 = mod_i(d.rhs, 4);
+            moshi (d.src1 > r2) {
+                seq[si] = DecodedInsn { op: d.op, dst: d.dst, src1: r2, use_imm: iie, rhs: d.src1 };
+            }
+        }
+        si = si + 1;
+    }
+
+    // 4. 临时寄存器重编号（仅重映射 r2/r3 首次定义顺序，保持 r0/r1 ABI 不变）
+    kaku temp_map = [-1, -1, -1, -1];
+    kaku next_temp = 2;
+    kaku out_insns: []int64 = [];
+    kaku ri = 0;
+    aida (ri < len(seq)) {
+        kaku d = seq[ri];
+        kaku ns1 = d.src1;
+        moshi (ns1 >= 2 && temp_map[ns1] >= 0) { ns1 = temp_map[ns1]; }
+        kaku nrhs = d.rhs;
+        moshi (!d.use_imm && op_uses_rhs(d.op)) {
+            kaku tr = mod_i(nrhs, 4);
+            moshi (tr >= 2 && temp_map[tr] >= 0) { nrhs = temp_map[tr]; }
+        }
+        kaku ndst = 0;
+        moshi (op_writes_gpr(d.op)) {
+            ndst = d.dst;
+            moshi (ndst >= 2) {
+                moshi (temp_map[ndst] >= 0) {
+                    ndst = temp_map[ndst];
+                } sore {
+                    temp_map[ndst] = next_temp;
+                    ndst = next_temp;
+                    moshi (next_temp < 3) { next_temp = next_temp + 1; }
+                }
+            }
+        }
+        moshi (is_commutative(d.op) && !d.use_imm && ns1 > (mod_i(nrhs, 4))) {
+            kaku tmp = ns1;
+            ns1 = mod_i(nrhs, 4);
+            nrhs = tmp;
+        }
+        array.push(out_insns, pack_insn(d.op, ndst, ns1, d.use_imm, nrhs));
+        ri = ri + 1;
+    }
+
+    kaesu CanonResult {
+        insns: out_insns,
+        dead_removed: dead,
+        hash: fnv1a64_insns(out_insns)
+    };
+}

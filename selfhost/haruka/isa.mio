@@ -1,0 +1,431 @@
+yobu "kiso/array";
+yobu "kiso/convert";
+yobu "kiso/string";
+
+// 虚拟 ISA 配置（与 tools/haruka/Shaders/SuperoptKernel.metal 严格一致）
+koukai waza MAX_SEQ_LEN() -> int64 { kaesu 8; }
+koukai waza NUM_CONSTS() -> int64 { kaesu 8; }
+
+koukai waza OP_NOP() -> int64 { kaesu 0; }
+koukai waza OP_MOV() -> int64 { kaesu 1; }
+koukai waza OP_ADD() -> int64 { kaesu 2; }
+koukai waza OP_SUB() -> int64 { kaesu 3; }
+koukai waza OP_MUL() -> int64 { kaesu 4; }
+koukai waza OP_SHL() -> int64 { kaesu 5; }
+koukai waza OP_SHR() -> int64 { kaesu 6; }
+koukai waza OP_SAR() -> int64 { kaesu 7; }
+koukai waza OP_AND() -> int64 { kaesu 8; }
+koukai waza OP_OR() -> int64 { kaesu 9; }
+koukai waza OP_XOR() -> int64 { kaesu 10; }
+koukai waza OP_NEG() -> int64 { kaesu 11; }
+koukai waza OP_NOT() -> int64 { kaesu 12; }
+koukai waza OP_CMP_LT() -> int64 { kaesu 13; }
+koukai waza OP_CNEG() -> int64 { kaesu 14; }
+koukai waza OP_CSEL() -> int64 { kaesu 15; }
+
+waza BASE32() -> int64 { kaesu 4294967296; }
+waza MASK32() -> int64 { kaesu 4294967295; }
+waza SIGN32() -> int64 { kaesu 2147483648; }
+waza mod_i(a: int64, b: int64) -> int64 { kaesu a - (a / b) * b; }
+
+// 无符号 64-bit 位向量（拆分高低 32 位非负 int64，避免 Mio 无 uint64/位运算符的溢出限制）
+koukai kata Word64 {
+    hi: int64;
+    lo: int64;
+}
+
+koukai waza w64(hi: int64, lo: int64) -> Word64 {
+    kaesu Word64 { hi: mod_i(hi, BASE32()), lo: mod_i(lo, BASE32()) };
+}
+
+koukai waza w64_from_i64(x: int64) -> Word64 {
+    moshi (x >= 0) {
+        kaesu Word64 { hi: x / BASE32(), lo: mod_i(x, BASE32()) };
+    }
+    // 即使 x == INT64_MIN，(-1) - x == INT64_MAX 也不会溢出
+    kaku inv = (-1) - x;
+    kaesu Word64 {
+        hi: MASK32() - (inv / BASE32()),
+        lo: MASK32() - (mod_i(inv, BASE32()))
+    };
+}
+
+koukai waza w64_eq(a: Word64, b: Word64) -> bool {
+    kaesu a.hi == b.hi && a.lo == b.lo;
+}
+
+koukai waza w64_is_neg(a: Word64) -> bool {
+    kaesu a.hi >= SIGN32();
+}
+
+koukai waza w64_slt(a: Word64, b: Word64) -> bool {
+    kaku an = w64_is_neg(a);
+    kaku bn = w64_is_neg(b);
+    moshi (an && !bn) { kaesu hai; }
+    moshi (!an && bn) { kaesu iie; }
+    moshi (a.hi != b.hi) { kaesu a.hi < b.hi; }
+    kaesu a.lo < b.lo;
+}
+
+koukai waza w64_add(a: Word64, b: Word64) -> Word64 {
+    kaku lo_sum = a.lo + b.lo;
+    kaku carry = lo_sum / BASE32();
+    kaku lo = mod_i(lo_sum, BASE32());
+    kaku hi = mod_i(a.hi + b.hi + carry, BASE32());
+    kaesu Word64 { hi: hi, lo: lo };
+}
+
+koukai waza w64_not(a: Word64) -> Word64 {
+    kaesu Word64 { hi: MASK32() - a.hi, lo: MASK32() - a.lo };
+}
+
+koukai waza w64_neg(a: Word64) -> Word64 {
+    kaesu w64_add(w64_not(a), Word64 { hi: 0, lo: 1 });
+}
+
+koukai waza w64_sub(a: Word64, b: Word64) -> Word64 {
+    kaesu w64_add(a, w64_neg(b));
+}
+
+// 16-bit 分片乘法（精确模 2^64，所有中间结果远小于 int64 上限）
+koukai waza w64_mul(a: Word64, b: Word64) -> Word64 {
+    kaku B16 = 65536;
+    kaku a0 = mod_i(a.lo, B16);
+    kaku a1 = a.lo / B16;
+    kaku a2 = mod_i(a.hi, B16);
+    kaku a3 = a.hi / B16;
+
+    kaku b0 = mod_i(b.lo, B16);
+    kaku b1 = b.lo / B16;
+    kaku b2 = mod_i(b.hi, B16);
+    kaku b3 = b.hi / B16;
+
+    kaku c0 = a0 * b0;
+    kaku c1 = (c0 / B16) + a0 * b1 + a1 * b0;
+    kaku d0 = mod_i(c0, B16);
+    kaku d1 = mod_i(c1, B16);
+
+    kaku c2 = (c1 / B16) + a0 * b2 + a1 * b1 + a2 * b0;
+    kaku d2 = mod_i(c2, B16);
+
+    kaku c3 = (c2 / B16) + a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0;
+    kaku d3 = mod_i(c3, B16);
+
+    kaesu Word64 { hi: d3 * B16 + d2, lo: d1 * B16 + d0 };
+}
+
+waza bit_op32(a: int64, b: int64, mode: int64) -> int64 {
+    // mode: 0 = AND, 1 = OR, 2 = XOR
+    kaku x = a;
+    kaku y = b;
+    kaku p = 1;
+    kaku out = 0;
+    kaku bit = 0;
+    aida (bit < 32) {
+        kaku bx = mod_i(x, 2);
+        kaku by = mod_i(y, 2);
+        kaku take = iie;
+        moshi (mode == 0) { take = bx == 1 && by == 1; }
+        moshi (mode == 1) { take = bx == 1 || by == 1; }
+        moshi (mode == 2) { take = bx != by; }
+        moshi (take) { out = out + p; }
+        x = x / 2;
+        y = y / 2;
+        p = p * 2;
+        bit = bit + 1;
+    }
+    kaesu out;
+}
+
+koukai waza w64_and(a: Word64, b: Word64) -> Word64 {
+    kaesu Word64 { hi: bit_op32(a.hi, b.hi, 0), lo: bit_op32(a.lo, b.lo, 0) };
+}
+
+koukai waza w64_or(a: Word64, b: Word64) -> Word64 {
+    kaesu Word64 { hi: bit_op32(a.hi, b.hi, 1), lo: bit_op32(a.lo, b.lo, 1) };
+}
+
+koukai waza w64_xor(a: Word64, b: Word64) -> Word64 {
+    kaesu Word64 { hi: bit_op32(a.hi, b.hi, 2), lo: bit_op32(a.lo, b.lo, 2) };
+}
+
+waza pow2_small(k: int64) -> int64 {
+    kaku p = 1;
+    kaku i = 0;
+    aida (i < k) {
+        p = p * 2;
+        i = i + 1;
+    }
+    kaesu p;
+}
+
+koukai waza w64_shl(a: Word64, shift: int64) -> Word64 {
+    kaku sh = mod_i(shift, 64);
+    moshi (sh == 0) { kaesu a; }
+    moshi (sh < 32) {
+        kaku p = pow2_small(sh);
+        kaku q = pow2_small(32 - sh);
+        kaku hi = (mod_i(a.hi * p, BASE32())) + (a.lo / q);
+        kaku lo = mod_i(a.lo * p, BASE32());
+        kaesu Word64 { hi: mod_i(hi, BASE32()), lo: lo };
+    }
+    kaku p2 = pow2_small(sh - 32);
+    kaesu Word64 { hi: mod_i(a.lo * p2, BASE32()), lo: 0 };
+}
+
+koukai waza w64_shr(a: Word64, shift: int64) -> Word64 {
+    kaku sh = mod_i(shift, 64);
+    moshi (sh == 0) { kaesu a; }
+    moshi (sh < 32) {
+        kaku p = pow2_small(sh);
+        kaku q = pow2_small(32 - sh);
+        kaku hi = a.hi / p;
+        kaku lo = (a.lo / p) + ((mod_i(a.hi, p)) * q);
+        kaesu Word64 { hi: hi, lo: mod_i(lo, BASE32()) };
+    }
+    kaku p2 = pow2_small(sh - 32);
+    kaesu Word64 { hi: 0, lo: a.hi / p2 };
+}
+
+koukai waza w64_sar(a: Word64, shift: int64) -> Word64 {
+    kaku sh = mod_i(shift, 64);
+    moshi (sh == 0) { kaesu a; }
+    kaku neg = w64_is_neg(a);
+    kaku logical = w64_shr(a, sh);
+    moshi (!neg) { kaesu logical; }
+    // 负数高位补 1：mask = ~(0xFFFF... >> sh)
+    kaku fill = w64_not(w64_shr(Word64 { hi: MASK32(), lo: MASK32() }, sh));
+    kaesu w64_or(logical, fill);
+}
+
+waza hex_nibble(n: int64) -> string {
+    kaku idx = mod_i(n, 16);
+    moshi (idx == 0) { kaesu "0"; }
+    moshi (idx == 1) { kaesu "1"; }
+    moshi (idx == 2) { kaesu "2"; }
+    moshi (idx == 3) { kaesu "3"; }
+    moshi (idx == 4) { kaesu "4"; }
+    moshi (idx == 5) { kaesu "5"; }
+    moshi (idx == 6) { kaesu "6"; }
+    moshi (idx == 7) { kaesu "7"; }
+    moshi (idx == 8) { kaesu "8"; }
+    moshi (idx == 9) { kaesu "9"; }
+    moshi (idx == 10) { kaesu "a"; }
+    moshi (idx == 11) { kaesu "b"; }
+    moshi (idx == 12) { kaesu "c"; }
+    moshi (idx == 13) { kaesu "d"; }
+    moshi (idx == 14) { kaesu "e"; }
+    kaesu "f";
+}
+
+koukai waza w64_hex(v: Word64) -> string {
+    kaku out = string.new_builder();
+    kaku i = 7;
+    aida (i >= 0) {
+        string.write_string(out, hex_nibble(mod_i(v.hi / pow2_small(i * 4), 16)));
+        i = i - 1;
+    }
+    kaku j = 7;
+    aida (j >= 0) {
+        string.write_string(out, hex_nibble(mod_i(v.lo / pow2_small(j * 4), 16)));
+        j = j - 1;
+    }
+    kaesu string.builder_string(out);
+}
+
+// 精确输出无符号 64-bit 十进制字符串（用于 SMT-LIB2 (_ bvN 64)）
+koukai waza w64_dec(v: Word64) -> string {
+    moshi (v.hi == 0 && v.lo == 0) { kaesu "0"; }
+    kaku digits: []int64 = [];
+    kaku hi = v.hi;
+    kaku lo = v.lo;
+    aida (hi > 0 || lo > 0) {
+        kaku qhi = hi / 10;
+        kaku rhi = mod_i(hi, 10);
+        kaku num = rhi * BASE32() + lo;
+        kaku qlo = num / 10;
+        kaku rem = mod_i(num, 10);
+        array.push(digits, rem);
+        hi = qhi;
+        lo = qlo;
+    }
+    kaku out = string.new_builder();
+    kaku i = len(digits) - 1;
+    aida (i >= 0) {
+        string.write_string(out, convert.format_int(digits[i]));
+        i = i - 1;
+    }
+    kaesu string.builder_string(out);
+}
+
+// 与 MSL 共享的 64-bit 常量表：0, 1, -1, 63, 2, 31, 62, 10
+koukai waza const_value(idx: int64) -> int64 {
+    kaku i = mod_i(idx, 8);
+    moshi (i == 0) { kaesu 0; }
+    moshi (i == 1) { kaesu 1; }
+    moshi (i == 2) { kaesu -1; }
+    moshi (i == 3) { kaesu 63; }
+    moshi (i == 4) { kaesu 2; }
+    moshi (i == 5) { kaesu 31; }
+    moshi (i == 6) { kaesu 62; }
+    kaesu 10;
+}
+
+koukai kata DecodedInsn {
+    op: int64;
+    dst: int64;
+    src1: int64;
+    use_imm: bool;
+    rhs: int64;
+}
+
+koukai kata TestVector {
+    in0: Word64;
+    in1: Word64;
+    expected: Word64;
+}
+
+koukai kata Candidate {
+    insns: []int64;
+    seed_id: int64;
+}
+
+koukai waza op_writes_gpr(op: int64) -> bool {
+    kaesu op != OP_NOP() && op != OP_CMP_LT();
+}
+
+koukai waza op_reads_flag(op: int64) -> bool {
+    kaesu op == OP_CNEG() || op == OP_CSEL();
+}
+
+koukai waza op_uses_rhs(op: int64) -> bool {
+    kaesu op != OP_NOP() && op != OP_MOV() && op != OP_NEG() && op != OP_NOT() && op != OP_CNEG();
+}
+
+koukai waza op_mnemonic(op: int64) -> string {
+    moshi (op == OP_NOP()) { kaesu "nop"; }
+    moshi (op == OP_MOV()) { kaesu "mov"; }
+    moshi (op == OP_ADD()) { kaesu "add"; }
+    moshi (op == OP_SUB()) { kaesu "sub"; }
+    moshi (op == OP_MUL()) { kaesu "mul"; }
+    moshi (op == OP_SHL()) { kaesu "shl"; }
+    moshi (op == OP_SHR()) { kaesu "shr"; }
+    moshi (op == OP_SAR()) { kaesu "sar"; }
+    moshi (op == OP_AND()) { kaesu "and"; }
+    moshi (op == OP_OR()) { kaesu "or"; }
+    moshi (op == OP_XOR()) { kaesu "xor"; }
+    moshi (op == OP_NEG()) { kaesu "neg"; }
+    moshi (op == OP_NOT()) { kaesu "not"; }
+    moshi (op == OP_CMP_LT()) { kaesu "cmp"; }
+    moshi (op == OP_CNEG()) { kaesu "cneg"; }
+    moshi (op == OP_CSEL()) { kaesu "csel"; }
+    kaesu "nop";
+}
+
+// 打包单条 32-bit 指令（纯算术编码，与 MSL 完全一致）
+koukai waza pack_insn(op: int64, dst: int64, src1: int64, use_imm: bool, rhs: int64) -> int64 {
+    kaku imm_bit = 0;
+    moshi (use_imm) { imm_bit = 1; }
+    kaesu (mod_i(op, 16))
+        + (mod_i(dst, 4)) * 16
+        + (mod_i(src1, 4)) * 64
+        + imm_bit * 256
+        + (mod_i(rhs, 16)) * 512;
+}
+
+koukai waza decode_insn(raw: int64) -> DecodedInsn {
+    kaesu DecodedInsn {
+        op: mod_i(raw, 16),
+        dst: mod_i(raw / 16, 4),
+        src1: mod_i(raw / 64, 4),
+        use_imm: (mod_i(raw / 256, 2)) != 0,
+        rhs: mod_i(raw / 512, 16)
+    };
+}
+
+koukai waza disasm_insn(d: DecodedInsn) -> string {
+    moshi (d.op == OP_NOP()) { kaesu "nop"; }
+    kaku dst_s = string.concat("r", convert.format_int(d.dst));
+    kaku src_s = string.concat("r", convert.format_int(d.src1));
+    kaku rhs_s = "";
+    moshi (d.use_imm) {
+        rhs_s = string.concat("#", convert.format_int(const_value(d.rhs)));
+    } sore {
+        rhs_s = string.concat("r", convert.format_int(mod_i(d.rhs, 4)));
+    }
+    moshi (d.op == OP_MOV() || d.op == OP_NEG() || d.op == OP_NOT()) {
+        kaesu string.concat(string.concat(string.concat(op_mnemonic(d.op), " "), dst_s), string.concat(", ", src_s));
+    }
+    moshi (d.op == OP_CMP_LT()) {
+        kaesu string.concat(string.concat("cmp ", src_s), string.concat(", ", rhs_s));
+    }
+    moshi (d.op == OP_CNEG()) {
+        kaesu string.concat(string.concat(string.concat("cneg ", dst_s), string.concat(", ", src_s)), ", lt");
+    }
+    moshi (d.op == OP_CSEL()) {
+        kaesu string.concat(string.concat(string.concat(string.concat("csel ", dst_s), string.concat(", ", src_s)), string.concat(", ", rhs_s)), ", lt");
+    }
+    kaesu string.concat(
+        string.concat(string.concat(op_mnemonic(d.op), " "), dst_s),
+        string.concat(string.concat(", ", src_s), string.concat(", ", rhs_s))
+    );
+}
+
+koukai waza disasm_seq(insns: []int64) -> string {
+    kaku out = string.new_builder();
+    kaku i = 0;
+    aida (i < len(insns)) {
+        moshi (i > 0) { string.write_string(out, "; "); }
+        string.write_string(out, disasm_insn(decode_insn(insns[i])));
+        i = i + 1;
+    }
+    kaesu string.builder_string(out);
+}
+
+// CPU 端精确解释执行候选序列（64-bit 二补码回绕语义 + 隐式 ltFlag）
+koukai waza exec_seq(insns: []int64, in0: Word64, in1: Word64) -> Word64 {
+    kaku zero = Word64 { hi: 0, lo: 0 };
+    kaku r = [in0, in1, zero, zero];
+    kaku lt_flag = iie;
+    kaku i = 0;
+    aida (i < len(insns)) {
+        kaku d = decode_insn(insns[i]);
+        kaku a = r[mod_i(d.src1, 4)];
+        kaku b = zero;
+        moshi (d.use_imm) {
+            b = w64_from_i64(const_value(d.rhs));
+        } sore {
+            b = r[mod_i(d.rhs, 4)];
+        }
+        kaku sh = mod_i(b.lo, 64);
+        moshi (d.op == OP_MOV()) { r[d.dst] = a; }
+        moshi (d.op == OP_ADD()) { r[d.dst] = w64_add(a, b); }
+        moshi (d.op == OP_SUB()) { r[d.dst] = w64_sub(a, b); }
+        moshi (d.op == OP_MUL()) { r[d.dst] = w64_mul(a, b); }
+        moshi (d.op == OP_SHL()) { r[d.dst] = w64_shl(a, sh); }
+        moshi (d.op == OP_SHR()) { r[d.dst] = w64_shr(a, sh); }
+        moshi (d.op == OP_SAR()) { r[d.dst] = w64_sar(a, sh); }
+        moshi (d.op == OP_AND()) { r[d.dst] = w64_and(a, b); }
+        moshi (d.op == OP_OR()) { r[d.dst] = w64_or(a, b); }
+        moshi (d.op == OP_XOR()) { r[d.dst] = w64_xor(a, b); }
+        moshi (d.op == OP_NEG()) { r[d.dst] = w64_neg(a); }
+        moshi (d.op == OP_NOT()) { r[d.dst] = w64_not(a); }
+        moshi (d.op == OP_CMP_LT()) { lt_flag = w64_slt(a, b); }
+        moshi (d.op == OP_CNEG()) {
+            moshi (lt_flag) { r[d.dst] = w64_neg(a); }
+            sore { r[d.dst] = a; }
+        }
+        moshi (d.op == OP_CSEL()) {
+            moshi (lt_flag) { r[d.dst] = a; }
+            sore { r[d.dst] = b; }
+        }
+        i = i + 1;
+    }
+    kaesu r[0];
+}
+
+// abs_i64 参考语义（INT64_MIN 按二补码回绕）
+koukai waza abs_i64_spec(x: Word64) -> Word64 {
+    kaku mask = w64_sar(x, 63);
+    kaesu w64_sub(w64_xor(x, mask), mask);
+}
