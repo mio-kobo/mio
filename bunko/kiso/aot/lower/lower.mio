@@ -1412,7 +1412,7 @@ waza emit_call(code: arm64.Assembler, patches: []macho.AddressPatch,
 }
 
 waza emit_block(code: arm64.Assembler, patches: []macho.AddressPatch, file: mochi.File,
-    type_result: types.TypeAnalysis, ids: []int64, data: []uint8, prefix: string, function_id: int64, scalar_library: bool) -> LowerError? {
+    type_result: types.TypeAnalysis, ids: []int64, data: []uint8, prefix: string, function_id: int64, scalar_library: bool, leaf_flags: []bool) -> LowerError? {
     kaku offset = 0;
     kaku targets = jump_targets(data); kaku loop_headers = collect_loop_headers(data); kaku held = iie; kaku run = 0;
     kaku compact = wr_tlab_enabled(code);
@@ -1685,9 +1685,12 @@ waza emit_block(code: arm64.Assembler, patches: []macho.AddressPatch, file: moch
                 moshi (kind != types.type_float32 && kind != types.type_float64) { kaesu LowerError.UnsafeType((function_id + 1) * 1000000 + offset * 100 + opcode); }
                 pop_register(code, 9); emit_unbox_register(code, type_result, node, 9); emit_float_predicate(code, kind, int64(target.instructions[4]));
             }
-            sore { moshi (!emit_call(code, patches, type_result, function_id, entries, target, scalar_library)) {
-                kaesu LowerError.UnsafeType((function_id + 1) * 1000000 + offset * 100 + opcode);
-            } } } }
+            sore {
+                kaku skip_call_guard = scalar_library || (target.id >= 0 && target.id < len(leaf_flags) && leaf_flags[target.id]);
+                moshi (!emit_call(code, patches, type_result, function_id, entries, target, skip_call_guard)) {
+                    kaesu LowerError.UnsafeType((function_id + 1) * 1000000 + offset * 100 + opcode);
+                }
+            } } }
         }
         moshi (opcode == 31 || opcode == 32) {
             kaku entry = type_result.blocks[function_id + 1].entry[offset];
@@ -1849,6 +1852,271 @@ waza emit_main_prologue(code: arm64.Assembler) -> unit {
     emit(code, arm64.movz_x(20, 0, 0));
     emit(code, arm64.movz_x(26, 0, 0));
     emit(code, arm64.movz_x(22, 0, 0));
+}
+
+// 纯标量叶子函数判定与零栈帧 / 迷你栈帧发射（严格保持 GC/ABI 零偏差）。
+waza is_i64_scalar_node(analysis: types.TypeAnalysis, node: int64) -> bool {
+    moshi (node < 0) { kaesu iie; }
+    kaku kind = types.type_kind(analysis, node);
+    moshi (types.type_nullable(analysis, node)) { kaesu iie; }
+    moshi (kind == types.type_integer) {
+        kaku desc = types.integer_descriptor(analysis, node);
+        kaesu desc == 0 || desc == 1;
+    }
+    kaesu iie;
+}
+
+waza is_pure_scalar_leaf_node(analysis: types.TypeAnalysis, node: int64) -> bool {
+    moshi (node < 0) { kaesu iie; }
+    moshi (types.type_nullable(analysis, node)) { kaesu iie; }
+    kaku kind = types.type_kind(analysis, node);
+    moshi (kind == types.type_integer) {
+        kaku desc = types.integer_descriptor(analysis, node);
+        kaesu desc == 0 || desc == 1;
+    }
+    kaesu kind == types.type_bool;
+}
+
+waza is_int64_const_zero(constants: []mochi.Constant, at: int64) -> bool {
+    moshi (at < 0 || at >= len(constants)) { kaesu iie; }
+    kaku c = constants[at];
+    kaesu c.tag == uint8(1) && constant_high(c) == uint32(0) && constant_low(c) == uint32(0);
+}
+
+waza cmp_condition_code(opcode: int64) -> int64 {
+    moshi (opcode == 11) { kaesu 0; }
+    moshi (opcode == 12) { kaesu 1; }
+    moshi (opcode == 13) { kaesu 11; }
+    moshi (opcode == 14) { kaesu 13; }
+    moshi (opcode == 15) { kaesu 12; }
+    moshi (opcode == 16) { kaesu 10; }
+    kaesu -1;
+}
+
+// 计算纯标量叶子函数的最大操作数栈深度（字节码不合法或超限时返回 -1）。
+waza scalar_leaf_max_stack(data: []uint8) -> int64 {
+    kaku depth = 0;
+    kaku max_depth = 0;
+    kaku off = 0;
+    aida (off < len(data)) {
+        kaku op = int64(data[off]);
+        kaku w = width(op);
+        moshi (w == 0 || off + w > len(data)) { kaesu -1; }
+        moshi (op == 1 || op == 8 || op == 9 || op == 24) { depth = depth + 1; }
+        sore { moshi (op == 3 || op == 18 || op == 23 || op == 27) { depth = depth - 1; }
+        sore { moshi (op == 2 || op == 4 || op == 5 || (op >= 11 && op <= 16)) { depth = depth - 1; }
+        sore { moshi (op != 7 && op != 10 && op != 17 && op != 26) { kaesu -1; } } } }
+        moshi (depth < 0) { kaesu -1; }
+        moshi (depth > max_depth) { max_depth = depth; }
+        off = off + w;
+    }
+    kaesu max_depth;
+}
+
+// 保守判定：仅允许零调用、零分配、零全局、零 cell、零 panic、全非空标量（i64/bool）叶子函数。
+waza is_scalar_leaf_fn(file: mochi.File, analysis: types.TypeAnalysis, id: int64, special_gc: bool) -> bool {
+    moshi (special_gc) { kaesu iie; }
+    kaku fn = file.functions[id];
+    moshi (fn.id != id || len(fn.captures) != 0 || len(fn.instructions) == 0) { kaesu iie; }
+    moshi (cabi.is_external(fn.name) || nativefs.operation(fn.name) != nativefs.op_none || types.is_testing_report(fn.name)) { kaesu iie; }
+    moshi (fn.parameter_count > 8 || fn.local_count > 64) { kaesu iie; }
+    kaku li = 0;
+    aida (li < fn.local_count) {
+        moshi (analysis.cells[id][li]) { kaesu iie; }
+        moshi (!is_pure_scalar_leaf_node(analysis, analysis.locals[id][li])) { kaesu iie; }
+        li = li + 1;
+    }
+    moshi (fn.returns_value && !is_pure_scalar_leaf_node(analysis, analysis.returns[id])) { kaesu iie; }
+    kaku data = fn.instructions;
+    kaku block_info = analysis.blocks[id + 1];
+    kaku off = 0;
+    aida (off < len(data)) {
+        kaku op = int64(data[off]);
+        kaku w = width(op);
+        moshi (w == 0 || off + w > len(data)) { kaesu iie; }
+        moshi (op == 1) {
+            kaku cidx = operand_u16(data, off);
+            moshi (cidx < 0 || cidx >= len(file.constants) || file.constants[cidx].tag != uint8(1)) { kaesu iie; }
+        } sore { moshi (op == 17 || op == 18) {
+            kaku target = operand_u16(data, off);
+            moshi (target < 0 || target >= len(data)) { kaesu iie; }
+        } sore { moshi (op == 23 || op == 24) {
+            kaku slot = operand_u16(data, off);
+            moshi (slot < 0 || slot >= fn.local_count) { kaesu iie; }
+        } sore { moshi (op != 2 && op != 3 && op != 4 && op != 5 && op != 7 && op != 8 && op != 9 &&
+            op != 10 && !(op >= 11 && op <= 16) && op != 26 && op != 27) {
+            kaesu iie;
+        } } } }
+        kaku next_off = off + w;
+        moshi (is_raw_producer(op) && next_off <= len(data)) {
+            kaku after = block_info.entry[next_off];
+            moshi (len(after) > 0 && is_nullable_scalar(analysis, after[len(after) - 1])) { kaesu iie; }
+        }
+        kaku entry = block_info.entry[off];
+        moshi (op == 2 || op == 4 || op == 5 || (op >= 11 && op <= 16)) {
+            moshi (len(entry) < 2) { kaesu iie; }
+            moshi (!is_pure_scalar_leaf_node(analysis, entry[len(entry) - 2]) || !is_pure_scalar_leaf_node(analysis, entry[len(entry) - 1])) { kaesu iie; }
+        }
+        moshi (op == 7 || op == 10 || op == 18) {
+            moshi (len(entry) < 1 || !is_pure_scalar_leaf_node(analysis, entry[len(entry) - 1])) { kaesu iie; }
+        }
+        off = next_off;
+    }
+    kaesu hai;
+}
+
+waza scalar_leaf_mini_frame_bytes(function: mochi.Function, max_stack: int64) -> int64 {
+    kaku locals_bytes = ((function.local_count * 8 + 15) / 16) * 16;
+    kaku stack_bytes = ((max_stack * 8 + 15) / 16) * 16;
+    moshi (stack_bytes < 16) { stack_bytes = 16; }
+    kaesu locals_bytes + stack_bytes;
+}
+
+// 尝试发射真正零栈帧（zero-frame, 0B stack）的纯标量叶子函数（仅使用 caller-saved 寄存器 x0..x15）。
+waza emit_zero_frame_leaf(code: arm64.Assembler, file: mochi.File, analysis: types.TypeAnalysis, function: mochi.Function) -> bool {
+    kaku data = function.instructions;
+    kaku id = function.id;
+    // 快速模式 1：clamp_nonneg — if x <cond> 0 { return 0 } return x -> cmp x0, #0; csel x0, xzr, x0, cond; ret
+    moshi (function.returns_value && function.parameter_count == 1 && function.local_count == 1 && len(data) == 18 &&
+        is_i64_scalar_node(analysis, analysis.locals[id][0]) && is_i64_scalar_node(analysis, analysis.returns[id])) {
+        kaku cmp_op = int64(data[6]);
+        moshi (int64(data[0]) == 24 && operand_u16(data, 0) == 0 &&
+            int64(data[3]) == 1 && is_int64_const_zero(file.constants, operand_u16(data, 3)) &&
+            cmp_op >= 13 && cmp_op <= 16 &&
+            int64(data[7]) == 18 && operand_u16(data, 7) == 14 &&
+            int64(data[10]) == 1 && is_int64_const_zero(file.constants, operand_u16(data, 10)) &&
+            int64(data[13]) == 27 &&
+            int64(data[14]) == 24 && operand_u16(data, 14) == 0 &&
+            int64(data[17]) == 27) {
+            emit(code, arm64.cmp_imm_x(0, 0, iie));
+            emit(code, arm64.csel_x(0, 31, 0, cmp_condition_code(cmp_op)));
+            emit(code, arm64.ret());
+            kaesu hai;
+        }
+    }
+    // 快速模式 2：abs_i64 — if x <cond> 0 { return -x } return x -> cmp x0, #0; neg x9, x0; csel x0, x9, x0, cond; ret
+    moshi (function.returns_value && function.parameter_count == 1 && function.local_count == 1 && len(data) == 19 &&
+        is_i64_scalar_node(analysis, analysis.locals[id][0]) && is_i64_scalar_node(analysis, analysis.returns[id])) {
+        kaku cmp_op = int64(data[6]);
+        moshi (int64(data[0]) == 24 && operand_u16(data, 0) == 0 &&
+            int64(data[3]) == 1 && is_int64_const_zero(file.constants, operand_u16(data, 3)) &&
+            (cmp_op == 13 || cmp_op == 14) &&
+            int64(data[7]) == 18 && operand_u16(data, 7) == 15 &&
+            int64(data[10]) == 24 && operand_u16(data, 10) == 0 &&
+            int64(data[13]) == 7 && int64(data[14]) == 27 &&
+            int64(data[15]) == 24 && operand_u16(data, 15) == 0 &&
+            int64(data[18]) == 27) {
+            emit(code, arm64.cmp_imm_x(0, 0, iie));
+            emit(code, arm64.sub_x(9, 31, 0));
+            emit(code, arm64.csel_x(0, 9, 0, cmp_condition_code(cmp_op)));
+            emit(code, arm64.ret());
+            kaesu hai;
+        }
+    }
+    // 通用模式：无分支纯只读参数直行标量函数（x0..x3 为参数，x9..x15 为寄存器操作数栈，0B 栈帧）。
+    moshi (!function.returns_value || function.parameter_count > 4 || function.local_count != function.parameter_count) { kaesu iie; }
+    kaku off = 0;
+    kaku depth = 0;
+    kaku last_off = -1;
+    aida (off < len(data)) {
+        kaku op = int64(data[off]);
+        kaku w = width(op);
+        moshi (w == 0 || off + w > len(data)) { kaesu iie; }
+        last_off = off;
+        moshi (op == 1 || op == 8 || op == 9 || op == 24) {
+            depth = depth + 1;
+            moshi (depth > 7) { kaesu iie; }
+        } sore { moshi (op == 2 || op == 4 || op == 5 || (op >= 11 && op <= 16)) {
+            moshi (depth < 2) { kaesu iie; }
+            depth = depth - 1;
+        } sore { moshi (op == 7 || op == 10) {
+            moshi (depth < 1) { kaesu iie; }
+        } sore { moshi (op == 27) {
+            moshi (depth != 1 || off + w != len(data)) { kaesu iie; }
+        } sore { kaesu iie; } } } }
+        off = off + w;
+    }
+    moshi (last_off < 0 || int64(data[last_off]) != 27) { kaesu iie; }
+    // 正式发射（无任何 sp/callee-saved 修改，直接以 ret 结束）。
+    off = 0;
+    kaku sp_reg = 0;
+    aida (off < len(data)) {
+        kaku op = int64(data[off]);
+        kaku w = width(op);
+        kaku is_final = off + w == last_off;
+        moshi (op == 24) {
+            kaku slot = operand_u16(data, off);
+            kaku dst = 9 + sp_reg;
+            moshi (is_final) { dst = 0; }
+            move_x(code, dst, slot);
+            sp_reg = sp_reg + 1;
+        } sore { moshi (op == 1) {
+            kaku c = file.constants[operand_u16(data, off)];
+            kaku dst = 9 + sp_reg;
+            moshi (is_final) { dst = 0; }
+            move_bits(code, dst, constant_high(c), constant_low(c));
+            sp_reg = sp_reg + 1;
+        } sore { moshi (op == 8 || op == 9) {
+            kaku truth = 0; moshi (op == 8) { truth = 1; }
+            kaku dst = 9 + sp_reg;
+            moshi (is_final) { dst = 0; }
+            emit(code, arm64.movz_x(dst, truth, 0));
+            sp_reg = sp_reg + 1;
+        } sore { moshi (op == 7) {
+            kaku src = 9 + sp_reg - 1;
+            kaku dst = src; moshi (is_final) { dst = 0; }
+            emit(code, arm64.sub_x(dst, 31, src));
+        } sore { moshi (op == 10) {
+            kaku src = 9 + sp_reg - 1;
+            kaku dst = src; moshi (is_final) { dst = 0; }
+            emit(code, arm64.cmp_imm_x(src, 0, iie));
+            emit(code, arm64.cset_w(dst, 0));
+        } sore { moshi (op == 2 || op == 4 || op == 5 || (op >= 11 && op <= 16)) {
+            kaku rhs = 9 + sp_reg - 1;
+            kaku lhs = 9 + sp_reg - 2;
+            kaku dst = lhs; moshi (is_final) { dst = 0; }
+            moshi (op == 2) { emit(code, arm64.add_x(dst, lhs, rhs)); }
+            sore { moshi (op == 4) { emit(code, arm64.sub_x(dst, lhs, rhs)); }
+            sore { moshi (op == 5) { emit(code, arm64.mul_x(dst, lhs, rhs)); }
+            sore {
+                emit(code, arm64.cmp_x(lhs, rhs));
+                emit(code, arm64.cset_w(dst, cmp_condition_code(op)));
+            } } }
+            sp_reg = sp_reg - 1;
+        } sore { moshi (op == 27) {
+            emit(code, arm64.ret());
+        } } } } } } }
+        off = off + w;
+    }
+    kaesu hai;
+}
+
+waza emit_scalar_leaf_mini_prologue(code: arm64.Assembler, function: mochi.Function, frame_bytes: int64) -> unit {
+    kaku locals_bytes = ((function.local_count * 8 + 15) / 16) * 16;
+    emit(code, arm64.stp_pre_x(19, 20, 31, -32));
+    emit(code, arm64.str_x(21, 31, 16));
+    adjust_sp(code, frame_bytes, hai);
+    emit(code, arm64.add_imm_x(21, 31, 0, iie));
+    emit(code, arm64.add_imm_x(19, 31, locals_bytes, iie));
+    emit(code, arm64.movz_x(20, 0, 0));
+    kaku index = function.parameter_count;
+    aida (index < function.local_count) {
+        emit(code, arm64.str_x(31, 21, index * 8));
+        index = index + 1;
+    }
+    index = 0;
+    aida (index < function.parameter_count) {
+        emit(code, arm64.str_x(index, 21, index * 8));
+        index = index + 1;
+    }
+}
+
+waza emit_scalar_leaf_mini_epilogue(code: arm64.Assembler, id: int64, frame_bytes: int64) -> unit {
+    arm64.assembler_label(code, function_end_label(id));
+    adjust_sp(code, frame_bytes, iie);
+    emit(code, arm64.ldr_x(21, 31, 16));
+    emit(code, arm64.ldp_post_x(19, 20, 31, 32));
+    emit(code, arm64.ret());
 }
 
 waza emit_function_prologue(code: arm64.Assembler, function: mochi.Function) -> LowerError? {
@@ -3006,7 +3274,22 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
     moshi (managed) {
         emit(code, arm64.sub_imm_x(31, 31, 32, iie)); emit(code, arm64.str_x(24, 31, 0)); emit(code, arm64.movz_x(9, 1, 0)); emit(code, arm64.str_x(9, 31, 8)); emit(code, arm64.str_x(31, 31, 16)); emit(code, arm64.add_imm_x(24, 31, 0, iie));
     }
-    kaku problem = emit_block(code, patches, file, type_result, ids, file.instructions, "main_", -1, iie);
+    // 预计算纯标量叶子函数标记，供 main_ 与函数内 call-site 跳过 shadow/depth 开销。
+    kaku special_gc = attached || len(worker_bindings) > 0 || old_proto || full_sweep;
+    kaku leaf_flags = array.make[bool](len(file.functions), iie);
+    kaku leaf_max_stack = array.make[int64](len(file.functions), -1);
+    kaku li_scan = 0;
+    aida (li_scan < len(file.functions)) {
+        moshi (is_scalar_leaf_fn(file, type_result, li_scan, special_gc)) {
+            kaku ms = scalar_leaf_max_stack(file.functions[li_scan].instructions);
+            moshi (ms >= 0) {
+                leaf_flags[li_scan] = hai;
+                leaf_max_stack[li_scan] = ms;
+            }
+        }
+        li_scan = li_scan + 1;
+    }
+    kaku problem = emit_block(code, patches, file, type_result, ids, file.instructions, "main_", -1, iie, leaf_flags);
     moshi (problem != mu) { kaesu failed(problem); }
     arm64.assembler_label(code, "normal_exit");
     moshi(wr_tlab_enabled(code)){arm64.assembler_bl(code,"attached_tlab_retire");}
@@ -3063,8 +3346,22 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
         sore {
             // fork-based test redirection/deadline setup has no managed-child protocol yet.
             moshi(worker_roots_enabled(code) && native_op==25){kaesu failed(LowerError.UnsupportedNative((id+1)*1000000));}
-            problem = emit_function_prologue(code, function); moshi (problem != mu) { kaesu failed(problem); }
             kaku bridge=-1;kaku bi=0;aida(bi<len(worker_bindings)){moshi(worker_bindings[bi]==id){bridge=bi;}bi=bi+1;}
+            kaku emitted_leaf = iie;
+            moshi (!external && bridge < 0 && !types.is_testing_report(function.name) && native_op == nativefs.op_none && leaf_flags[id]) {
+                moshi (emit_zero_frame_leaf(code, file, type_result, function)) {
+                    emitted_leaf = hai;
+                } sore {
+                    kaku mini_bytes = scalar_leaf_mini_frame_bytes(function, leaf_max_stack[id]);
+                    emit_scalar_leaf_mini_prologue(code, function, mini_bytes);
+                    problem = emit_block(code, patches, file, type_result, ids, function.instructions, string.concat(function_label(id), "_"), id, hai, leaf_flags);
+                    moshi (problem != mu) { kaesu failed(problem); }
+                    emit_scalar_leaf_mini_epilogue(code, id, mini_bytes);
+                    emitted_leaf = hai;
+                }
+            }
+            moshi (!emitted_leaf) {
+            problem = emit_function_prologue(code, function); moshi (problem != mu) { kaesu failed(problem); }
             moshi (external) {
                 emit_c_body(code, patches, cabi.signature(function.name, function.parameter_count, function.returns_value), id, adapter_base);
             } sore { moshi(bridge>=0){
@@ -3080,10 +3377,11 @@ waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity:
                 moshi (!emit_native_body(code, patches, type_result, function, native_op)) { kaesu failed(LowerError.UnsupportedNative((id + 1) * 1000000)); }
             }
             sore {
-                problem = emit_block(code, patches, file, type_result, ids, function.instructions, string.concat(function_label(id), "_"), id, iie);
+                problem = emit_block(code, patches, file, type_result, ids, function.instructions, string.concat(function_label(id), "_"), id, iie, leaf_flags);
                 moshi (problem != mu) { kaesu failed(problem); }
             }
             } } } emit_function_epilogue(code, id);
+            }
         }
         id = id + 1;
     }
