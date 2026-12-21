@@ -1,0 +1,86 @@
+// Layer 0 GPU 原生接口（零开销 1:1 C ABI 绑定，契约见 native/include/mio_gpu.h）
+// 按需链接：仅在显式 --link 对应原生后端（如 libmio_gpu_metal.a）时解析符号。
+
+// 后端类型
+koukai teisu GPU_BACKEND_NONE  = 0;
+koukai teisu GPU_BACKEND_METAL = 1;
+koukai teisu GPU_BACKEND_CUDA  = 2;
+
+// 内存模式
+koukai teisu GPU_MEM_DEVICE = 0;
+koukai teisu GPU_MEM_PINNED = 1;
+koukai teisu GPU_MEM_SHARED = 2;
+
+// 错误码
+koukai teisu GPU_OK              = 0;
+koukai teisu GPU_ERR_NODEV       = -1;
+koukai teisu GPU_ERR_COMPILE     = -2;
+koukai teisu GPU_ERR_OOM         = -3;
+koukai teisu GPU_ERR_ARG         = -4;
+koukai teisu GPU_ERR_RUNTIME     = -5;
+koukai teisu GPU_ERR_UNSUPPORTED = -6;
+
+// 1. Device / Context
+koukai waza mio_gpu_device_count() -> int32 = c "mio_gpu_device_count";
+koukai waza mio_gpu_device_create(index: int32) -> cptr = c "mio_gpu_device_create";
+koukai waza mio_gpu_device_destroy(dev: cptr) -> unit = c "mio_gpu_device_destroy";
+koukai waza mio_gpu_device_backend(dev: cptr) -> int32 = c "mio_gpu_device_backend";
+koukai waza mio_gpu_device_is_unified(dev: cptr) -> bool = c "mio_gpu_device_is_unified";
+koukai waza mio_gpu_device_name(dev: cptr, out: []uint8, cap: int64) -> int64 = c "mio_gpu_device_name";
+
+// 2. Stream / Queue
+koukai waza mio_gpu_stream_create(dev: cptr) -> cptr = c "mio_gpu_stream_create";
+koukai waza mio_gpu_stream_destroy(stream: cptr) -> unit = c "mio_gpu_stream_destroy";
+koukai waza mio_gpu_stream_flush(stream: cptr) -> int32 = c "mio_gpu_stream_flush";
+koukai waza mio_gpu_stream_sync(stream: cptr) -> int32 = c "mio_gpu_stream_sync";
+
+// 3. Persistent Buffer & Async DMA
+koukai waza mio_gpu_buf_alloc(dev: cptr, bytes: int64, mem_mode: int32) -> cptr = c "mio_gpu_buf_alloc";
+koukai waza mio_gpu_buf_free(buf: cptr) -> unit = c "mio_gpu_buf_free";
+koukai waza mio_gpu_buf_host_ptr(buf: cptr) -> cptr = c "mio_gpu_buf_host_ptr";
+koukai waza mio_gpu_buf_size(buf: cptr) -> int64 = c "mio_gpu_buf_size";
+koukai waza mio_gpu_copy_async(stream: cptr, dst: cptr, dst_off: int64, src: cptr, src_off: int64, bytes: int64) -> int32 = c "mio_gpu_copy_async";
+koukai waza mio_gpu_copy_h2d_async(stream: cptr, dst: cptr, dst_off: int64, src: []uint8, bytes: int64) -> int32 = c "mio_gpu_copy_h2d_async";
+koukai waza mio_gpu_copy_d2h_async(stream: cptr, dst: []uint8, src: cptr, src_off: int64, bytes: int64) -> int32 = c "mio_gpu_copy_d2h_async";
+
+// 4. Module / Kernel
+koukai waza mio_gpu_module_load(dev: cptr, source: []uint8, len: int64, is_binary: bool) -> cptr = c "mio_gpu_module_load";
+koukai waza mio_gpu_module_free(mod: cptr) -> unit = c "mio_gpu_module_free";
+koukai waza mio_gpu_kernel_get(mod: cptr, entry: []uint8, entry_len: int64) -> cptr = c "mio_gpu_kernel_get";
+koukai waza mio_gpu_kernel_free(kernel: cptr) -> unit = c "mio_gpu_kernel_free";
+koukai waza mio_gpu_kernel_max_threads(kernel: cptr) -> int32 = c "mio_gpu_kernel_max_threads";
+
+// 5. Zero-alloc Arg Table + Launch
+koukai waza mio_gpu_arg_reset(stream: cptr) -> unit = c "mio_gpu_arg_reset";
+koukai waza mio_gpu_arg_buf(stream: cptr, slot: int32, buf: cptr, offset: int64) -> int32 = c "mio_gpu_arg_buf";
+koukai waza mio_gpu_arg_bytes(stream: cptr, slot: int32, data: []uint8, len: int64) -> int32 = c "mio_gpu_arg_bytes";
+koukai waza mio_gpu_launch(
+    stream: cptr,
+    kernel: cptr,
+    gx: uint32, gy: uint32, gz: uint32,
+    bx: uint32, by: uint32, bz: uint32,
+    dynamic_smem_bytes: uint32
+) -> int32 = c "mio_gpu_launch";
+
+// 6. Event / Cross-Stream Dependency
+koukai waza mio_gpu_event_create(dev: cptr) -> cptr = c "mio_gpu_event_create";
+koukai waza mio_gpu_event_destroy(ev: cptr) -> unit = c "mio_gpu_event_destroy";
+koukai waza mio_gpu_event_record(stream: cptr, ev: cptr) -> int32 = c "mio_gpu_event_record";
+koukai waza mio_gpu_stream_wait_event(stream: cptr, ev: cptr) -> int32 = c "mio_gpu_stream_wait_event";
+koukai waza mio_gpu_event_poll(ev: cptr) -> bool = c "mio_gpu_event_poll";
+koukai waza mio_gpu_event_wait(ev: cptr) -> int32 = c "mio_gpu_event_wait";
+
+// 7. Multi-GPU / Peer Access（预留给 NVIDIA 多卡与 P2P）
+koukai waza mio_gpu_device_memory_bytes(dev: cptr) -> int64 = c "mio_gpu_device_memory_bytes";
+koukai waza mio_gpu_device_can_peer(src_dev: cptr, dst_dev: cptr) -> bool = c "mio_gpu_device_can_peer";
+koukai waza mio_gpu_device_enable_peer(src_dev: cptr, dst_dev: cptr) -> int32 = c "mio_gpu_device_enable_peer";
+koukai waza mio_gpu_copy_peer_async(
+    dst_stream: cptr,
+    dst_dev: cptr,
+    dst_buf: cptr,
+    dst_off: int64,
+    src_dev: cptr,
+    src_buf: cptr,
+    src_off: int64,
+    bytes: int64
+) -> int32 = c "mio_gpu_copy_peer_async";
