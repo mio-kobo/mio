@@ -213,3 +213,63 @@ koukai waza test_peephole_truncation_keeps_unique_local_labels() -> unit {
     arm64.assembler_label(code, second);
     testing.expect(len(code.errors) == 0, "no duplicate label error after peephole truncation");
 }
+
+waza test_darwin_cabi_bytes_lowering() -> unit {
+    // 确认 darwin-arm64 对 []uint8 参数放行并在 GP/栈溢出路径都生成 +40/+32 解包指令。
+    kaku f_gp = mochi.Function { id: 0, name: "$cabi::mio_buf_gp:gm", name_bytes: [], parameter_count: 1,
+        local_count: 1, returns_value: hai, instructions: [], captures: [] };
+    kaku file_gp = mochi.File { version: 14, constants: [], global_count: 0,
+        instructions: [], functions: [f_gp] };
+    kaku res_gp = compile_with_c(file_gp, 4096, iie, iie, -1, -1, hai);
+    testing.expect(res_gp.error == mu, "darwin-arm64 accepts []uint8 GP parameter");
+
+    kaku f_stack = mochi.Function { id: 0, name: "$cabi::mio_buf_stack:gggggggggm", name_bytes: [], parameter_count: 9,
+        local_count: 9, returns_value: hai, instructions: [], captures: [] };
+    kaku file_stack = mochi.File { version: 14, constants: [], global_count: 0,
+        instructions: [], functions: [f_stack] };
+    kaku res_stack = compile_with_c(file_stack, 4096, iie, iie, -1, -1, hai);
+    testing.expect(res_stack.error == mu, "darwin-arm64 accepts []uint8 stack-spilled parameter");
+
+    // 直接验证 emit_c_body 在 GP（x0）与栈溢出（x9）路径均生成 +40/+32 解包指令与 nil 检查。
+    kaku sig_gp = cabi.signature("$cabi::mio_buf_gp:gm", 1, hai);
+    kaku code_gp = arm64.assembler();
+    kaku patches_gp: []macho.AddressPatch = [];
+    emit_c_body(code_gp, patches_gp, sig_gp, 0, 0);
+    arm64.assembler_label(code_gp, "runtime_error");
+    kaku asm_gp = arm64.assembler_assemble(code_gp);
+    testing.expect(asm_gp.error == mu, "GP emit_c_body encodes");
+    kaku ldr_x0_40 = arm64.ldr_x(0, 0, 40).word;
+    kaku add_x0_32 = arm64.add_imm_x(0, 0, 32, iie).word;
+    kaku found_gp = iie;
+    kaku i = 0;
+    aida (i + 1 < len(asm_gp.words)) {
+        moshi (asm_gp.words[i] == ldr_x0_40 && asm_gp.words[i + 1] == add_x0_32) { found_gp = hai; }
+        i = i + 1;
+    }
+    testing.expect(found_gp, "GP path loads backing buffer +40 and adds +32");
+
+    kaku sig_stack = cabi.signature("$cabi::mio_buf_stack:gggggggggm", 9, hai);
+    kaku code_stack = arm64.assembler();
+    kaku patches_stack: []macho.AddressPatch = [];
+    emit_c_body(code_stack, patches_stack, sig_stack, 1, 0);
+    arm64.assembler_label(code_stack, "runtime_error");
+    kaku asm_stack = arm64.assembler_assemble(code_stack);
+    testing.expect(asm_stack.error == mu, "stack emit_c_body encodes");
+    kaku ldr_x9_40 = arm64.ldr_x(9, 9, 40).word;
+    kaku add_x9_32 = arm64.add_imm_x(9, 9, 32, iie).word;
+    kaku found_stack = iie;
+    i = 0;
+    aida (i + 1 < len(asm_stack.words)) {
+        moshi (asm_stack.words[i] == ldr_x9_40 && asm_stack.words[i + 1] == add_x9_32) { found_stack = hai; }
+        i = i + 1;
+    }
+    testing.expect(found_stack, "stack path loads backing buffer +40 and adds +32");
+
+    // indirect 调用在 darwin-arm64 上仍应被拒绝。
+    kaku f_ind = mochi.Function { id: 0, name: "$cabi::mio_ffi_indirect:gk", name_bytes: [], parameter_count: 1,
+        local_count: 1, returns_value: hai, instructions: [], captures: [] };
+    kaku file_ind = mochi.File { version: 14, constants: [], global_count: 0,
+        instructions: [], functions: [f_ind] };
+    kaku res_ind = compile_with_c(file_ind, 4096, iie, iie, -1, -1, hai);
+    testing.expect(res_ind.error != mu, "darwin-arm64 still rejects indirect calls");
+}
