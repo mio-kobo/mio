@@ -2,7 +2,10 @@ yobu "kiso/aot/arm64";
 yobu "kiso/aot/lower";
 yobu "kiso/aot/macho";
 yobu "kiso/array";
+yobu "kiso/convert";
 yobu "kiso/encoding/mochi";
+yobu "kiso/os";
+yobu "kiso/string";
 yobu "kiso/thread";
 
 // 每 worker 负责一组按 stride 切分的普通 Darwin ARM64 函数 chunk。
@@ -18,6 +21,10 @@ kata LowerSliceResult {
     chunks: []lower.FunctionChunk;
     rule_hits: int64;
     ok: bool;
+    decode_ms: int64;
+    prepare_ms: int64;
+    emit_ms: int64;
+    own_copy_ms: int64;
 }
 
 koukai kata LowerPoolResult {
@@ -88,22 +95,38 @@ waza make_lower_lane(tasks: thread.Channel<LowerSliceTask>, done: thread.Channel
             kaku next = thread.receive[LowerSliceTask](tasks);
             moshi (next.closed) { nukeru; }
             kaku task = next.item;
+            kaku t0 = os.monotonic_ms();
             kaku decoded = mochi.decode(task.mochi_bytes);
+            kaku t1 = os.monotonic_ms();
+            kaku decode_ms = t1 - t0;
+            kaku prepare_ms = 0;
+            kaku emit_ms = 0;
+            kaku own_copy_ms = 0;
             kaku file = decoded.value;
             kaku chunks: []lower.FunctionChunk = [];
             kaku local_hits = 0;
             kaku ok = iie;
             moshi (decoded.error == mu) {
                 moshi (file != mu) {
+                    kaku tp0 = os.monotonic_ms();
                     kaku prepared = lower.prepare_darwin_functions(file);
+                    kaku tp1 = os.monotonic_ms();
+                    prepare_ms = tp1 - tp0;
                     moshi (prepared.error == mu) {
                         kaku fn_count = len(prepared.file.functions);
                         kaku id = task.worker_id;
                         ok = hai;
                         aida (id < fn_count) {
+                            kaku te0 = os.monotonic_ms();
                             kaku chunk = lower.lower_darwin_function_chunk(prepared, id);
+                            kaku te1 = os.monotonic_ms();
+                            emit_ms = emit_ms + (te1 - te0);
                             local_hits = local_hits + chunk.rule_hits;
-                            array.push(chunks, own_chunk(chunk));
+                            kaku tc0 = os.monotonic_ms();
+                            kaku owned = own_chunk(chunk);
+                            kaku tc1 = os.monotonic_ms();
+                            own_copy_ms = own_copy_ms + (tc1 - tc0);
+                            array.push(chunks, owned);
                             id = id + task.stride;
                         }
                     }
@@ -113,7 +136,11 @@ waza make_lower_lane(tasks: thread.Channel<LowerSliceTask>, done: thread.Channel
                 worker_id: task.worker_id,
                 chunks: chunks,
                 rule_hits: local_hits,
-                ok: ok
+                ok: ok,
+                decode_ms: decode_ms,
+                prepare_ms: prepare_ms,
+                emit_ms: emit_ms,
+                own_copy_ms: own_copy_ms
             };
             moshi (!thread.send[LowerSliceResult](done, yuzuru reply).sent) { nukeru; }
         }
@@ -167,7 +194,7 @@ koukai waza lower_darwin_parallel(
     }
     kaku done = thread.channel_new_checked[LowerSliceResult](
         workers,
-        LowerSliceResult { worker_id: -1, chunks: [], rule_hits: 0, ok: iie }
+        LowerSliceResult { worker_id: -1, chunks: [], rule_hits: 0, ok: iie, decode_ms: 0, prepare_ms: 0, emit_ms: 0, own_copy_ms: 0 }
     ).channel;
     moshi (done == mu) {
         thread.destroy[LowerSliceTask](tasks);
@@ -208,7 +235,10 @@ koukai waza lower_darwin_parallel(
         sent = sent + 1;
         wi = wi + 1;
     }
+    kaku tp0 = os.monotonic_ms();
     kaku prepared = lower.prepare_darwin_functions(file);
+    kaku tp1 = os.monotonic_ms();
+    kaku main_prepare_ms = tp1 - tp0;
     kaku ordered: []lower.FunctionChunk = [];
     kaku filled = array.make[bool](fn_count, iie);
     kaku oi = 0;
@@ -218,6 +248,14 @@ koukai waza lower_darwin_parallel(
     }
     kaku all_ok = sent == active && prepared.error == mu;
     kaku total_hits = 0;
+    kaku max_decode = 0;
+    kaku max_prepare = 0;
+    kaku max_emit = 0;
+    kaku max_copy = 0;
+    kaku sum_decode = 0;
+    kaku sum_prepare = 0;
+    kaku sum_emit = 0;
+    kaku sum_copy = 0;
     kaku received = 0;
     aida (received < sent) {
         kaku reply = thread.receive[LowerSliceResult](done);
@@ -225,6 +263,14 @@ koukai waza lower_darwin_parallel(
         kaku item = reply.item;
         moshi (!item.ok) { all_ok = iie; }
         total_hits = total_hits + item.rule_hits;
+        sum_decode = sum_decode + item.decode_ms;
+        sum_prepare = sum_prepare + item.prepare_ms;
+        sum_emit = sum_emit + item.emit_ms;
+        sum_copy = sum_copy + item.own_copy_ms;
+        moshi (item.decode_ms > max_decode) { max_decode = item.decode_ms; }
+        moshi (item.prepare_ms > max_prepare) { max_prepare = item.prepare_ms; }
+        moshi (item.emit_ms > max_emit) { max_emit = item.emit_ms; }
+        moshi (item.own_copy_ms > max_copy) { max_copy = item.own_copy_ms; }
         kaku ci = 0;
         aida (ci < len(item.chunks)) {
             kaku chunk = item.chunks[ci];
@@ -260,7 +306,36 @@ koukai waza lower_darwin_parallel(
             used_workers: 1
         };
     }
+    kaku tm0 = os.monotonic_ms();
     kaku merged = lower.compile_darwin_with_chunks(file, capacity, gc_stress, prepared, ordered);
+    kaku tm1 = os.monotonic_ms();
+    kaku merge_ms = tm1 - tm0;
+    moshi (os.getenv("MIO_SHIO_PROFILE") == "1") {
+        kaku msg = string.new_builder();
+        string.write_string(msg, "[shio-profile] workers=");
+        string.write_string(msg, convert.format_int(active));
+        string.write_string(msg, " main_prep_ms=");
+        string.write_string(msg, convert.format_int(main_prepare_ms));
+        string.write_string(msg, " w_decode_max=");
+        string.write_string(msg, convert.format_int(max_decode));
+        string.write_string(msg, " w_decode_sum=");
+        string.write_string(msg, convert.format_int(sum_decode));
+        string.write_string(msg, " w_prep_max=");
+        string.write_string(msg, convert.format_int(max_prepare));
+        string.write_string(msg, " w_prep_sum=");
+        string.write_string(msg, convert.format_int(sum_prepare));
+        string.write_string(msg, " w_emit_max=");
+        string.write_string(msg, convert.format_int(max_emit));
+        string.write_string(msg, " w_emit_sum=");
+        string.write_string(msg, convert.format_int(sum_emit));
+        string.write_string(msg, " w_copy_max=");
+        string.write_string(msg, convert.format_int(max_copy));
+        string.write_string(msg, " w_copy_sum=");
+        string.write_string(msg, convert.format_int(sum_copy));
+        string.write_string(msg, " merge_ms=");
+        string.write_string(msg, convert.format_int(merge_ms));
+        chant(string.builder_string(msg));
+    }
     kaesu LowerPoolResult {
         lowered: merged,
         rule_hits: total_hits,

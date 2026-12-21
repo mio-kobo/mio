@@ -98,17 +98,66 @@ waza same_bytes(left: []uint8, right: []uint8) -> bool {
     kaesu hai;
 }
 
+// 使用开放寻址哈希表按首次出现顺序去重驻留字符串，保持与线性扫描完全相同的 ID 分配。
+waza string_bytes_hash(data: []uint8, capacity: int64) -> int64 {
+    kaku hash = 0;
+    kaku i = 0;
+    aida (i < len(data)) {
+        hash = hash * 131 + int64(data[i]);
+        hash = hash - (hash / capacity) * capacity;
+        i = i + 1;
+    }
+    kaesu hash;
+}
+
+waza string_table_insert(table: []int64, constants: []mochi.Constant, unique: []int64, uid: int64) -> unit {
+    kaku slot = string_bytes_hash(constants[unique[uid]].data, len(table));
+    aida (table[slot] != 0) {
+        slot = slot + 1;
+        moshi (slot == len(table)) { slot = 0; }
+    }
+    table[slot] = uid + 1;
+}
+
 // Intern once in first-occurrence order. IDs are shared by instruction
 // lowering, the constant image and NativeFS's empty string.
 waza string_ids(constants: []mochi.Constant) -> []int64 {
-    kaku ids = array.make[int64](len(constants), -1); kaku unique: []int64 = [];
+    kaku ids = array.make[int64](len(constants), -1);
+    kaku unique: []int64 = [];
+    kaku table = array.make[int64](64, 0);
     kaku i = 0;
     aida (i < len(constants)) {
         moshi (constants[i].tag == uint8(2)) {
-            kaku id = 0;
-            aida (id < len(unique) && !same_bytes(constants[unique[id]].data, constants[i].data)) { id = id + 1; }
-            moshi (id == len(unique)) { array.push(unique, i); }
-            ids[i] = id;
+            kaku data = constants[i].data;
+            kaku slot = string_bytes_hash(data, len(table));
+            kaku found = -1;
+            kaku probes = 0;
+            aida (probes < len(table)) {
+                kaku entry = table[slot] - 1;
+                moshi (entry < 0) { nukeru; }
+                moshi (same_bytes(constants[unique[entry]].data, data)) {
+                    found = entry;
+                    nukeru;
+                }
+                slot = slot + 1;
+                moshi (slot == len(table)) { slot = 0; }
+                probes = probes + 1;
+            }
+            moshi (found < 0) {
+                found = len(unique);
+                array.push(unique, i);
+                moshi ((len(unique) + 1) * 2 >= len(table)) {
+                    table = array.make[int64](len(table) * 2, 0);
+                    kaku u = 0;
+                    aida (u < len(unique)) {
+                        string_table_insert(table, constants, unique, u);
+                        u = u + 1;
+                    }
+                } sore {
+                    string_table_insert(table, constants, unique, found);
+                }
+            }
+            ids[i] = found;
         }
         i = i + 1;
     }
