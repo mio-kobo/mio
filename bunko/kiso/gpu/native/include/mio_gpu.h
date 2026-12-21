@@ -27,6 +27,37 @@ extern "C" {
 #define GPU_ERR_RUNTIME     -5
 #define GPU_ERR_UNSUPPORTED -6
 
+/* Trace 事件类型（顺序与 kiso/encoding/mttd gpu_* = 27..34 一一对应） */
+typedef enum {
+    MIO_GPU_TRACE_KERNEL       = 1,
+    MIO_GPU_TRACE_COPY_H2D     = 2,
+    MIO_GPU_TRACE_COPY_D2H     = 3,
+    MIO_GPU_TRACE_COPY_D2D     = 4,
+    MIO_GPU_TRACE_COPY_PEER    = 5,
+    MIO_GPU_TRACE_EVENT_RECORD = 6,
+    MIO_GPU_TRACE_EVENT_WAIT   = 7,
+    MIO_GPU_TRACE_CPU_SYNC     = 8,
+} MioGpuTraceKind;
+
+/* 单条 GPU 时间线事件 */
+typedef struct {
+    int32_t  kind;         /* MioGpuTraceKind (1..8) */
+    int32_t  backend;      /* GPU_BACKEND_* */
+    int32_t  device_id;
+    uint32_t reserved;
+    uint64_t stream_id;
+    uint64_t op_id;
+    uint64_t submit_ns;    /* CPU 单调时钟提交时间（ns） */
+    uint64_t gpu_start_ns; /* GPU 执行开始时间（ns），无 GPU span 时为 0 */
+    uint64_t gpu_end_ns;   /* GPU 执行结束时间（ns），无 GPU span 时为 0 */
+    uint64_t bytes;        /* 传输字节数（非 copy 类为 0） */
+} MioGpuTraceEvent;
+
+typedef void (*MioGpuTraceSink)(const MioGpuTraceEvent *ev, void *user);
+
+/* 注册可选 trace 回调；sink == NULL 时关闭（热路径仅一次可预测分支） */
+void mio_gpu_set_trace_sink(MioGpuTraceSink sink, void *user);
+
 /* 1. Device / Context */
 int32_t mio_gpu_device_count(void);
 void *mio_gpu_device_create(int32_t index);

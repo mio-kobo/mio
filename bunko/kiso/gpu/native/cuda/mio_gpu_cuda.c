@@ -5,7 +5,62 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "mio_gpu.h"
+
+/* ---- 可选 Trace 回调（sink == NULL 时热路径零额外开销） ---- */
+static MioGpuTraceSink g_trace_sink = NULL;
+static void *g_trace_user = NULL;
+static uint64_t g_trace_op_seq = 1;
+static uint64_t g_trace_stream_seq = 1;
+
+static inline uint64_t now_monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static inline MioGpuTraceSink trace_get_sink(void **user_out) {
+    MioGpuTraceSink sink = __atomic_load_n(&g_trace_sink, __ATOMIC_ACQUIRE);
+    if (!sink) return NULL;
+    if (user_out) *user_out = __atomic_load_n(&g_trace_user, __ATOMIC_RELAXED);
+    return sink;
+}
+
+static inline uint64_t trace_next_op_id(void) {
+    return __atomic_fetch_add(&g_trace_op_seq, 1ULL, __ATOMIC_RELAXED);
+}
+
+static inline void trace_emit_now(
+    MioGpuTraceSink sink,
+    void *user,
+    int32_t kind,
+    int32_t device_id,
+    uint64_t stream_id,
+    uint64_t op_id,
+    uint64_t submit_ns,
+    uint64_t start_ns,
+    uint64_t end_ns,
+    uint64_t bytes
+) {
+    MioGpuTraceEvent ev;
+    ev.kind = kind;
+    ev.backend = GPU_BACKEND_CUDA;
+    ev.device_id = device_id;
+    ev.reserved = 0;
+    ev.stream_id = stream_id;
+    ev.op_id = op_id;
+    ev.submit_ns = submit_ns;
+    ev.gpu_start_ns = start_ns;
+    ev.gpu_end_ns = end_ns;
+    ev.bytes = bytes;
+    sink(&ev, user);
+}
+
+void mio_gpu_set_trace_sink(MioGpuTraceSink sink, void *user) {
+    __atomic_store_n(&g_trace_user, user, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_trace_sink, sink, __ATOMIC_RELEASE);
+}
 
 /* ---- 最小 CUDA Driver API 类型与常量声明（零编译期 SDK 强依赖） ---- */
 typedef int CUresult;
@@ -95,6 +150,7 @@ typedef struct {
     CUresult (*cuStreamWaitEvent)(CUstream hStream, CUevent hEvent, unsigned int flags);
     CUresult (*cuEventSynchronize)(CUevent hEvent);
     CUresult (*cuEventQuery)(CUevent hEvent);
+    CUresult (*cuEventElapsedTime)(float *pMilliseconds, CUevent hStart, CUevent hEnd);
 
     CUresult (*cuDeviceCanAccessPeer)(int *canAccessPeer, CUdevice dev, CUdevice peerDev);
     CUresult (*cuCtxEnablePeerAccess)(CUcontext peerContext, unsigned int flags);
@@ -234,6 +290,7 @@ static int ensure_cuda_loaded(void) {
     LOAD_REQ(g_cu, lib, cuStreamWaitEvent, "cuStreamWaitEvent", NULL, missing);
     LOAD_REQ(g_cu, lib, cuEventSynchronize, "cuEventSynchronize", NULL, missing);
     LOAD_REQ(g_cu, lib, cuEventQuery, "cuEventQuery", NULL, missing);
+    LOAD_OPT(g_cu, lib, cuEventElapsedTime, "cuEventElapsedTime_v2", "cuEventElapsedTime");
 
     LOAD_REQ(g_cu, lib, cuDeviceCanAccessPeer, "cuDeviceCanAccessPeer", NULL, missing);
     LOAD_REQ(g_cu, lib, cuCtxEnablePeerAccess, "cuCtxEnablePeerAccess", NULL, missing);
@@ -337,6 +394,7 @@ typedef struct {
 typedef struct {
     CUdevice dev;
     CUcontext ctx;
+    int32_t device_id;
     char name[256];
     int unified;
     int64_t total_mem_bytes;
@@ -367,12 +425,109 @@ typedef struct {
     int recorded;
 } MioGpuEvent;
 
+#define MAX_PENDING_TRACE_OPS 64
+
+typedef struct {
+    CUevent ev_start;
+    CUevent ev_end;
+    int32_t kind;
+    int32_t device_id;
+    uint64_t stream_id;
+    uint64_t op_id;
+    uint64_t submit_ns;
+    uint64_t bytes;
+} PendingTraceOp;
+
 typedef struct {
     MioGpuDev *dev;
     CUstream stream;
     ArgSlot args[MAX_ARG_SLOTS];
     uint32_t active_mask;
+    uint64_t stream_id;
+    PendingTraceOp pending[MAX_PENDING_TRACE_OPS];
+    int pending_count;
 } MioGpuStream;
+
+static void stream_trace_drain(MioGpuStream *s, int wait_all) {
+    if (s->pending_count <= 0) return;
+    void *trace_user = NULL;
+    MioGpuTraceSink sink = trace_get_sink(&trace_user);
+    int keep = 0;
+    for (int i = 0; i < s->pending_count; i++) {
+        PendingTraceOp *op = &s->pending[i];
+        int done = 0;
+        if (wait_all) {
+            g_cu.cuEventSynchronize(op->ev_end);
+            done = 1;
+        } else if (g_cu.cuEventQuery(op->ev_end) == CUDA_SUCCESS) {
+            done = 1;
+        }
+        if (!done) {
+            if (keep != i) s->pending[keep] = *op;
+            keep++;
+            continue;
+        }
+        if (sink) {
+            uint64_t start_ns = op->submit_ns;
+            uint64_t end_ns = op->submit_ns;
+            if (g_cu.cuEventElapsedTime) {
+                float ms = 0.0f;
+                if (g_cu.cuEventElapsedTime(&ms, op->ev_start, op->ev_end) == CUDA_SUCCESS && ms >= 0.0f) {
+                    end_ns = op->submit_ns + (uint64_t)((double)ms * 1e6);
+                }
+            }
+            trace_emit_now(sink, trace_user, op->kind, op->device_id, op->stream_id,
+                           op->op_id, op->submit_ns, start_ns, end_ns, op->bytes);
+        }
+        g_cu.cuEventDestroy(op->ev_start);
+        g_cu.cuEventDestroy(op->ev_end);
+    }
+    s->pending_count = keep;
+}
+
+static void stream_trace_begin(MioGpuStream *s, CUevent *ev_start, uint64_t *submit_ns) {
+    *ev_start = NULL;
+    *submit_ns = 0;
+    if (!__atomic_load_n(&g_trace_sink, __ATOMIC_RELAXED)) return;
+    if (s->pending_count >= MAX_PENDING_TRACE_OPS) {
+        stream_trace_drain(s, 0);
+        if (s->pending_count >= MAX_PENDING_TRACE_OPS) {
+            stream_trace_drain(s, 1);
+        }
+    }
+    CUevent ev = NULL;
+    if (g_cu.cuEventCreate(&ev, 0u) == CUDA_SUCCESS && ev) {
+        if (g_cu.cuEventRecord(ev, s->stream) == CUDA_SUCCESS) {
+            *ev_start = ev;
+            *submit_ns = now_monotonic_ns();
+        } else {
+            g_cu.cuEventDestroy(ev);
+        }
+    }
+}
+
+static void stream_trace_end(MioGpuStream *s, int32_t kind, CUevent ev_start, uint64_t submit_ns, uint64_t bytes) {
+    if (!ev_start) return;
+    CUevent ev_end = NULL;
+    if (g_cu.cuEventCreate(&ev_end, 0u) != CUDA_SUCCESS || !ev_end) {
+        g_cu.cuEventDestroy(ev_start);
+        return;
+    }
+    if (g_cu.cuEventRecord(ev_end, s->stream) != CUDA_SUCCESS) {
+        g_cu.cuEventDestroy(ev_start);
+        g_cu.cuEventDestroy(ev_end);
+        return;
+    }
+    PendingTraceOp *op = &s->pending[s->pending_count++];
+    op->ev_start = ev_start;
+    op->ev_end = ev_end;
+    op->kind = kind;
+    op->device_id = s->dev->device_id;
+    op->stream_id = s->stream_id;
+    op->op_id = trace_next_op_id();
+    op->submit_ns = submit_ns;
+    op->bytes = bytes;
+}
 
 static int32_t set_dev_ctx(MioGpuDev *d) {
     if (!d) return GPU_ERR_ARG;
@@ -430,6 +585,7 @@ void *mio_gpu_device_create(int32_t index) {
 
     out->dev = dev;
     out->ctx = ctx;
+    out->device_id = index;
 
     if (g_cu.cuDeviceGetName(out->name, (int)sizeof(out->name), dev) != CUDA_SUCCESS) {
         snprintf(out->name, sizeof(out->name), "CUDA Device %d", (int)index);
@@ -497,6 +653,7 @@ void *mio_gpu_stream_create(void *dev_ptr) {
     }
     s->dev = d;
     s->stream = stream;
+    s->stream_id = __atomic_fetch_add(&g_trace_stream_seq, 1ULL, __ATOMIC_RELAXED);
     return s;
 }
 
@@ -506,6 +663,7 @@ void mio_gpu_stream_destroy(void *stream_ptr) {
     if (g_cu.ready && s->stream) {
         set_dev_ctx(s->dev);
         g_cu.cuStreamSynchronize(s->stream);
+        stream_trace_drain(s, 1);
         g_cu.cuStreamDestroy(s->stream);
     }
     free(s);
@@ -521,7 +679,22 @@ int32_t mio_gpu_stream_sync(void *stream_ptr) {
     if (!stream_ptr) return GPU_ERR_ARG;
     MioGpuStream *s = (MioGpuStream *)stream_ptr;
     if (set_dev_ctx(s->dev) != GPU_OK) return GPU_ERR_RUNTIME;
-    return map_cu_err(g_cu.cuStreamSynchronize(s->stream));
+    void *trace_user = NULL;
+    MioGpuTraceSink sink = trace_get_sink(&trace_user);
+    if (!sink && s->pending_count == 0) {
+        return map_cu_err(g_cu.cuStreamSynchronize(s->stream));
+    }
+    uint64_t t0 = sink ? now_monotonic_ns() : 0;
+    CUresult r = g_cu.cuStreamSynchronize(s->stream);
+    if (s->pending_count > 0) {
+        stream_trace_drain(s, 1);
+    }
+    if (sink) {
+        uint64_t t1 = now_monotonic_ns();
+        trace_emit_now(sink, trace_user, MIO_GPU_TRACE_CPU_SYNC, s->dev->device_id, s->stream_id,
+                       trace_next_op_id(), t0, t0, t1, 0);
+    }
+    return map_cu_err(r);
 }
 
 /* ---- 3. Persistent Buffer & Async DMA ---- */
@@ -614,28 +787,39 @@ int32_t mio_gpu_copy_async(void *stream_ptr, void *dst_ptr, int64_t dst_off, voi
     int dst_pinned = (dst->mem_mode == GPU_MEM_PINNED);
     int src_pinned = (src->mem_mode == GPU_MEM_PINNED);
     CUresult r = CUDA_SUCCESS;
+    CUevent ev_start = NULL;
+    uint64_t submit_ns = 0;
 
     if (!dst_pinned && !src_pinned) {
+        stream_trace_begin(s, &ev_start, &submit_ns);
         r = g_cu.cuMemcpyDtoDAsync(
             dst->dptr + (CUdeviceptr)dst_off,
             src->dptr + (CUdeviceptr)src_off,
             (size_t)bytes,
             s->stream
         );
+        if (r == CUDA_SUCCESS) stream_trace_end(s, MIO_GPU_TRACE_COPY_D2D, ev_start, submit_ns, (uint64_t)bytes);
+        else if (ev_start) g_cu.cuEventDestroy(ev_start);
     } else if (!dst_pinned && src_pinned) {
+        stream_trace_begin(s, &ev_start, &submit_ns);
         r = g_cu.cuMemcpyHtoDAsync(
             dst->dptr + (CUdeviceptr)dst_off,
             (const uint8_t *)src->hptr + src_off,
             (size_t)bytes,
             s->stream
         );
+        if (r == CUDA_SUCCESS) stream_trace_end(s, MIO_GPU_TRACE_COPY_H2D, ev_start, submit_ns, (uint64_t)bytes);
+        else if (ev_start) g_cu.cuEventDestroy(ev_start);
     } else if (dst_pinned && !src_pinned) {
+        stream_trace_begin(s, &ev_start, &submit_ns);
         r = g_cu.cuMemcpyDtoHAsync(
             (uint8_t *)dst->hptr + dst_off,
             src->dptr + (CUdeviceptr)src_off,
             (size_t)bytes,
             s->stream
         );
+        if (r == CUDA_SUCCESS) stream_trace_end(s, MIO_GPU_TRACE_COPY_D2H, ev_start, submit_ns, (uint64_t)bytes);
+        else if (ev_start) g_cu.cuEventDestroy(ev_start);
     } else {
         memcpy((uint8_t *)dst->hptr + dst_off, (const uint8_t *)src->hptr + src_off, (size_t)bytes);
         return GPU_OK;
@@ -657,12 +841,18 @@ int32_t mio_gpu_copy_h2d_async(void *stream_ptr, void *dst_ptr, int64_t dst_off,
         return GPU_OK;
     }
     if (set_dev_ctx(s->dev) != GPU_OK) return GPU_ERR_RUNTIME;
-    return map_cu_err(g_cu.cuMemcpyHtoDAsync(
+    CUevent ev_start = NULL;
+    uint64_t submit_ns = 0;
+    stream_trace_begin(s, &ev_start, &submit_ns);
+    CUresult r = g_cu.cuMemcpyHtoDAsync(
         dst->dptr + (CUdeviceptr)dst_off,
         src,
         (size_t)bytes,
         s->stream
-    ));
+    );
+    if (r == CUDA_SUCCESS) stream_trace_end(s, MIO_GPU_TRACE_COPY_H2D, ev_start, submit_ns, (uint64_t)bytes);
+    else if (ev_start) g_cu.cuEventDestroy(ev_start);
+    return map_cu_err(r);
 }
 
 int32_t mio_gpu_copy_d2h_async(void *stream_ptr, uint8_t *dst, void *src_ptr, int64_t src_off, int64_t bytes) {
@@ -680,12 +870,18 @@ int32_t mio_gpu_copy_d2h_async(void *stream_ptr, uint8_t *dst, void *src_ptr, in
         return GPU_OK;
     }
     if (set_dev_ctx(s->dev) != GPU_OK) return GPU_ERR_RUNTIME;
-    return map_cu_err(g_cu.cuMemcpyDtoHAsync(
+    CUevent ev_start = NULL;
+    uint64_t submit_ns = 0;
+    stream_trace_begin(s, &ev_start, &submit_ns);
+    CUresult r = g_cu.cuMemcpyDtoHAsync(
         dst,
         src->dptr + (CUdeviceptr)src_off,
         (size_t)bytes,
         s->stream
-    ));
+    );
+    if (r == CUDA_SUCCESS) stream_trace_end(s, MIO_GPU_TRACE_COPY_D2H, ev_start, submit_ns, (uint64_t)bytes);
+    else if (ev_start) g_cu.cuEventDestroy(ev_start);
+    return map_cu_err(r);
 }
 
 /* ---- 4. Module / Kernel ---- */
@@ -919,6 +1115,9 @@ int32_t mio_gpu_launch(
         }
     }
 
+    CUevent ev_start = NULL;
+    uint64_t submit_ns = 0;
+    stream_trace_begin(s, &ev_start, &submit_ns);
     CUresult r = g_cu.cuLaunchKernel(
         k->fn,
         gx, gy, gz,
@@ -928,6 +1127,8 @@ int32_t mio_gpu_launch(
         (n_params > 0) ? params : NULL,
         NULL
     );
+    if (r == CUDA_SUCCESS) stream_trace_end(s, MIO_GPU_TRACE_KERNEL, ev_start, submit_ns, 0);
+    else if (ev_start) g_cu.cuEventDestroy(ev_start);
     return map_cu_err(r);
 }
 
@@ -938,7 +1139,11 @@ void *mio_gpu_event_create(void *dev_ptr) {
     if (set_dev_ctx(d) != GPU_OK) return NULL;
 
     CUevent ev = NULL;
-    CUresult r = g_cu.cuEventCreate(&ev, CU_EVENT_DISABLE_TIMING);
+    /* 未开启 trace 时保持 CU_EVENT_DISABLE_TIMING，避免无谓的硬件计时开销 */
+    unsigned int flags = __atomic_load_n(&g_trace_sink, __ATOMIC_RELAXED)
+        ? 0u
+        : (unsigned int)CU_EVENT_DISABLE_TIMING;
+    CUresult r = g_cu.cuEventCreate(&ev, flags);
     if (r != CUDA_SUCCESS || !ev) {
         fprintf(stderr, "mio_gpu_event_create: %s\n", cuda_err_str(r));
         return NULL;
@@ -974,6 +1179,13 @@ int32_t mio_gpu_event_record(void *stream_ptr, void *ev_ptr) {
     CUresult r = g_cu.cuEventRecord(ev->event, s->stream);
     if (r == CUDA_SUCCESS) {
         ev->recorded = 1;
+        void *trace_user = NULL;
+        MioGpuTraceSink sink = trace_get_sink(&trace_user);
+        if (sink) {
+            uint64_t t = now_monotonic_ns();
+            trace_emit_now(sink, trace_user, MIO_GPU_TRACE_EVENT_RECORD, s->dev->device_id, s->stream_id,
+                           trace_next_op_id(), t, 0, 0, 0);
+        }
     }
     return map_cu_err(r);
 }
@@ -984,7 +1196,17 @@ int32_t mio_gpu_stream_wait_event(void *stream_ptr, void *ev_ptr) {
     MioGpuEvent *ev = (MioGpuEvent *)ev_ptr;
     if (!ev->recorded) return GPU_OK;
     if (set_dev_ctx(s->dev) != GPU_OK) return GPU_ERR_RUNTIME;
-    return map_cu_err(g_cu.cuStreamWaitEvent(s->stream, ev->event, 0));
+    CUresult r = g_cu.cuStreamWaitEvent(s->stream, ev->event, 0);
+    if (r == CUDA_SUCCESS) {
+        void *trace_user = NULL;
+        MioGpuTraceSink sink = trace_get_sink(&trace_user);
+        if (sink) {
+            uint64_t t = now_monotonic_ns();
+            trace_emit_now(sink, trace_user, MIO_GPU_TRACE_EVENT_WAIT, s->dev->device_id, s->stream_id,
+                           trace_next_op_id(), t, 0, 0, 0);
+        }
+    }
+    return map_cu_err(r);
 }
 
 bool mio_gpu_event_poll(void *ev_ptr) {
@@ -1000,7 +1222,17 @@ int32_t mio_gpu_event_wait(void *ev_ptr) {
     MioGpuEvent *ev = (MioGpuEvent *)ev_ptr;
     if (!ev->recorded) return GPU_OK;
     if (set_dev_ctx(ev->dev) != GPU_OK) return GPU_ERR_RUNTIME;
-    return map_cu_err(g_cu.cuEventSynchronize(ev->event));
+    void *trace_user = NULL;
+    MioGpuTraceSink sink = trace_get_sink(&trace_user);
+    if (!sink) {
+        return map_cu_err(g_cu.cuEventSynchronize(ev->event));
+    }
+    uint64_t t0 = now_monotonic_ns();
+    CUresult r = g_cu.cuEventSynchronize(ev->event);
+    uint64_t t1 = now_monotonic_ns();
+    trace_emit_now(sink, trace_user, MIO_GPU_TRACE_CPU_SYNC, ev->dev->device_id, 0,
+                   trace_next_op_id(), t0, t0, t1, 0);
+    return map_cu_err(r);
 }
 
 /* ---- 7. Multi-GPU / Peer Access ---- */
@@ -1065,12 +1297,18 @@ int32_t mio_gpu_copy_peer_async(
     }
     if (set_dev_ctx(dd) != GPU_OK) return GPU_ERR_RUNTIME;
 
-    return map_cu_err(g_cu.cuMemcpyPeerAsync(
+    CUevent ev_start = NULL;
+    uint64_t submit_ns = 0;
+    stream_trace_begin(s, &ev_start, &submit_ns);
+    CUresult r = g_cu.cuMemcpyPeerAsync(
         db->dptr + (CUdeviceptr)dst_off,
         dd->ctx,
         sb->dptr + (CUdeviceptr)src_off,
         sd->ctx,
         (size_t)bytes,
         s->stream
-    ));
+    );
+    if (r == CUDA_SUCCESS) stream_trace_end(s, MIO_GPU_TRACE_COPY_PEER, ev_start, submit_ns, (uint64_t)bytes);
+    else if (ev_start) g_cu.cuEventDestroy(ev_start);
+    return map_cu_err(r);
 }

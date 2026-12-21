@@ -5,10 +5,64 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
 #include "mio_gpu.h"
 
 #define MAX_ARG_SLOTS 32
 #define MAX_INLINE_BYTES 256
+
+/* ---- 可选 Trace 回调（sink == NULL 时热路径零额外开销） ---- */
+static MioGpuTraceSink g_trace_sink = NULL;
+static void *g_trace_user = NULL;
+static uint64_t g_trace_op_seq = 1;
+static uint64_t g_trace_stream_seq = 1;
+
+static inline uint64_t now_monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static inline MioGpuTraceSink trace_get_sink(void **user_out) {
+    MioGpuTraceSink sink = __atomic_load_n(&g_trace_sink, __ATOMIC_ACQUIRE);
+    if (!sink) return NULL;
+    if (user_out) *user_out = __atomic_load_n(&g_trace_user, __ATOMIC_RELAXED);
+    return sink;
+}
+
+static inline uint64_t trace_next_op_id(void) {
+    return __atomic_fetch_add(&g_trace_op_seq, 1ULL, __ATOMIC_RELAXED);
+}
+
+static inline void trace_emit_now(
+    MioGpuTraceSink sink,
+    void *user,
+    int32_t kind,
+    int32_t device_id,
+    uint64_t stream_id,
+    uint64_t submit_ns,
+    uint64_t start_ns,
+    uint64_t end_ns,
+    uint64_t bytes
+) {
+    MioGpuTraceEvent ev;
+    ev.kind = kind;
+    ev.backend = GPU_BACKEND_METAL;
+    ev.device_id = device_id;
+    ev.reserved = 0;
+    ev.stream_id = stream_id;
+    ev.op_id = trace_next_op_id();
+    ev.submit_ns = submit_ns;
+    ev.gpu_start_ns = start_ns;
+    ev.gpu_end_ns = end_ns;
+    ev.bytes = bytes;
+    sink(&ev, user);
+}
+
+void mio_gpu_set_trace_sink(MioGpuTraceSink sink, void *user) {
+    __atomic_store_n(&g_trace_user, user, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_trace_sink, sink, __ATOMIC_RELEASE);
+}
 
 typedef enum {
     ARG_NONE  = 0,
@@ -28,6 +82,7 @@ typedef struct {
     id<MTLDevice> device;
     dispatch_queue_t event_queue;
     MTLSharedEventListener *event_listener;
+    int32_t device_id;
 } MioGpuDev;
 
 typedef struct {
@@ -63,7 +118,24 @@ typedef struct {
     id<MTLComputePipelineState> last_pso;
     ArgSlot args[MAX_ARG_SLOTS];
     uint32_t active_mask;
+    uint64_t stream_id;
+    int32_t trace_kind;
+    int32_t trace_has_op;
+    uint64_t trace_op_id;
+    uint64_t trace_bytes;
 } MioGpuStream;
+
+static inline void stream_trace_mark(MioGpuStream *s, int32_t kind, uint64_t bytes) {
+    if (!__atomic_load_n(&g_trace_sink, __ATOMIC_RELAXED)) return;
+    if (!s->trace_has_op) {
+        s->trace_has_op = 1;
+        s->trace_kind = kind;
+        s->trace_op_id = trace_next_op_id();
+        s->trace_bytes = bytes;
+    } else {
+        s->trace_bytes += bytes;
+    }
+}
 
 /* ---- 内部编码器辅助 ---- */
 static id<MTLCommandBuffer> stream_ensure_cb(MioGpuStream *s) {
@@ -118,6 +190,41 @@ static int32_t stream_commit_open(MioGpuStream *s, int wait_done) {
     }
     id<MTLCommandBuffer> cb = s->open_cb;
     s->open_cb = nil;
+    void *trace_user = NULL;
+    MioGpuTraceSink sink = trace_get_sink(&trace_user);
+    if (sink && s->trace_has_op) {
+        int32_t kind = s->trace_kind;
+        int32_t dev_id = s->dev->device_id;
+        uint64_t stream_id = s->stream_id;
+        uint64_t op_id = s->trace_op_id;
+        uint64_t bytes = s->trace_bytes;
+        uint64_t submit_ns = now_monotonic_ns();
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            MioGpuTraceEvent ev;
+            ev.kind = kind;
+            ev.backend = GPU_BACKEND_METAL;
+            ev.device_id = dev_id;
+            ev.reserved = 0;
+            ev.stream_id = stream_id;
+            ev.op_id = op_id;
+            ev.submit_ns = submit_ns;
+            double gs = completed.GPUStartTime;
+            double ge = completed.GPUEndTime;
+            if (ge > 0.0 && ge >= gs) {
+                ev.gpu_start_ns = (uint64_t)(gs * 1e9);
+                ev.gpu_end_ns = (uint64_t)(ge * 1e9);
+            } else {
+                ev.gpu_start_ns = 0;
+                ev.gpu_end_ns = 0;
+            }
+            ev.bytes = bytes;
+            sink(&ev, trace_user);
+        }];
+    }
+    s->trace_has_op = 0;
+    s->trace_kind = 0;
+    s->trace_op_id = 0;
+    s->trace_bytes = 0;
     [cb commit];
     if (wait_done) {
         [cb waitUntilCompleted];
@@ -156,6 +263,7 @@ void *mio_gpu_device_create(int32_t index) {
         out->device = dev;
         out->event_queue = dispatch_queue_create("mio.gpu.metal.events", DISPATCH_QUEUE_CONCURRENT);
         out->event_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:out->event_queue];
+        out->device_id = index;
         return out;
     }
 }
@@ -207,6 +315,7 @@ void *mio_gpu_stream_create(void *dev_ptr) {
         if (!s) return NULL;
         s->dev = d;
         s->queue = q;
+        s->stream_id = __atomic_fetch_add(&g_trace_stream_seq, 1ULL, __ATOMIC_RELAXED);
         return s;
     }
 }
@@ -234,7 +343,16 @@ int32_t mio_gpu_stream_sync(void *stream_ptr) {
     @autoreleasepool {
         if (!stream_ptr) return GPU_ERR_ARG;
         MioGpuStream *s = (MioGpuStream *)stream_ptr;
-        return stream_commit_open(s, 1);
+        void *trace_user = NULL;
+        MioGpuTraceSink sink = trace_get_sink(&trace_user);
+        if (!sink) {
+            return stream_commit_open(s, 1);
+        }
+        uint64_t t0 = now_monotonic_ns();
+        int32_t rc = stream_commit_open(s, 1);
+        uint64_t t1 = now_monotonic_ns();
+        trace_emit_now(sink, trace_user, MIO_GPU_TRACE_CPU_SYNC, s->dev->device_id, s->stream_id, t0, t0, t1, 0);
+        return rc;
     }
 }
 
@@ -301,6 +419,7 @@ int32_t mio_gpu_copy_async(void *stream_ptr, void *dst_ptr, int64_t dst_off, voi
                     toBuffer:dst->buf
            destinationOffset:(NSUInteger)dst_off
                         size:(NSUInteger)bytes];
+        stream_trace_mark(s, MIO_GPU_TRACE_COPY_D2D, (uint64_t)bytes);
         return GPU_OK;
     }
 }
@@ -312,7 +431,17 @@ int32_t mio_gpu_copy_h2d_async(void *stream_ptr, void *dst_ptr, int64_t dst_off,
         if (dst_off + bytes > dst->size) return GPU_ERR_ARG;
         void *hp = mio_gpu_buf_host_ptr(dst_ptr);
         if (hp) {
+            void *trace_user = NULL;
+            MioGpuTraceSink sink = trace_get_sink(&trace_user);
+            if (!sink) {
+                memcpy((uint8_t *)hp + dst_off, src, (size_t)bytes);
+                return GPU_OK;
+            }
+            uint64_t t0 = now_monotonic_ns();
             memcpy((uint8_t *)hp + dst_off, src, (size_t)bytes);
+            uint64_t t1 = now_monotonic_ns();
+            MioGpuStream *s = (MioGpuStream *)stream_ptr;
+            trace_emit_now(sink, trace_user, MIO_GPU_TRACE_COPY_H2D, s->dev->device_id, s->stream_id, t0, t0, t1, (uint64_t)bytes);
             return GPU_OK;
         }
         MioGpuStream *s = (MioGpuStream *)stream_ptr;
@@ -326,6 +455,7 @@ int32_t mio_gpu_copy_h2d_async(void *stream_ptr, void *dst_ptr, int64_t dst_off,
                     toBuffer:dst->buf
            destinationOffset:(NSUInteger)dst_off
                         size:(NSUInteger)bytes];
+        stream_trace_mark(s, MIO_GPU_TRACE_COPY_H2D, (uint64_t)bytes);
         return GPU_OK;
     }
 }
@@ -339,7 +469,17 @@ int32_t mio_gpu_copy_d2h_async(void *stream_ptr, uint8_t *dst, void *src_ptr, in
         if (hp) {
             int32_t rc = mio_gpu_stream_sync(stream_ptr);
             if (rc != GPU_OK) return rc;
+            void *trace_user = NULL;
+            MioGpuTraceSink sink = trace_get_sink(&trace_user);
+            if (!sink) {
+                memcpy(dst, (uint8_t *)hp + src_off, (size_t)bytes);
+                return GPU_OK;
+            }
+            uint64_t t0 = now_monotonic_ns();
             memcpy(dst, (uint8_t *)hp + src_off, (size_t)bytes);
+            uint64_t t1 = now_monotonic_ns();
+            MioGpuStream *s = (MioGpuStream *)stream_ptr;
+            trace_emit_now(sink, trace_user, MIO_GPU_TRACE_COPY_D2H, s->dev->device_id, s->stream_id, t0, t0, t1, (uint64_t)bytes);
             return GPU_OK;
         }
         MioGpuStream *s = (MioGpuStream *)stream_ptr;
@@ -352,6 +492,7 @@ int32_t mio_gpu_copy_d2h_async(void *stream_ptr, uint8_t *dst, void *src_ptr, in
                     toBuffer:stage
            destinationOffset:0
                         size:(NSUInteger)bytes];
+        stream_trace_mark(s, MIO_GPU_TRACE_COPY_D2H, (uint64_t)bytes);
         int32_t rc = mio_gpu_stream_sync(stream_ptr);
         if (rc != GPU_OK) return rc;
         memcpy(dst, [stage contents], (size_t)bytes);
@@ -506,6 +647,7 @@ int32_t mio_gpu_launch(
         MTLSize groups = MTLSizeMake(gx, gy, gz);
         MTLSize threads = MTLSizeMake(bx, by, bz);
         [enc dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+        stream_trace_mark(s, MIO_GPU_TRACE_KERNEL, 0);
         return GPU_OK;
     }
 }
@@ -545,6 +687,12 @@ int32_t mio_gpu_event_record(void *stream_ptr, void *ev_ptr) {
         uint64_t next_val = ev->last_value + 1;
         ev->last_value = next_val;
         [cb encodeSignalEvent:ev->event value:next_val];
+        void *trace_user = NULL;
+        MioGpuTraceSink sink = trace_get_sink(&trace_user);
+        if (sink) {
+            uint64_t t = now_monotonic_ns();
+            trace_emit_now(sink, trace_user, MIO_GPU_TRACE_EVENT_RECORD, s->dev->device_id, s->stream_id, t, 0, 0, 0);
+        }
         return GPU_OK;
     }
 }
@@ -558,6 +706,12 @@ int32_t mio_gpu_stream_wait_event(void *stream_ptr, void *ev_ptr) {
         stream_end_encoders(s);
         id<MTLCommandBuffer> cb = stream_ensure_cb(s);
         [cb encodeWaitForEvent:ev->event value:ev->last_value];
+        void *trace_user = NULL;
+        MioGpuTraceSink sink = trace_get_sink(&trace_user);
+        if (sink) {
+            uint64_t t = now_monotonic_ns();
+            trace_emit_now(sink, trace_user, MIO_GPU_TRACE_EVENT_WAIT, s->dev->device_id, s->stream_id, t, 0, 0, 0);
+        }
         return GPU_OK;
     }
 }
@@ -572,8 +726,15 @@ int32_t mio_gpu_event_wait(void *ev_ptr) {
     @autoreleasepool {
         if (!ev_ptr) return GPU_ERR_ARG;
         MioGpuEvent *ev = (MioGpuEvent *)ev_ptr;
+        void *trace_user = NULL;
+        MioGpuTraceSink sink = trace_get_sink(&trace_user);
+        uint64_t t0 = sink ? now_monotonic_ns() : 0;
         uint64_t target = ev->last_value;
         if (ev->event.signaledValue >= target) {
+            if (sink) {
+                uint64_t t1 = now_monotonic_ns();
+                trace_emit_now(sink, trace_user, MIO_GPU_TRACE_CPU_SYNC, ev->dev->device_id, 0, t0, t0, t1, 0);
+            }
             return GPU_OK;
         }
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -583,6 +744,10 @@ int32_t mio_gpu_event_wait(void *ev_ptr) {
             dispatch_semaphore_signal(sem);
         }];
         dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        if (sink) {
+            uint64_t t1 = now_monotonic_ns();
+            trace_emit_now(sink, trace_user, MIO_GPU_TRACE_CPU_SYNC, ev->dev->device_id, 0, t0, t0, t1, 0);
+        }
         return GPU_OK;
     }
 }
