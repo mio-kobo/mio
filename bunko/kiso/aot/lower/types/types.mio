@@ -403,7 +403,8 @@ waza type_constant_kind(constant: mochi.Constant) -> int64 {
     kaesu type_unknown;
 }
 
-waza type_stack_effect(file: mochi.File, opcode: int64, operand: int64, operand2: int64) -> []int64 {
+// 以标量 int64 打包栈效应 need + push * 65536（非法时返回 -1），消除每条字节码的小数组堆分配。
+waza type_stack_effect(file: mochi.File, opcode: int64, operand: int64, operand2: int64) -> int64 {
     kaku need = 0;
     kaku push = 0;
     kaku handled = iie;
@@ -465,7 +466,7 @@ waza type_stack_effect(file: mochi.File, opcode: int64, operand: int64, operand2
         handled = hai;
     }
     moshi (!handled && opcode == 25) {
-        moshi (operand < 0 || operand >= len(file.functions)) { kaesu [-1, -1]; }
+        moshi (operand < 0 || operand >= len(file.functions)) { kaesu -1; }
         need = file.functions[operand].parameter_count;
         moshi (file.functions[operand].returns_value) { push = 1; }
         handled = hai;
@@ -476,35 +477,49 @@ waza type_stack_effect(file: mochi.File, opcode: int64, operand: int64, operand2
     }
     moshi (!handled && opcode == 67) {
         moshi (file.version<16 || operand2<0 || operand2>1) {
-            kaesu [-1, -1];
+            kaesu -1;
         }
         need = operand + 1;
         push = operand2;
     }
-    kaesu [need, push];
+    moshi (need < 0 || need >= 65536 || push < 0) { kaesu -1; }
+    kaesu need + push * 65536;
 }
 
-waza call_push(file: mochi.File, data: []uint8, offset: int64, count: int64) -> int64 {
-    // Exact targets validate this provisional shape after graph construction.
-    kaku shape = -1;
+// 预计算按参数个数索引的返回形状表（-1=无匹配，0=无返回，1=有返回，2=混合），避免每次间接调用全表扫描。
+waza compute_arity_shapes(file: mochi.File) -> []int64 {
+    kaku max_arity = 0;
     kaku i = 0;
     aida (i < len(file.functions)) {
+        kaku pc = file.functions[i].parameter_count;
+        moshi (pc > max_arity) { max_arity = pc; }
+        i = i + 1;
+    }
+    kaku shapes = array.make[int64](max_arity + 1, -1);
+    i = 0;
+    aida (i < len(file.functions)) {
         kaku fn = file.functions[i];
-        moshi (fn.parameter_count == count) {
+        kaku pc = fn.parameter_count;
+        moshi (pc >= 0 && pc < len(shapes)) {
             kaku value = 0;
-            moshi (fn.returns_value) {
-                value = 1;
-            }
-            moshi (shape == -1) {
-                shape = value;
+            moshi (fn.returns_value) { value = 1; }
+            moshi (shapes[pc] == -1) {
+                shapes[pc] = value;
             } sore {
-                moshi (shape != value) {
-                    shape = 2;
+                moshi (shapes[pc] != value) {
+                    shapes[pc] = 2;
                 }
             }
         }
         i = i + 1;
     }
+    kaesu shapes;
+}
+
+waza call_push_with_shapes(file: mochi.File, shapes: []int64, data: []uint8, offset: int64, count: int64) -> int64 {
+    // Exact targets validate this provisional shape after graph construction.
+    kaku shape = -1;
+    moshi (count >= 0 && count < len(shapes)) { shape = shapes[count]; }
     moshi (shape < 2 && shape >= 0) { kaesu shape; }
     // A directly preceding literal has no intervening arguments for arity 0.
     moshi (count == 0 && offset >= 3 && (data[offset - 3] == uint8(44) || data[offset - 3] == uint8(46))) {
@@ -579,7 +594,7 @@ waza merge_targets(destination: []int64, source: []int64) -> bool {
 
 // Return-shape hints mirror M15b's branchless literal/local/factory analysis.
 // They decide only provisional stack depths; the full graph validates targets.
-waza call_hints(file: mochi.File) -> [][]int64 {
+waza call_hints_with_shapes(file: mochi.File, shapes: []int64) -> [][]int64 {
     kaku hints: [][]int64 = [];
     kaku results: [][]int64 = [];
     kaku globals: [][]int64 = [];
@@ -652,6 +667,9 @@ waza call_hints(file: mochi.File) -> [][]int64 {
                 moshi (op == 54) { arg2 = int64(data[at + 2]); }
                 moshi (op == 67) { arg2 = int64(data[at + 3]); }
                 kaku effect = type_stack_effect(file, op, arg, arg2);
+                kaku effect_push = effect / 65536;
+                kaku effect_need = effect - effect_push * 65536;
+                moshi (effect < 0) { nukeru; }
                 kaku value: []int64 = [];
                 moshi (op == 44 || op == 46) { array.push(value, arg); }
                 moshi (op == 20 && arg < len(globals)) { value = globals[arg]; }
@@ -683,20 +701,20 @@ waza call_hints(file: mochi.File) -> [][]int64 {
                             hints[i + 1][at] = shape;
                             changed = hai;
                         }
-                        effect[1] = shape;
+                        effect_push = shape;
                     }
-                    sore { effect[1] = call_push(file, data, at, arg); }
-                    moshi (effect[1] < 0) { nukeru; }
+                    sore { effect_push = call_push_with_shapes(file, shapes, data, at, arg); }
+                    moshi (effect_push < 0) { nukeru; }
                 }
-                moshi (effect[0] > len(stack)) { nukeru; }
+                moshi (effect_need > len(stack)) { nukeru; }
                 moshi (op == 19 || op == 23 || op == 49 || op == 27) {
                     kaku top = stack[len(stack) - 1];
                     moshi (op == 19) { changed = merge_targets(globals[arg], top) || changed; }
                     moshi (op == 23 || op == 49) { locals[arg] = top; }
                     moshi (op == 27 && i >= 0) { changed = merge_targets(results[i], top) || changed; }
                 }
-                array.truncate(stack, len(stack) - effect[0]);
-                moshi (effect[1] > 0) { array.push(stack, value); }
+                array.truncate(stack, len(stack) - effect_need);
+                moshi (effect_push > 0) { array.push(stack, value); }
                 at = at + w;
             }
             i = i + 1;
@@ -706,7 +724,7 @@ waza call_hints(file: mochi.File) -> [][]int64 {
     kaesu hints;
 }
 
-waza type_block_depths(file: mochi.File, data: []uint8, function_id: int64, hints: []int64) -> []int64 {
+waza type_block_depths(file: mochi.File, shapes: []int64, data: []uint8, function_id: int64, hints: []int64) -> []int64 {
     kaku depths = array.make[int64](len(data) + 1, -1);
     kaku boundary = array.make[bool](len(data) + 1, iie);
     kaku offset = 0;
@@ -736,15 +754,18 @@ waza type_block_depths(file: mochi.File, data: []uint8, function_id: int64, hint
         }
         moshi (opcode == 54) { operand2 = int64(data[offset + 2]); }
         kaku effect = type_stack_effect(file, opcode, operand, operand2);
+        moshi (effect < 0) { kaesu []; }
+        kaku effect_push = effect / 65536;
+        kaku effect_need = effect - effect_push * 65536;
         moshi (opcode == 45) {
-            effect[1] = hints[offset];
-            moshi (effect[1] < 0) {
-                effect[1] = call_push(file, data, offset, operand);
+            effect_push = hints[offset];
+            moshi (effect_push < 0) {
+                effect_push = call_push_with_shapes(file, shapes, data, offset, operand);
             }
         }
-        moshi (effect[1] < 0) { kaesu []; }
-        moshi (len(effect) != 2 || effect[0] < 0 || depths[offset] < effect[0]) { kaesu []; }
-        kaku next_depth = depths[offset] - effect[0] + effect[1];
+        moshi (effect_push < 0) { kaesu []; }
+        moshi (effect_need < 0 || depths[offset] < effect_need) { kaesu []; }
+        kaku next_depth = depths[offset] - effect_need + effect_push;
         kaku next = offset + width;
         kaku targets: []int64 = [];
         moshi (opcode == 17) { array.push(targets, operand); }
@@ -857,14 +878,17 @@ waza type_nonnil_entries(file: mochi.File, data: []uint8, count: int64) -> [][]b
     // Lambda bindings have an implicit nil placeholder for recursive scope.
     // A literal closure stored on its sole fallthrough path is definitely
     // non-nil. Do not infer this at a branch target with another predecessor.
+    // 一次线性扫描同时记录跳转目标与指令边界，消除 op == 18 处的 O(L^2) 回扫。
     kaku jump_target = array.make[bool](len(data) + 1, iie);
+    kaku is_boundary = array.make[bool](len(data) + 1, iie);
     kaku scan = 0;
-    aida (scan<len(data)) {
+    aida (scan < len(data)) {
         kaku op = int64(data[scan]);
         kaku size = type_instruction_width(op);
-        moshi (size <= 0 || size>len(data) - scan) {
+        moshi (size <= 0 || size > len(data) - scan) {
             kaesu facts;
         }
+        is_boundary[scan] = hai;
         moshi (op == 17 || op == 18) {
             kaku dest = type_u16(data, scan);
             moshi (dest >= 0 && dest <= len(data)) {
@@ -872,6 +896,12 @@ waza type_nonnil_entries(file: mochi.File, data: []uint8, count: int64) -> [][]b
             }
         }
         scan = scan + size;
+    }
+    kaku has_shared = iie;
+    kaku sh = 0;
+    aida (sh < count) {
+        moshi (shared[sh]) { has_shared = hai; nukeru; }
+        sh = sh + 1;
     }
     visited[0] = hai;
     kaku changed = hai;
@@ -883,30 +913,47 @@ waza type_nonnil_entries(file: mochi.File, data: []uint8, count: int64) -> [][]b
             kaku op = int64(data[at]);
             kaku width = type_instruction_width(op);
             moshi (visited[at]) {
-                kaku out = array.clone(facts[at]);
-                moshi (op == 23 || op == 49) {
-                    kaku slot = type_u16(data, at);
-                    moshi (slot < count) {
-                        out[slot] = iie;
-                        moshi (op == 23 && !jump_target[at] && previous >= 0 && (data[previous] == uint8(44) || data[previous] == uint8(46))) {
-                            out[slot] = hai;
+                // 仅在指令可能修改集合时克隆 facts[at]，否则直接只读复用。
+                kaku may_mutate = op == 23 || op == 49 ||
+                    (has_shared && (op == 25 || op == 45 || op == 67 || op == 48));
+                kaku out = facts[at];
+                moshi (may_mutate) {
+                    out = array.clone(facts[at]);
+                    moshi (op == 23 || op == 49) {
+                        kaku slot = type_u16(data, at);
+                        moshi (slot < count) {
+                            out[slot] = iie;
+                            moshi (op == 23 && !jump_target[at] && previous >= 0 && (data[previous] == uint8(44) || data[previous] == uint8(46))) {
+                                out[slot] = hai;
+                            }
+                        }
+                    } sore {
+                        kaku i = 0;
+                        aida (i < count) {
+                            moshi (shared[i]) {
+                                out[i] = iie;
+                            }
+                            i = i + 1;
                         }
                     }
                 }
-                moshi (op == 25 || op == 45 || op == 67 || op == 48) {
-                    kaku i = 0;
-                    aida (i < count) {
-                        moshi (shared[i]) {
-                            out[i] = iie;
-                        }
-                        i = i + 1;
-                    }
-                }
-                kaku successors: []int64 = [];
+                // 使用标量后继 dest0/dest1，消除每条指令分配 successors 数组的开销。
+                kaku dest0 = -1;
+                kaku dest1 = -1;
                 kaku guard = -1;
                 kaku inverted = iie;
-                moshi (op == 17 || op == 18) { array.push(successors, type_u16(data, at)); }
-                moshi (op != 17 && op != 26 && op != 27) { array.push(successors, at + width); }
+                moshi (op == 17) {
+                    dest0 = type_u16(data, at);
+                } sore {
+                    moshi (op == 18) {
+                        dest0 = type_u16(data, at);
+                        dest1 = at + width;
+                    } sore {
+                        moshi (op != 26 && op != 27) {
+                            dest0 = at + width;
+                        }
+                    }
+                }
                 // These are the compiler's local nil-test forms. All other
                 // conditions provide no fact; no instruction bytes are guessed
                 // from inside operands: verify their instruction boundaries.
@@ -916,36 +963,35 @@ waza type_nonnil_entries(file: mochi.File, data: []uint8, count: int64) -> [][]b
                         start = at - 5;
                         inverted = hai;
                     }
-                    moshi (start >= 0 && data[start] == uint8(24) && data[start + 3] == uint8(34)) {
-                        kaku boundary = 0;
-                        aida (boundary < start) {
-                            boundary = boundary + type_instruction_width(int64(data[boundary]));
-                        }
-                        moshi (boundary == start) { guard = type_u16(data, start); }
+                    moshi (start >= 0 && data[start] == uint8(24) && data[start + 3] == uint8(34) && is_boundary[start]) {
+                        guard = type_u16(data, start);
                     }
                 }
                 kaku si = 0;
-                aida (si < len(successors)) {
-                    kaku dest = successors[si];
-                    kaku guarded = guard >= 0 && guard < count && ((si == 0 && !inverted) || (si == 1 && inverted));
-                    // The incoming facts are out plus the guard; they are only materialised when stored (first visit).
-                    moshi (!visited[dest]) {
-                        kaku incoming = array.clone(out);
-                        moshi (guarded) {
-                            incoming[guard] = hai;
-                        }
-                        facts[dest] = incoming;
-                        visited[dest] = hai;
-                        changed = hai;
-                    } sore {
-                        kaku current = facts[dest];
-                        kaku i = 0;
-                        aida (i < count) {
-                            moshi (current[i] && !out[i] && !(guarded && i == guard)) {
-                                current[i] = iie;
-                                changed = hai;
+                aida (si < 2) {
+                    kaku dest = dest0;
+                    moshi (si == 1) { dest = dest1; }
+                    moshi (dest >= 0) {
+                        kaku guarded = guard >= 0 && guard < count && ((si == 0 && !inverted) || (si == 1 && inverted));
+                        // The incoming facts are out plus the guard; they are only materialised when stored (first visit).
+                        moshi (!visited[dest]) {
+                            kaku incoming = array.clone(out);
+                            moshi (guarded) {
+                                incoming[guard] = hai;
                             }
-                            i = i + 1;
+                            facts[dest] = incoming;
+                            visited[dest] = hai;
+                            changed = hai;
+                        } sore {
+                            kaku current = facts[dest];
+                            kaku i = 0;
+                            aida (i < count) {
+                                moshi (current[i] && !out[i] && !(guarded && i == guard)) {
+                                    current[i] = iie;
+                                    changed = hai;
+                                }
+                                i = i + 1;
+                            }
                         }
                     }
                     si = si + 1;
@@ -1201,6 +1247,7 @@ koukai waza analyze_export_types(file: mochi.File, exports: []ScalarExport) -> T
 }
 
 waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) -> TypeAnalysis {
+    kaku arity_shapes = compute_arity_shapes(file);
     kaku arena = type_arena();
     arena.trace[0] = trace;
     kaku function_reachable = reachable_from(file, exports);
@@ -1343,7 +1390,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
         }
         index = index + 1;
     }
-    kaku hints = call_hints(file);
+    kaku hints = call_hints_with_shapes(file, arity_shapes);
     kaku root = 0;
     aida (root < len(exports)) {
         kaku entry = exports[root];
@@ -1362,7 +1409,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
     aida (block_index < len(file.functions)) {
         kaku data = file.instructions;
         moshi (block_index >= 0) { data = file.functions[block_index].instructions; }
-        kaku depths = type_block_depths(file, data, block_index, hints[block_index + 1]);
+        kaku depths = type_block_depths(file, arity_shapes, data, block_index, hints[block_index + 1]);
         moshi (len(depths) == 0) {
             kaku opcode = 1;
             moshi (len(data) > 0) {
@@ -1449,13 +1496,20 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
             kaku stack = type_copy_stack(block.entry[offset]);
             kaku ok = hai;
             kaku expected = type_stack_effect(file, opcode, operand, operand2);
+            moshi (expected < 0) {
+                failed_detail = type_fail(block.function_id, offset, opcode);
+                offset = offset + width;
+                tsuzuku;
+            }
+            kaku expected_push = expected / 65536;
+            kaku expected_need = expected - expected_push * 65536;
             moshi (opcode == 45) {
-                expected[1] = hints[block_index][offset];
-                moshi (expected[1] < 0) {
-                    expected[1] = call_push(file, block.data, offset, operand);
+                expected_push = hints[block_index][offset];
+                moshi (expected_push < 0) {
+                    expected_push = call_push_with_shapes(file, arity_shapes, block.data, offset, operand);
                 }
             }
-            moshi (len(expected) != 2 || len(stack) < expected[0]) {
+            moshi (expected_push < 0 || len(stack) < expected_need) {
                 failed_detail = type_fail(block.function_id, offset, opcode);
                 offset = offset + width;
                 tsuzuku;
@@ -1582,7 +1636,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                 array.push(call_details, type_fail(block.function_id, offset, opcode));
                 array.truncate(stack, first);
                 kaku result = -1;
-                moshi (expected[1] != 0) {
+                moshi (expected_push != 0) {
                     result = type_new(arena, type_unknown);
                     array.push(stack, result);
                 }
@@ -1909,12 +1963,12 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
             }
             moshi (!handled) {
                 kaku effect = type_stack_effect(file, opcode, operand, operand2);
-                kaku pops = effect[0];
+                kaku pushes = effect / 65536;
+                kaku pops = effect - pushes * 65536;
                 aida (pops > 0) {
                     array.truncate(stack, len(stack) - 1);
                     pops = pops - 1;
                 }
-                kaku pushes = effect[1];
                 kaku kind = type_unknown;
                 moshi (opcode == 30 || opcode == 56 || opcode == 57 || opcode == 58 || opcode == 62) { kind = type_array_ref; }
                 moshi (opcode == 38) { kind = type_enum_ref; }
