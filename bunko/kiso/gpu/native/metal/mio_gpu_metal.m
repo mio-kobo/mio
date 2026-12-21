@@ -19,7 +19,12 @@ static uint64_t g_trace_stream_seq = 1;
 
 static inline uint64_t now_monotonic_ns(void) {
     struct timespec ts;
+#if defined(__APPLE__) && defined(CLOCK_UPTIME_RAW)
+    /* 与 MTLCommandBuffer.GPUStartTime / GPUEndTime（uptime 时基）对齐 */
+    clock_gettime(CLOCK_UPTIME_RAW, &ts);
+#else
     clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
@@ -123,7 +128,16 @@ typedef struct {
     int32_t trace_has_op;
     uint64_t trace_op_id;
     uint64_t trace_bytes;
+    /* 仅 GPU_MEM_DEVICE 临时 staging 拷贝路径按需分配，避免 unretained cb 下悬空引用 */
+    NSMutableArray<id<MTLBuffer>> *pending_stages;
 } MioGpuStream;
+
+static inline void stream_retain_stage(MioGpuStream *s, id<MTLBuffer> stage) {
+    if (!s->pending_stages) {
+        s->pending_stages = [[NSMutableArray alloc] init];
+    }
+    [s->pending_stages addObject:stage];
+}
 
 static inline void stream_trace_mark(MioGpuStream *s, int32_t kind, uint64_t bytes) {
     if (!__atomic_load_n(&g_trace_sink, __ATOMIC_RELAXED)) return;
@@ -190,6 +204,8 @@ static int32_t stream_commit_open(MioGpuStream *s, int wait_done) {
     }
     id<MTLCommandBuffer> cb = s->open_cb;
     s->open_cb = nil;
+    NSMutableArray<id<MTLBuffer>> *stages = s->pending_stages;
+    s->pending_stages = nil;
     void *trace_user = NULL;
     MioGpuTraceSink sink = trace_get_sink(&trace_user);
     if (sink && s->trace_has_op) {
@@ -200,6 +216,7 @@ static int32_t stream_commit_open(MioGpuStream *s, int wait_done) {
         uint64_t bytes = s->trace_bytes;
         uint64_t submit_ns = now_monotonic_ns();
         [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            (void)stages;
             MioGpuTraceEvent ev;
             ev.kind = kind;
             ev.backend = GPU_BACKEND_METAL;
@@ -219,6 +236,12 @@ static int32_t stream_commit_open(MioGpuStream *s, int wait_done) {
             }
             ev.bytes = bytes;
             sink(&ev, trace_user);
+        }];
+    } else if (stages) {
+        /* 未开启 trace 时也由 completed handler 强持有 staging buffer 至 GPU 完成 */
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            (void)completed;
+            (void)stages;
         }];
     }
     s->trace_has_op = 0;
@@ -325,6 +348,7 @@ void mio_gpu_stream_destroy(void *stream_ptr) {
         if (!stream_ptr) return;
         MioGpuStream *s = (MioGpuStream *)stream_ptr;
         stream_commit_open(s, 1);
+        s->pending_stages = nil;
         s->last_pso = nil;
         s->queue = nil;
         free(s);
@@ -449,6 +473,7 @@ int32_t mio_gpu_copy_h2d_async(void *stream_ptr, void *dst_ptr, int64_t dst_off,
                                                           length:(NSUInteger)bytes
                                                          options:MTLResourceStorageModeShared];
         if (!stage) return GPU_ERR_OOM;
+        stream_retain_stage(s, stage);
         id<MTLBlitCommandEncoder> blit = stream_ensure_blit(s);
         [blit copyFromBuffer:stage
                 sourceOffset:0
@@ -486,6 +511,7 @@ int32_t mio_gpu_copy_d2h_async(void *stream_ptr, uint8_t *dst, void *src_ptr, in
         id<MTLBuffer> stage = [s->dev->device newBufferWithLength:(NSUInteger)bytes
                                                           options:MTLResourceStorageModeShared];
         if (!stage) return GPU_ERR_OOM;
+        stream_retain_stage(s, stage);
         id<MTLBlitCommandEncoder> blit = stream_ensure_blit(s);
         [blit copyFromBuffer:src->buf
                 sourceOffset:(NSUInteger)src_off
