@@ -374,10 +374,15 @@ teisu runtime_max_storage_bytes = 1073741792;
 teisu runtime_metadata_bytes = 3072;
 
 waza adjust_sp(code: arm64.Assembler, bytes: int64, subtract: bool) -> unit {
+    // Windows 大帧逐段触碰栈页，避免跨过 guard page。
+    kaku probe = subtract && bytes > 4096 && arm64.assembler_label_word(code, "windows_abi") >= 0;
     kaku left = bytes;
     aida (left > 0) {
         kaku part = left; moshi (part > 4080) { part = 4080; }
-        moshi (subtract) { emit(code, arm64.sub_imm_x(31, 31, part, iie)); }
+        moshi (subtract) {
+            emit(code, arm64.sub_imm_x(31, 31, part, iie));
+            moshi (probe) { emit(code, arm64.str_x(31, 31, 0)); }
+        }
         sore { emit(code, arm64.add_imm_x(31, 31, part, iie)); }
         left = left - part;
     }
@@ -2292,8 +2297,7 @@ waza emit_function_prologue(code: arm64.Assembler, function: mochi.Function) -> 
     emit(code, arm64.stp_pre_x(19, 20, 31, -16));
     emit(code, arm64.stp_pre_x(21, 22, 31, -16));
     emit(code, arm64.stp_pre_x(25, 26, 31, -16));
-    emit(code, arm64.sub_imm_x(31, 31, 4080, iie));
-    emit(code, arm64.sub_imm_x(31, 31, 2048, iie));
+    adjust_sp(code, 6128, hai);
     emit(code, arm64.add_imm_x(21, 31, 2048, iie));
     emit(code, arm64.add_imm_x(19, 21, 2048, iie));
     emit(code, arm64.movz_x(20, 0, 0));
