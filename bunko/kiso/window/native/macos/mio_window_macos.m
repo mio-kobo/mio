@@ -371,7 +371,7 @@ void *mio_window_create(
 
         CALayer *software_layer = [CALayer layer];
         software_layer.contentsGravity = kCAGravityResize;
-        software_layer.magnificationFilter = kCAFilterNearest;
+        software_layer.magnificationFilter = kCAFilterLinear;
         software_layer.minificationFilter = kCAFilterLinear;
         view.layer = software_layer;
 
@@ -852,6 +852,9 @@ int64_t mio_window_raster_text_rgba(
         CGContextSetTextPosition(ctx, 0.0, baseline_y);
         CGContextSetShouldAntialias(ctx, true);
         CGContextSetAllowsFontSmoothing(ctx, true);
+        CGContextSetShouldSmoothFonts(ctx, true);
+        CGContextSetAllowsFontSubpixelPositioning(ctx, true);
+        CGContextSetShouldSubpixelPositionFonts(ctx, true);
         CTLineDraw(line, ctx);
 
         CFRelease(line);

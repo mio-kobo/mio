@@ -74,12 +74,35 @@ waza draw_text(
     kaesu drawn_w;
 }
 
+waza get_scale(win: cptr) -> float64 {
+    kaku s = window.mio_window_scale_factor(win);
+    moshi (s <= 0.0) {
+        kaesu 1.0;
+    }
+    kaesu s;
+}
+
+waza sc(v: int64, scale: float64) -> int64 {
+    kaesu int64(float64(v) * scale + 0.5);
+}
+
+waza create_scaled_fb(win: cptr, logical_w: int64, logical_h: int64, scale: float64) -> gui.Framebuffer {
+    kaku fbw = window.mio_window_fb_width(win);
+    kaku fbh = window.mio_window_fb_height(win);
+    moshi (fbw <= 0 || fbh <= 0) {
+        fbw = sc(logical_w, scale);
+        fbh = sc(logical_h, scale);
+    }
+    kaesu gui.fb_create(fbw, fbh);
+}
+
 waza draw_button(
     fb: gui.Framebuffer,
     scratch: gui.Framebuffer,
     btn: gui.Button,
     label: string,
-    accent: bool
+    accent: bool,
+    scale: float64
 ) -> unit {
     kaku bg_r = 255;
     kaku bg_g = 255;
@@ -128,12 +151,16 @@ waza draw_button(
         } }
     }
 
+    kaku bx = sc(btn.rect.x, scale);
+    kaku by = sc(btn.rect.y, scale);
+    kaku bw = sc(btn.rect.w, scale);
+    kaku bh = sc(btn.rect.h, scale);
     gui.fb_fill_panel(
         fb,
-        btn.rect.x,
-        btn.rect.y,
-        btn.rect.w,
-        btn.rect.h,
+        bx,
+        by,
+        bw,
+        bh,
         bg_r,
         bg_g,
         bg_b,
@@ -143,7 +170,17 @@ waza draw_button(
         bd_b,
         255
     );
-    draw_text(fb, scratch, label, 14.0, tx_r, tx_g, tx_b, btn.rect.x + 14, btn.rect.y + 10);
+    draw_text(
+        fb,
+        scratch,
+        label,
+        14.0 * scale,
+        tx_r,
+        tx_g,
+        tx_b,
+        bx + sc(14, scale),
+        by + sc(10, scale)
+    );
 }
 
 waza create_companion_window(main_win: cptr, always_on_top: bool) -> cptr {
@@ -249,9 +286,22 @@ waza main() -> unit {
         window.mio_tray_set_menu(tray, tray_menu);
     }
 
-    kaku fb1 = gui.fb_create(main_w, main_h);
-    kaku fb2 = gui.fb_create(360, 190);
-    kaku text_scratch = gui.fb_create(460, 32);
+    kaku scale1 = get_scale(win1);
+    kaku scale2 = scale1;
+    moshi (win2 != cptr(0)) {
+        scale2 = get_scale(win2);
+    }
+    kaku scratch_scale = scale1;
+    moshi (scale2 > scratch_scale) {
+        scratch_scale = scale2;
+    }
+
+    kaku fb1 = create_scaled_fb(win1, main_w, main_h, scale1);
+    kaku fb2 = gui.fb_create(sc(360, scale2), sc(190, scale2));
+    moshi (win2 != cptr(0)) {
+        fb2 = create_scaled_fb(win2, 360, 190, scale2);
+    }
+    kaku text_scratch = gui.fb_create(sc(480, scratch_scale), sc(36, scratch_scale));
 
     kaku ui = gui.ui_context_new();
     kaku btn_toggle_top = gui.button_new(1, 32, 168, 210, 40);
@@ -273,8 +323,20 @@ waza main() -> unit {
             } sore { moshi (ev1 == window.MIO_EV_RESIZE) {
                 kaku nw = window.mio_event_w(win1);
                 kaku nh = window.mio_event_h(win1);
-                moshi (nw > 0 && nh > 0 && (nw != fb1.width || nh != fb1.height)) {
-                    fb1 = gui.fb_create(nw, nh);
+                scale1 = get_scale(win1);
+                kaku nfbw1 = window.mio_window_fb_width(win1);
+                kaku nfbh1 = window.mio_window_fb_height(win1);
+                moshi (nfbw1 <= 0 || nfbh1 <= 0) {
+                    nfbw1 = sc(nw, scale1);
+                    nfbh1 = sc(nh, scale1);
+                }
+                moshi (nfbw1 > 0 && nfbh1 > 0 && (nfbw1 != fb1.width || nfbh1 != fb1.height)) {
+                    fb1 = gui.fb_create(nfbw1, nfbh1);
+                }
+                kaku req_sw1 = sc(480, scale1);
+                kaku req_sh1 = sc(36, scale1);
+                moshi (req_sw1 > text_scratch.width || req_sh1 > text_scratch.height) {
+                    text_scratch = gui.fb_create(req_sw1, req_sh1);
                 }
             } sore { moshi (ev1 == window.MIO_EV_MENU_ITEM) {
                 kaku mid1 = window.mio_event_key(win1);
@@ -317,8 +379,20 @@ waza main() -> unit {
                 } sore { moshi (ev2 == window.MIO_EV_RESIZE) {
                     kaku nw2 = window.mio_event_w(win2);
                     kaku nh2 = window.mio_event_h(win2);
-                    moshi (nw2 > 0 && nh2 > 0 && (nw2 != fb2.width || nh2 != fb2.height)) {
-                        fb2 = gui.fb_create(nw2, nh2);
+                    scale2 = get_scale(win2);
+                    kaku nfbw2 = window.mio_window_fb_width(win2);
+                    kaku nfbh2 = window.mio_window_fb_height(win2);
+                    moshi (nfbw2 <= 0 || nfbh2 <= 0) {
+                        nfbw2 = sc(nw2, scale2);
+                        nfbh2 = sc(nh2, scale2);
+                    }
+                    moshi (nfbw2 > 0 && nfbh2 > 0 && (nfbw2 != fb2.width || nfbh2 != fb2.height)) {
+                        fb2 = gui.fb_create(nfbw2, nfbh2);
+                    }
+                    kaku req_sw2 = sc(480, scale2);
+                    kaku req_sh2 = sc(36, scale2);
+                    moshi (req_sw2 > text_scratch.width || req_sh2 > text_scratch.height) {
+                        text_scratch = gui.fb_create(req_sw2, req_sh2);
                     }
                     ev2 = window.mio_window_poll_event(win2);
                 } sore { moshi (ev2 == window.MIO_EV_MENU_ITEM) {
@@ -378,6 +452,15 @@ waza main() -> unit {
             click_count = click_count + 1;
             moshi (win2 == cptr(0)) {
                 win2 = create_companion_window(win1, top_enabled);
+                moshi (win2 != cptr(0)) {
+                    scale2 = get_scale(win2);
+                    fb2 = create_scaled_fb(win2, 360, 190, scale2);
+                    kaku req_sw_r = sc(480, scale2);
+                    kaku req_sh_r = sc(36, scale2);
+                    moshi (req_sw_r > text_scratch.width || req_sh_r > text_scratch.height) {
+                        text_scratch = gui.fb_create(req_sw_r, req_sh_r);
+                    }
+                }
             } sore {
                 kaku mx = window.mio_window_pos_x(win1);
                 kaku my = window.mio_window_pos_y(win1);
@@ -388,10 +471,10 @@ waza main() -> unit {
             }
         }
 
-        // 渲染主窗口（晴空露台 0px 直角规范）
+        // 渲染主窗口（晴空露台 0px 直角规范，按物理像素比例渲染）
         gui.fb_clear(fb1, 248, 250, 252, 255);
-        gui.fb_fill_panel(fb1, 16, 16, fb1.width - 32, fb1.height - 32, 255, 255, 255, 255, 203, 213, 225, 255);
-        draw_text(fb1, text_scratch, "Mio v2.3 活体编程 · 双窗口控制台", 18.0, 15, 23, 42, 32, 36);
+        gui.fb_fill_panel(fb1, sc(16, scale1), sc(16, scale1), fb1.width - sc(32, scale1), fb1.height - sc(32, scale1), 255, 255, 255, 255, 203, 213, 225, 255);
+        draw_text(fb1, text_scratch, "Mio v2.3 活体编程 · 双窗口控制台", 18.0 * scale1, 15, 23, 42, sc(32, scale1), sc(36, scale1));
 
         kaku status_line = "副窗口状态：已关闭";
         moshi (win2 != cptr(0)) {
@@ -404,28 +487,28 @@ waza main() -> unit {
                 string.concat(string.concat(", ", int_to_string(wy)), ")")
             );
         }
-        draw_text(fb1, text_scratch, status_line, 14.0, 71, 85, 105, 32, 82);
-        draw_text(fb1, text_scratch, string.concat("mio_window_set_always_on_top(win2, flag)  // clicks=", int_to_string(click_count)), 12.0, 100, 116, 139, 32, 118);
+        draw_text(fb1, text_scratch, status_line, 14.0 * scale1, 71, 85, 105, sc(32, scale1), sc(82, scale1));
+        draw_text(fb1, text_scratch, string.concat("mio_window_set_always_on_top(win2, flag)  // clicks=", int_to_string(click_count)), 12.0 * scale1, 100, 116, 139, sc(32, scale1), sc(118, scale1));
 
         kaku top_btn_text = "切换副窗口：置顶开";
         moshi (top_enabled) {
             top_btn_text = "切换副窗口：置顶关";
         }
-        draw_button(fb1, text_scratch, btn_toggle_top, top_btn_text, top_enabled);
+        draw_button(fb1, text_scratch, btn_toggle_top, top_btn_text, top_enabled, scale1);
 
         kaku reset_btn_text = "重置副窗口位置";
         moshi (win2 == cptr(0)) {
             reset_btn_text = "重新打开副窗口";
         }
-        draw_button(fb1, text_scratch, btn_reset_win2, reset_btn_text, iie);
+        draw_button(fb1, text_scratch, btn_reset_win2, reset_btn_text, iie, scale1);
 
-        draw_text(fb1, text_scratch, "提示：Cmd+T / 菜单 / 托盘 ✦ Mio 切换置顶，Cmd+Q 或 Esc 退出。", 12.0, 100, 116, 139, 32, 236);
+        draw_text(fb1, text_scratch, "提示：Cmd+T / 菜单 / 托盘 ✦ Mio 切换置顶，Cmd+Q 或 Esc 退出。", 12.0 * scale1, 100, 116, 139, sc(32, scale1), sc(236, scale1));
         window.mio_window_present_rgba(win1, fb1.pixels, fb1.width, fb1.height, fb1.stride);
 
         // 渲染副窗口
         moshi (win2 != cptr(0)) {
             gui.fb_clear(fb2, 241, 245, 249, 255);
-            gui.fb_fill_panel(fb2, 12, 12, fb2.width - 24, fb2.height - 24, 255, 255, 255, 255, 203, 213, 225, 255);
+            gui.fb_fill_panel(fb2, sc(12, scale2), sc(12, scale2), fb2.width - sc(24, scale2), fb2.height - sc(24, scale2), 255, 255, 255, 255, 203, 213, 225, 255);
             kaku badge_r = 37;
             kaku badge_g = 99;
             kaku badge_b = 235;
@@ -436,18 +519,18 @@ waza main() -> unit {
                 badge_b = 139;
                 badge_txt = "普通层级 (NSNormalWindowLevel)";
             }
-            gui.fb_fill_rect(fb2, 12, 12, fb2.width - 24, 4, badge_r, badge_g, badge_b, 255);
+            gui.fb_fill_rect(fb2, sc(12, scale2), sc(12, scale2), fb2.width - sc(24, scale2), sc(4, scale2), badge_r, badge_g, badge_b, 255);
 
             kaku wx2 = window.mio_window_pos_x(win2);
             kaku wy2 = window.mio_window_pos_y(win2);
-            draw_text(fb2, text_scratch, "副窗口 · 拖动我测试遮挡", 16.0, 15, 23, 42, 26, 30);
-            draw_text(fb2, text_scratch, badge_txt, 13.0, badge_r, badge_g, badge_b, 26, 68);
+            draw_text(fb2, text_scratch, "副窗口 · 拖动我测试遮挡", 16.0 * scale2, 15, 23, 42, sc(26, scale2), sc(30, scale2));
+            draw_text(fb2, text_scratch, badge_txt, 13.0 * scale2, badge_r, badge_g, badge_b, sc(26, scale2), sc(68, scale2));
             kaku coord_line = string.concat(
                 string.concat("屏幕坐标: x=", int_to_string(wx2)),
                 string.concat("  y=", int_to_string(wy2))
             );
-            draw_text(fb2, text_scratch, coord_line, 13.0, 71, 85, 105, 26, 104);
-            draw_text(fb2, text_scratch, "关闭本窗口不会退出主控制台", 12.0, 100, 116, 139, 26, 140);
+            draw_text(fb2, text_scratch, coord_line, 13.0 * scale2, 71, 85, 105, sc(26, scale2), sc(104, scale2));
+            draw_text(fb2, text_scratch, "关闭本窗口不会退出主控制台", 12.0 * scale2, 100, 116, 139, sc(26, scale2), sc(140, scale2));
             window.mio_window_present_rgba(win2, fb2.pixels, fb2.width, fb2.height, fb2.stride);
         }
     }
