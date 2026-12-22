@@ -4,7 +4,14 @@
 
 # Changelog
 
-## 2.2.0 — Unreleased
+## 2.2.1
+
+- Added optional tsundere translations for zh-CN and ja-JP, including `i18n.text` lookups and generated catalogs. (#211)
+- Fixed Unicode output in Windows native console help. (#211)
+- Fixed generic inference for array literals and nullable type parameters, and prevented FIFO hangs in Shio manifest and source handling. (#212)
+- Documented CUDA Layer 0 hardware probes, failure-detection evidence and H200 NVL and B300 benchmarks. (#233)
+
+## 2.2.0
 
 - Release preparation can list bootstrap profiles with `bootstrap.py --list`. Core and Full release archives target macOS ARM64, Linux AMD64 and Windows AMD64.
 - Both compilers now check mutable sends and worker captures even in programs without `yuzuru`. Test the result flag before binding a returned or received mutable payload for forwarding. [Thread migration guide](docs/concurrency.md#using-threads-in-220)

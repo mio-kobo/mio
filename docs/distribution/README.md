@@ -56,7 +56,7 @@ release ID, asset ID, asset name and SHA-256.
 * `native-v21` is the reviewed seed for the v2.1.x maintenance line
   (`2.1.1 <= version < 2.2.0`).
 * `gf4` is retained only for the historical v2.1.0 evidence format.
-* Mio 2.2.0 has a separate reviewed `native-v21` entry. List the registered ranges with
+* Mio 2.2.0 and 2.2.1 each have a separate reviewed `native-v21` entry. List the registered ranges with
   `python3 scripts/distribution/bootstrap.py --list` or select a stable release with
   `--version 2.2.0`. The two options are mutually exclusive.
 * Later releases (including 2.2.1 and 3.0.0) have no profile until
@@ -202,7 +202,7 @@ release's source commit. It then verifies the signed release evidence and every
 asset digest before generating Homebrew formulae, WinGet manifests, Chocolatey
 packages and APT packages.
 
-The workflow supports a `release: published` event and a manual dry run. A dry
+The workflow supports a `release: published` event and a manual dry run. On the verified archive branch, manual dispatch can explicitly opt in to APT and Homebrew proposals with `propose_packages=true`; Chocolatey submission requires the separate `submit_chocolatey=true` input and its moderation checks. A dry
 run never publishes. Publication jobs stay behind the `package-managers` and
 `chocolatey-community` environments, required reviewers and the
 `MIO_PACKAGE_PUBLISH_ENABLED` / `MIO_CHOCOLATEY_PUBLISH_ENABLED` repository

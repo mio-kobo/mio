@@ -41,7 +41,8 @@ bunko_matrix = load("ci_bunko_matrix", HERE / "bunko_matrix.py")
 class ContractTests(unittest.TestCase):
     def test_native_cli_version_matches_checkout_or_distribution(self):
         cases = (
-            (None, "2.2.0-dev", "PASS"),
+            (None, "2.2.0", "PASS"),
+            (None, "2.2.0-dev", "FAIL"),
             (None, "2.1.2-dev", "FAIL"),
             ("2.2.0-pr.0123456789ab", "2.2.0-pr.0123456789ab", "PASS"),
             ("2.2.0-pr.0123456789ab", "2.2.0-pr.0123456789ac", "FAIL"),

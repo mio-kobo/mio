@@ -35,6 +35,8 @@ PROFILE_RANGES = (
     # Full and Core fixed points and evidence. Later versions need review.
     dict(kind=NATIVE_V21, minimum=(2, 2, 0), below=(2, 2, 1),
          reason='reviewed native v2.1 bootstrap seed for Mio 2.2.0'),
+    dict(kind=NATIVE_V21, minimum=(2, 2, 1), below=(2, 2, 2),
+         reason='reviewed native v2.1 bootstrap seed for Mio 2.2.1'),
 )
 
 

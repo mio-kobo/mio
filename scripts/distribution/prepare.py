@@ -35,7 +35,7 @@ FULL_ACCESSORS = ('koukai waza available() -> bool { kaesu data_available(); }\n
 EMBEDDED_AOT_PACKAGES = {'arm64', 'cabi', 'elf', 'macho', 'x86_64'}
 SOURCE_VERSION = re.compile(
     r'mio v(?P<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))'
-    r'(?P<suffix>-[A-Za-z0-9.]+)? \(pure Mio Native AOT; [^)\n]*\)')
+    r'(?P<suffix>-[A-Za-z0-9.]+)? \(pure Mio Native AOT(?:; [^)\n]*)?\)')
 
 
 def source_version(text):
