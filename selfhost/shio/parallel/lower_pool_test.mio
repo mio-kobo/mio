@@ -1,0 +1,44 @@
+yobu "kiso/aot/lower";
+yobu "kiso/aot/macho";
+yobu "kiso/aot/sign";
+yobu "kiso/encoding/mochi";
+yobu "kiso/testing";
+yobu "selfhost/frontend";
+
+waza image(result: lower.LowerResult) -> []uint8 {
+    testing.expect(result.error == mu, "lowering succeeds");
+    kaku linked = macho.executable(macho.ImageSpec {
+        words: result.words, constants: result.constants,
+        globals: result.globals, patches: result.patches
+    });
+    testing.expect(linked.error == mu, "linking succeeds");
+    kaku signed = sign.adhoc(linked.bytes);
+    testing.expect(signed.error == "", "signing succeeds");
+    kaesu signed.bytes;
+}
+
+waza test_parallel_macho_matches_serial() -> unit {
+    kaku checked = frontend.compile_source(".", "tests/shio/lower_witness.mio", "bunko");
+    testing.expect(checked.error == "", checked.error);
+    kaku decoded = mochi.decode(checked.bytes);
+    kaku file = decoded.value;
+    testing.expect(file != mu, "Mochi decodes");
+    moshi (file == mu) { kaesu; }
+    kaku mode = 0;
+    aida (mode < 2) {
+        kaku stress = mode == 1;
+        kaku serial = image(lower.compile_with_heap(file, 1073741824, stress));
+        kaku result = lower_darwin_parallel(checked.bytes, file, 1073741824, stress, 2);
+        testing.expect(result.used_workers == 2, "two workers emitted chunks");
+        kaku parallel_bytes = image(result.lowered);
+        testing.expect(len(serial) == len(parallel_bytes) && len(serial) > 0, "Mach-O image sizes match");
+        kaku i = 0;
+        kaku same = len(serial) == len(parallel_bytes);
+        aida (same && i < len(serial)) {
+            same = serial[i] == parallel_bytes[i];
+            i = i + 1;
+        }
+        testing.expect(same, "signed Mach-O is byte-identical");
+        mode = mode + 1;
+    }
+}
