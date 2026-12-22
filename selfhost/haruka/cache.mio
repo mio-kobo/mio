@@ -1,0 +1,127 @@
+yobu "kiso/array";
+yobu "kiso/convert";
+yobu "kiso/encoding/json";
+yobu "kiso/fs";
+yobu "kiso/string";
+
+// 规则表条目（按 (cpu_profile, task_key) 索引，供 bunko/kiso/aot/ 后续查表）
+koukai kata RuleEntry {
+    cpu_profile: string;
+    task_key: string;
+    original_seq: string;
+    replacement_seq: string;
+    canonical_hash: string;
+    speedup_milli: int64; // 1030 代表 1.030x
+    z3_proven: bool;
+}
+
+koukai kata RuleStore {
+    entries: []RuleEntry;
+}
+
+koukai waza new_rule_store() -> RuleStore {
+    kaesu RuleStore { entries: [] };
+}
+
+koukai waza find_rule(store: RuleStore, cpu_profile: string, task_key: string) -> RuleEntry? {
+    kaku i = 0;
+    aida (i < len(store.entries)) {
+        kaku e = store.entries[i];
+        moshi (e.cpu_profile == cpu_profile && e.task_key == task_key) {
+            kaesu e;
+        }
+        i = i + 1;
+    }
+    kaesu mu;
+}
+
+koukai waza put_rule(store: RuleStore, entry: RuleEntry) -> unit {
+    kaku i = 0;
+    aida (i < len(store.entries)) {
+        kaku e = store.entries[i];
+        moshi (e.cpu_profile == entry.cpu_profile && e.task_key == entry.task_key) {
+            store.entries[i] = entry;
+            kaesu;
+        }
+        i = i + 1;
+    }
+    array.push(store.entries, entry);
+}
+
+// 编码为紧凑版本化 JSON 数组（与 selfhost/shio/ledger.mio 风格一致）
+koukai waza encode_rules(store: RuleStore) -> []uint8 {
+    kaku out = string.new_builder();
+    string.write_string(out, "[1");
+    kaku i = 0;
+    aida (i < len(store.entries)) {
+        kaku e = store.entries[i];
+        kaku z3_flag = 0;
+        moshi (e.z3_proven) { z3_flag = 1; }
+        string.write_string(out, ",\n[");
+        string.write_string(out, json.quote(e.cpu_profile));
+        string.write_string(out, ",");
+        string.write_string(out, json.quote(e.task_key));
+        string.write_string(out, ",");
+        string.write_string(out, json.quote(e.original_seq));
+        string.write_string(out, ",");
+        string.write_string(out, json.quote(e.replacement_seq));
+        string.write_string(out, ",");
+        string.write_string(out, json.quote(e.canonical_hash));
+        string.write_string(out, ",");
+        string.write_string(out, convert.format_int(e.speedup_milli));
+        string.write_string(out, ",");
+        string.write_string(out, convert.format_int(z3_flag));
+        string.write_string(out, "]");
+        i = i + 1;
+    }
+    string.write_string(out, "]\n");
+    kaesu string.to_bytes(string.builder_string(out));
+}
+
+koukai waza decode_rules(data: []uint8) -> RuleStore? {
+    kaku doc = json.parse(data);
+    moshi (doc.error != "" || doc.root < 0) { kaesu mu; }
+    kaku root = doc.values[doc.root];
+    moshi (root.kind != 4 || len(root.children) == 0) { kaesu mu; }
+    kaku version = json.integer(doc, root.children[0]);
+    moshi (version == mu) { kaesu mu; }
+    moshi (version != 1) { kaesu mu; }
+    kaku store = new_rule_store();
+    kaku i = 1;
+    aida (i < len(root.children)) {
+        kaku row = doc.values[root.children[i]];
+        moshi (row.kind != 4 || len(row.children) != 7) { kaesu mu; }
+        kaku speedup = json.integer(doc, row.children[5]);
+        kaku z3_flag = json.integer(doc, row.children[6]);
+        moshi (speedup == mu) { kaesu mu; }
+        moshi (z3_flag == mu) { kaesu mu; }
+        moshi (doc.values[row.children[0]].kind != 3 ||
+               doc.values[row.children[1]].kind != 3 ||
+               doc.values[row.children[2]].kind != 3 ||
+               doc.values[row.children[3]].kind != 3 ||
+               doc.values[row.children[4]].kind != 3) {
+            kaesu mu;
+        }
+        array.push(store.entries, RuleEntry {
+            cpu_profile: json.text(doc, row.children[0]),
+            task_key: json.text(doc, row.children[1]),
+            original_seq: json.text(doc, row.children[2]),
+            replacement_seq: json.text(doc, row.children[3]),
+            canonical_hash: json.text(doc, row.children[4]),
+            speedup_milli: speedup,
+            z3_proven: z3_flag != 0
+        });
+        i = i + 1;
+    }
+    kaesu store;
+}
+
+koukai waza read_rules(path: string) -> RuleStore? {
+    kaku file = fs.read_all(path);
+    moshi (file.error != mu) { kaesu mu; }
+    kaesu decode_rules(file.data);
+}
+
+koukai waza write_rules(path: string, store: RuleStore) -> bool {
+    kaesu fs.write_all(path, encode_rules(store)).error == mu;
+}

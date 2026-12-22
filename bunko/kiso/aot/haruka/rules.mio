@@ -1,0 +1,93 @@
+yobu "kiso/array";
+yobu "kiso/encoding/json";
+yobu "kiso/fs";
+
+// 与 selfhost/haruka/cache.mio 版本 1 格式严格一致的只读 peephole 规则条目
+koukai kata Rule {
+    cpu_profile: string;
+    task_key: string;
+    original_seq: string;
+    replacement_seq: string;
+    canonical_hash: string;
+    speedup_milli: int64; // 1030 表示 1.030x
+    z3_proven: bool;
+}
+
+// 默认关闭（opt-in）的只读规则表句柄
+koukai kata RuleTable {
+    enabled: bool;
+    cpu_profile: string;
+    entries: []Rule;
+}
+
+koukai waza MIN_SPEEDUP_MILLI() -> int64 { kaesu 1030; }
+
+koukai waza disabled_table() -> RuleTable {
+    kaesu RuleTable { enabled: iie, cpu_profile: "", entries: [] };
+}
+
+// 仅从版本 1 紧凑 JSON 字节流解码（零外部依赖）
+koukai waza decode_rule_table(data: []uint8, cpu_profile: string, enabled: bool) -> RuleTable {
+    moshi (!enabled) { kaesu disabled_table(); }
+    kaku doc = json.parse(data);
+    moshi (doc.error != "" || doc.root < 0) { kaesu disabled_table(); }
+    kaku root = doc.values[doc.root];
+    moshi (root.kind != 4 || len(root.children) == 0) { kaesu disabled_table(); }
+    kaku version = json.integer(doc, root.children[0]);
+    moshi (version == mu) { kaesu disabled_table(); }
+    moshi (version != 1) { kaesu disabled_table(); }
+
+    kaku entries: []Rule = [];
+    kaku i = 1;
+    aida (i < len(root.children)) {
+        kaku row = doc.values[root.children[i]];
+        moshi (row.kind != 4 || len(row.children) != 7) { kaesu disabled_table(); }
+        kaku speedup = json.integer(doc, row.children[5]);
+        kaku z3_flag = json.integer(doc, row.children[6]);
+        moshi (speedup == mu) { kaesu disabled_table(); }
+        moshi (z3_flag == mu) { kaesu disabled_table(); }
+        moshi (doc.values[row.children[0]].kind != 3 ||
+               doc.values[row.children[1]].kind != 3 ||
+               doc.values[row.children[2]].kind != 3 ||
+               doc.values[row.children[3]].kind != 3 ||
+               doc.values[row.children[4]].kind != 3) {
+            kaesu disabled_table();
+        }
+        array.push(entries, Rule {
+            cpu_profile: json.text(doc, row.children[0]),
+            task_key: json.text(doc, row.children[1]),
+            original_seq: json.text(doc, row.children[2]),
+            replacement_seq: json.text(doc, row.children[3]),
+            canonical_hash: json.text(doc, row.children[4]),
+            speedup_milli: speedup,
+            z3_proven: z3_flag != 0
+        });
+        i = i + 1;
+    }
+    kaesu RuleTable { enabled: hai, cpu_profile: cpu_profile, entries: entries };
+}
+
+// 显式开启（enabled == hai）且 path 非空时才读取文件；默认关闭，零 I/O
+koukai waza load_rules_opt_in(path: string, cpu_profile: string, enabled: bool) -> RuleTable {
+    moshi (!enabled || path == "") { kaesu disabled_table(); }
+    kaku file = fs.read_all(path);
+    moshi (file.error != mu) { kaesu disabled_table(); }
+    kaesu decode_rule_table(file.data, cpu_profile, hai);
+}
+
+// 只读门禁匹配：必须同时满足 enabled、cpu_profile 一致、z3_proven、speedup_milli >= 1030
+koukai waza match_rule(table: RuleTable, task_key: string) -> Rule? {
+    moshi (!table.enabled) { kaesu mu; }
+    kaku i = 0;
+    aida (i < len(table.entries)) {
+        kaku r = table.entries[i];
+        moshi (r.cpu_profile == table.cpu_profile &&
+               r.task_key == task_key &&
+               r.z3_proven &&
+               r.speedup_milli >= MIN_SPEEDUP_MILLI()) {
+            kaesu r;
+        }
+        i = i + 1;
+    }
+    kaesu mu;
+}

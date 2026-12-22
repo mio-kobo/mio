@@ -1,0 +1,186 @@
+yobu "kiso/string";
+yobu "kiso/testing";
+
+waza test_isa_round_trip_and_abs_boundaries() -> unit {
+    kaku orig = pack_insn(OP_SAR(), 2, 0, hai, 3);
+    kaku d = decode_insn(orig);
+    testing.expect(
+        d.op == OP_SAR() && d.dst == 2 && d.src1 == 0 && d.use_imm && d.rhs == 3,
+        "pack/decode sar r2, r0, #63"
+    );
+    testing.expect(pack_insn(d.op, d.dst, d.src1, d.use_imm, d.rhs) == orig, "insn round trip");
+    testing.expect(disasm_insn(d) == "sar r2, r0, #63", "disasm sar");
+
+    kaku cmp_i = decode_insn(pack_insn(OP_CMP_LT(), 0, 0, hai, 0));
+    testing.expect(disasm_insn(cmp_i) == "cmp r0, #0", "disasm cmp");
+    kaku cneg_i = decode_insn(pack_insn(OP_CNEG(), 0, 0, iie, 0));
+    testing.expect(disasm_insn(cneg_i) == "cneg r0, r0, lt", "disasm cneg");
+
+    // abs_i64 核心边界：0, 1, -1, INT64_MAX, INT64_MIN（二补码回绕）
+    kaku seq_xor_sub = [
+        pack_insn(OP_SAR(), 2, 0, hai, 3),
+        pack_insn(OP_XOR(), 3, 0, iie, 2),
+        pack_insn(OP_SUB(), 0, 3, iie, 2)
+    ];
+    kaku seq_cneg = [
+        pack_insn(OP_CMP_LT(), 0, 0, hai, 0),
+        pack_insn(OP_CNEG(), 0, 0, iie, 0)
+    ];
+    kaku zero = Word64 { hi: 0, lo: 0 };
+    kaku imax: int64 = 9223372036854775807;
+    kaku imin: int64 = -9223372036854775807 - 1;
+    kaku cases = [0, 1, -1, 42, -42, imax, imin];
+    kaku i = 0;
+    aida (i < len(cases)) {
+        kaku x = w64_from_i64(cases[i]);
+        kaku want = abs_i64_spec(x);
+        testing.expect(w64_eq(exec_seq(seq_xor_sub, x, zero), want), "xor/sub abs boundary");
+        testing.expect(w64_eq(exec_seq(seq_cneg, x, zero), want), "cmp/cneg abs boundary");
+        i = i + 1;
+    }
+    kaku imin_w = w64_from_i64(imin);
+    testing.expect(w64_eq(abs_i64_spec(imin_w), imin_w), "INT64_MIN wraps to itself");
+}
+
+waza test_canon_dce_copy_prop_idempotent_and_hash() -> unit {
+    // 1. cand_9 类死 mul 的 DCE 清除
+    kaku with_dead_mul = [
+        pack_insn(OP_SAR(), 2, 0, hai, 3),
+        pack_insn(OP_XOR(), 3, 0, iie, 2),
+        pack_insn(OP_MUL(), 1, 3, hai, 4),
+        pack_insn(OP_SUB(), 0, 3, iie, 2)
+    ];
+    kaku r_dce = canonicalize(with_dead_mul);
+    testing.expect(len(r_dce.insns) == 3 && r_dce.dead_removed >= 1, "dead mul removed by DCE");
+
+    // 2. mov r0, r3 复写传播与目标下沉
+    kaku with_tail_mov = [
+        pack_insn(OP_SAR(), 2, 0, hai, 3),
+        pack_insn(OP_XOR(), 3, 0, iie, 2),
+        pack_insn(OP_SUB(), 3, 3, iie, 2),
+        pack_insn(OP_MOV(), 0, 3, iie, 0)
+    ];
+    kaku r_mov = canonicalize(with_tail_mov);
+    testing.expect(len(r_mov.insns) == 3, "redundant mov r0, r3 eliminated");
+    testing.expect(decode_insn(r_mov.insns[2]).dst == 0, "sub sunk into r0");
+
+    // 3. 连续两条 or r2, r2, #1 幂等折叠
+    kaku with_dup_or = [
+        pack_insn(OP_SAR(), 2, 0, hai, 3),
+        pack_insn(OP_OR(), 2, 2, hai, 1),
+        pack_insn(OP_OR(), 2, 2, hai, 1),
+        pack_insn(OP_MUL(), 0, 0, iie, 2)
+    ];
+    kaku r_idemp = canonicalize(with_dup_or);
+    testing.expect(len(r_idemp.insns) == 3 && r_idemp.dead_removed >= 1, "idempotent or folded");
+
+    // 4. 对称 r2/r3 临时寄存器重编号 + 交换律操作数排序 -> 规范哈希一致
+    kaku sym_a = [
+        pack_insn(OP_SAR(), 2, 0, hai, 3),
+        pack_insn(OP_ADD(), 3, 0, iie, 2),
+        pack_insn(OP_XOR(), 0, 2, iie, 3)
+    ];
+    kaku sym_b = [
+        pack_insn(OP_SAR(), 3, 0, hai, 3),
+        pack_insn(OP_ADD(), 2, 3, iie, 0),
+        pack_insn(OP_XOR(), 0, 2, iie, 3)
+    ];
+    kaku ra = canonicalize(sym_a);
+    kaku rb = canonicalize(sym_b);
+    testing.expect(w64_eq(ra.hash, rb.hash), "symmetric r2/r3 canonical hash matches");
+    testing.expect(len(string.to_bytes(w64_hex(ra.hash))) == 16, "fnv1a64 hex length");
+}
+
+waza test_smt_generation() -> unit {
+    kaku cand = [
+        pack_insn(OP_SAR(), 2, 0, hai, 3),
+        pack_insn(OP_XOR(), 3, 0, iie, 2),
+        pack_insn(OP_SUB(), 0, 3, iie, 2)
+    ];
+    kaku q = build_equiv_query(abs_i64_smt_spec(), cand);
+    testing.expect(string.contains(q, "(set-logic QF_BV)"), "SMT logic header");
+    testing.expect(string.contains(q, "(bvashr r0"), "SMT ashift right");
+    testing.expect(string.contains(q, "(bvxor "), "SMT xor");
+    testing.expect(string.contains(q, "(bvsub "), "SMT sub");
+    testing.expect(string.contains(q, "(assert (not (= spec cand)))"), "SMT equivalence assertion");
+    testing.expect(string.contains(q, "(check-sat)"), "SMT check-sat");
+
+    kaku cneg_cand = [
+        pack_insn(OP_CMP_LT(), 0, 0, hai, 0),
+        pack_insn(OP_CNEG(), 0, 0, iie, 0)
+    ];
+    kaku q2 = build_equiv_query(abs_i64_smt_spec(), cneg_cand);
+    testing.expect(string.contains(q2, "(bvslt r0 (_ bv0 64))"), "SMT cmp_lt");
+    testing.expect(string.contains(q2, "(ite f0 (bvneg r0) r0)"), "SMT cneg ite");
+}
+
+waza test_search_finds_abs_solution() -> unit {
+    kaku tests = build_abs_i64_tests(64, Word64 { hi: 125829120, lo: 54043195 });
+    testing.expect(len(tests) == 64, "generated 64 boundary+random tests");
+    kaku hits = search_abs_i64_enum(tests, 3);
+    kaku found_len3 = iie;
+    kaku i = 0;
+    aida (i < len(hits)) {
+        kaku c = canonicalize(hits[i].insns);
+        moshi (len(c.insns) == 3) { found_len3 = hai; }
+        i = i + 1;
+    }
+    testing.expect(len(hits) > 0 && found_len3, "enum search finds 3-insn abs_i64 equivalent");
+}
+
+waza test_cache_round_trip() -> unit {
+    kaku store = new_rule_store();
+    put_rule(store, RuleEntry {
+        cpu_profile: "apple-m4",
+        task_key: "7aff36bcd8121d98",
+        original_seq: "asr x2,x0,#63; eor x0,x0,x2; sub x0,x0,x2",
+        replacement_seq: "cmp r0, #1; cneg r0, r0, lt",
+        canonical_hash: "25a17ee5f20d5037",
+        speedup_milli: 1159,
+        z3_proven: hai
+    });
+    kaku raw = encode_rules(store);
+    kaku decoded = decode_rules(raw);
+    moshi (decoded == mu) { testing.fail("rule cache decode failed"); kaesu; }
+    kaku hit = find_rule(decoded, "apple-m4", "7aff36bcd8121d98");
+    moshi (hit == mu) { testing.fail("rule lookup missed"); kaesu; }
+    testing.expect(hit.speedup_milli == 1159 && hit.z3_proven, "rule fields round trip");
+    testing.expect(find_rule(decoded, "other-cpu", "7aff36bcd8121d98") == mu, "miss on different cpu");
+}
+
+waza test_clamp_nonneg_and_tag_unbox() -> unit {
+    // 1. clamp_nonneg: 枚举命中 2-op (cmp; csel) 与 3-op (sar; not; and)
+    kaku ctests = build_clamp_nonneg_tests(64, Word64 { hi: 125829120, lo: 54043195 });
+    testing.expect(len(ctests) == 64, "generated 64 clamp_nonneg tests");
+    kaku chits = search_clamp_nonneg_enum(ctests, 3);
+    kaku found_len2 = iie;
+    kaku found_len3 = iie;
+    kaku i = 0;
+    aida (i < len(chits)) {
+        kaku c = canonicalize(chits[i].insns);
+        moshi (len(c.insns) == 2) { found_len2 = hai; }
+        moshi (len(c.insns) == 3) { found_len3 = hai; }
+        i = i + 1;
+    }
+    testing.expect(found_len2 && found_len3, "clamp_nonneg finds 2-op csel and 3-op mask");
+
+    // 2. clamp_nonneg 规范化（含死指令消除 + 冗余 mov）与 SMT 生成
+    kaku clamp_noisy = [
+        pack_insn(OP_CMP_LT(), 0, 0, hai, 0),
+        pack_insn(OP_MUL(), 1, 0, hai, 4),
+        pack_insn(OP_CSEL(), 3, 2, iie, 0),
+        pack_insn(OP_MOV(), 0, 3, iie, 0)
+    ];
+    kaku cc = canonicalize(clamp_noisy);
+    testing.expect(len(cc.insns) == 2 && cc.dead_removed >= 2, "clamp_nonneg canonicalized to 2 insns");
+    kaku cq = build_equiv_query(clamp_nonneg_smt_spec(), cc.insns);
+    testing.expect(string.contains(cq, "(ite (bvslt r0 (_ bv0 64)) (_ bv0 64) r0)"), "clamp_nonneg SMT spec");
+    testing.expect(string.contains(cq, "(ite f0 (_ bv0 64) r0)"), "clamp_nonneg SMT csel");
+
+    // 3. tag_unbox 边界测试与 SMT 生成
+    kaku utests = build_tag_unbox_tests(64, Word64 { hi: 125829120, lo: 54043195 });
+    kaku unbox_seq = [pack_insn(OP_SAR(), 0, 0, hai, 1)];
+    testing.expect(test_candidate(unbox_seq, utests), "tag_unbox 1-op sar matches 64 tests");
+    kaku uq = build_equiv_query(tag_unbox_smt_spec(), unbox_seq);
+    testing.expect(string.contains(uq, "(bvashr r0 (_ bv1 64))"), "tag_unbox SMT spec");
+}
