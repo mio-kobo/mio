@@ -79,3 +79,134 @@ waza test_fb_rect_line_and_blend() -> unit {
     testing.expect(fb_pixel_channel(fb, 3, 3, 1) == 255, "line mid");
     testing.expect(fb_pixel_channel(fb, 5, 5, 1) == 255, "line end");
 }
+
+waza test_fb_stroke_rect_and_panel() -> unit {
+    kaku fb = fb_create(8, 8);
+    fb_clear(fb, 255, 255, 255, 255);
+
+    // 1px 直角边框，半透明时四角不应被重复叠加
+    fb_stroke_rect(fb, 1, 1, 4, 4, 0, 0, 0, 128);
+    kaku corner_r = fb_pixel_channel(fb, 1, 1, 0);
+    kaku edge_r = fb_pixel_channel(fb, 2, 1, 0);
+    testing.expect(corner_r == edge_r, "stroke corners not double-blended");
+    testing.expect(fb_pixel_channel(fb, 2, 2, 0) == 255, "stroke interior untouched");
+    testing.expect(fb_pixel_channel(fb, 0, 0, 0) == 255, "stroke outside untouched");
+
+    // 1x1 边框与越界裁剪不崩溃
+    fb_stroke_rect(fb, 7, 7, 1, 1, 200, 100, 50, 255);
+    testing.expect(fb_pixel_channel(fb, 7, 7, 0) == 200, "1x1 stroke pixel");
+    fb_stroke_rect(fb, -2, -2, 3, 3, 10, 20, 30, 255);
+    testing.expect(fb_pixel_channel(fb, 0, 0, 0) == 10, "clipped stroke bottom-right corner");
+
+    // 0px 直角面板：背景 + 边框
+    fb_fill_panel(fb, 2, 2, 4, 4, 248, 250, 252, 255, 203, 213, 225, 255);
+    testing.expect(fb_pixel_channel(fb, 2, 2, 0) == 203, "panel border R");
+    testing.expect(fb_pixel_channel(fb, 3, 3, 0) == 248, "panel bg R");
+}
+
+waza test_fb_blit_premul_rgba() -> unit {
+    kaku dst = fb_create(6, 6);
+    fb_clear(dst, 100, 100, 100, 255);
+
+    kaku src = fb_create(2, 2);
+    // (0,0) 透明；(1,0) 不透明红；(0,1) 半透明预乘蓝 (0,0,128,128)
+    fb_set_pixel(src, 1, 0, 255, 0, 0, 255);
+    fb_set_pixel(src, 0, 1, 0, 0, 128, 128);
+
+    fb_blit_premul_rgba(dst, src.pixels, 2, 2, src.stride, 2, 2);
+    testing.expect(fb_pixel_channel(dst, 2, 2, 0) == 100, "transparent src preserved dst");
+    testing.expect(fb_pixel_channel(dst, 3, 2, 0) == 255, "opaque src replaced dst");
+    kaku blended_b = fb_pixel_channel(dst, 2, 3, 2);
+    testing.expect(blended_b >= 176 && blended_b <= 179, "premul alpha blend B ~177");
+}
+
+waza test_point_in_rect_bounds() -> unit {
+    kaku r = rect_new(10, 20, 100, 50);
+    testing.expect(point_in_rect(r, 10, 20), "top-left inside");
+    testing.expect(point_in_rect(r, 109, 69), "bottom-right inside");
+    testing.expect(!point_in_rect(r, 9, 20), "left outside");
+    testing.expect(!point_in_rect(r, 10, 19), "top outside");
+    testing.expect(!point_in_rect(r, 110, 69), "right edge exclusive");
+    testing.expect(!point_in_rect(r, 109, 70), "bottom edge exclusive");
+
+    kaku empty = rect_new(0, 0, 0, 10);
+    testing.expect(!point_in_rect(empty, 0, 0), "zero width rect always false");
+    kaku neg = rect_new(0, 0, 10, -5);
+    testing.expect(!point_in_rect(neg, 0, 0), "negative height rect always false");
+}
+
+waza test_button_state_machine() -> unit {
+    kaku b = button_new(1, 10, 10, 80, 30);
+    testing.expect(b.state == BTN_NORMAL, "initial normal");
+
+    // hover
+    b = button_update(b, 20, 20, iie, iie, iie);
+    testing.expect(b.state == BTN_HOVER, "hover inside");
+
+    // press
+    b = button_update(b, 20, 20, hai, hai, iie);
+    testing.expect(b.state == BTN_PRESSED && b.focused, "pressed and focused");
+
+    // release inside -> click
+    b = button_update(b, 20, 20, iie, iie, hai);
+    testing.expect(b.state == BTN_CLICKED, "clicked on release inside");
+
+    // press then leave -> canceled
+    b = button_update(b, 20, 20, hai, hai, iie);
+    testing.expect(b.state == BTN_PRESSED, "pressed again");
+    b = button_update(b, 200, 200, hai, iie, iie);
+    testing.expect(b.state == BTN_NORMAL, "canceled when leaving while pressed");
+    b = button_update(b, 200, 200, iie, iie, hai);
+    testing.expect(b.state == BTN_NORMAL, "release outside stays normal");
+}
+
+waza test_ui_context_multi_button_routing() -> unit {
+    kaku ctx = ui_context_new();
+    kaku b1 = button_new(1, 10, 10, 100, 40);
+    kaku b2 = button_new(2, 120, 10, 100, 40);
+
+    // 帧1：按下 b1
+    ctx = ui_begin_frame(ctx);
+    ctx = ui_handle_event(ctx, Event { kind: EV_MOUSE_DOWN, key: 0, x: 30.0, y: 20.0, dx: 0.0, dy: 0.0, button: 1, mods: 0, w: 0, h: 0 });
+    kaku s1 = ui_step_button(ctx, b1);
+    ctx = s1.ctx;
+    b1 = s1.btn;
+    kaku s2 = ui_step_button(ctx, b2);
+    ctx = s2.ctx;
+    b2 = s2.btn;
+    testing.expect(b1.state == BTN_PRESSED && ctx.active_id == 1 && ctx.focus_id == 1, "b1 active and focused");
+    testing.expect(b2.state == BTN_NORMAL && !s2.clicked, "b2 unaffected");
+
+    // 帧2：按住拖动到 b2 上抬起，不应触发 b1 或 b2 的 click
+    ctx = ui_begin_frame(ctx);
+    ctx = ui_handle_event(ctx, Event { kind: EV_MOUSE_UP, key: 0, x: 150.0, y: 20.0, dx: 0.0, dy: 0.0, button: 1, mods: 0, w: 0, h: 0 });
+    s1 = ui_step_button(ctx, b1);
+    ctx = s1.ctx;
+    b1 = s1.btn;
+    s2 = ui_step_button(ctx, b2);
+    ctx = s2.ctx;
+    b2 = s2.btn;
+    testing.expect(!s1.clicked && !s2.clicked && ctx.active_id == 0, "drag-out release cancels both");
+
+    // 帧3：在 b2 上完整按下并抬起，焦点切到 b2
+    ctx = ui_begin_frame(ctx);
+    ctx = ui_handle_event(ctx, Event { kind: EV_MOUSE_DOWN, key: 0, x: 150.0, y: 20.0, dx: 0.0, dy: 0.0, button: 1, mods: 0, w: 0, h: 0 });
+    s1 = ui_step_button(ctx, b1);
+    ctx = s1.ctx;
+    b1 = s1.btn;
+    s2 = ui_step_button(ctx, b2);
+    ctx = s2.ctx;
+    b2 = s2.btn;
+    testing.expect(b2.state == BTN_PRESSED && ctx.focus_id == 2 && b2.focused, "focus moved to b2");
+
+    ctx = ui_begin_frame(ctx);
+    ctx = ui_handle_event(ctx, Event { kind: EV_MOUSE_UP, key: 0, x: 150.0, y: 20.0, dx: 0.0, dy: 0.0, button: 1, mods: 0, w: 0, h: 0 });
+    s1 = ui_step_button(ctx, b1);
+    ctx = s1.ctx;
+    b1 = s1.btn;
+    s2 = ui_step_button(ctx, b2);
+    ctx = s2.ctx;
+    b2 = s2.btn;
+    testing.expect(!b1.focused, "b1 lost focus on next frame");
+    testing.expect(s2.clicked && b2.state == BTN_CLICKED && ctx.active_id == 0, "b2 clicked cleanly");
+}

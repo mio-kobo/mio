@@ -15,9 +15,10 @@ extern "C" {
 #define MIO_WIN_ERR_UNSUPPORTED -4
 
 /* 窗口标志 */
-#define MIO_WIN_FLAG_NONE        0
-#define MIO_WIN_FLAG_RESIZABLE   1
-#define MIO_WIN_FLAG_HIGH_DPI    2
+#define MIO_WIN_FLAG_NONE          0
+#define MIO_WIN_FLAG_RESIZABLE     1
+#define MIO_WIN_FLAG_HIGH_DPI      2
+#define MIO_WIN_FLAG_ALWAYS_ON_TOP 4
 
 /* 事件类型（mio_window_poll_event 返回值） */
 #define MIO_EV_NONE       0
@@ -49,12 +50,16 @@ void mio_window_destroy(void *win);
 int64_t mio_window_should_close(void *win);
 int64_t mio_window_set_title(void *win, const uint8_t *title_utf8, int64_t title_len);
 
-/* 2. 几何与 HiDPI（只传标量，避免结构体按值传递） */
+/* 2. 几何、定位、层级与 HiDPI（只传标量，避免结构体按值传递） */
 int64_t mio_window_width(void *win);
 int64_t mio_window_height(void *win);
 int64_t mio_window_fb_width(void *win);
 int64_t mio_window_fb_height(void *win);
 double mio_window_scale_factor(void *win);
+int64_t mio_window_set_always_on_top(void *win, int64_t enabled);
+int64_t mio_window_set_pos(void *win, int64_t x, int64_t y);
+int64_t mio_window_pos_x(void *win);
+int64_t mio_window_pos_y(void *win);
 
 /* 3. 非阻塞事件轮询与字段 getter（每次 poll 刷新当前事件快照） */
 int64_t mio_window_poll_event(void *win);
@@ -80,6 +85,21 @@ int64_t mio_window_present_rgba(
 
 /* GPU 3D 加速：返回关联的 CAMetalLayer*（首次调用时懒挂载），无 GPU 返回 NULL。 */
 void *mio_window_surface_handle(void *win);
+
+/* 5. 可选 CoreText 文本光栅化（UTF-8 中英文 -> 预乘 RGBA8 缓冲，返回绘制宽度或负错误码） */
+int64_t mio_window_raster_text_rgba(
+    const uint8_t *text_utf8,
+    int64_t text_len,
+    double font_size,
+    int64_t r,
+    int64_t g,
+    int64_t b,
+    int64_t a,
+    uint8_t *out_pixels,
+    int64_t out_w,
+    int64_t out_h,
+    int64_t out_stride
+);
 
 #ifdef __cplusplus
 }

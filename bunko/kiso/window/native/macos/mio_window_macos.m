@@ -5,11 +5,13 @@
 
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/QuartzCore.h>
 
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -378,6 +380,11 @@ void *mio_window_create(
         [window setContentView:view];
         [window setAcceptsMouseMovedEvents:YES];
         [window setTitle:mio_utf8_to_nsstring(title_utf8, title_len)];
+        if (flags & MIO_WIN_FLAG_ALWAYS_ON_TOP) {
+            [window setLevel:NSFloatingWindowLevel];
+        } else {
+            [window setLevel:NSNormalWindowLevel];
+        }
         [window center];
         [window makeFirstResponder:view];
         [window makeKeyAndOrderFront:nil];
@@ -474,6 +481,83 @@ double mio_window_scale_factor(void *win) {
         return 0.0;
     }
     return ((MioWindowState *)win)->scale_factor;
+}
+
+static CGFloat mio_primary_screen_height(void) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if ([screens count] > 0) {
+        return [screens[0] frame].size.height;
+    }
+    return 0.0;
+}
+
+int64_t mio_window_set_always_on_top(void *win, int64_t enabled) {
+    if (!win) {
+        return MIO_WIN_ERR_ARG;
+    }
+    @autoreleasepool {
+        MioWindowState *st = (MioWindowState *)win;
+        if (!st->window) {
+            return MIO_WIN_ERR_CREATE;
+        }
+        if (enabled) {
+            st->flags |= MIO_WIN_FLAG_ALWAYS_ON_TOP;
+            [st->window setLevel:NSFloatingWindowLevel];
+            [st->window orderFrontRegardless];
+        } else {
+            st->flags &= ~MIO_WIN_FLAG_ALWAYS_ON_TOP;
+            [st->window setLevel:NSNormalWindowLevel];
+        }
+    }
+    return MIO_WIN_OK;
+}
+
+int64_t mio_window_set_pos(void *win, int64_t x, int64_t y) {
+    if (!win) {
+        return MIO_WIN_ERR_ARG;
+    }
+    @autoreleasepool {
+        MioWindowState *st = (MioWindowState *)win;
+        if (!st->window) {
+            return MIO_WIN_ERR_CREATE;
+        }
+        NSRect frame = [st->window frame];
+        CGFloat screen_h = mio_primary_screen_height();
+        CGFloat mac_y = screen_h > 0.0 ? (screen_h - (CGFloat)y - frame.size.height) : (CGFloat)y;
+        [st->window setFrameOrigin:NSMakePoint((CGFloat)x, mac_y)];
+    }
+    return MIO_WIN_OK;
+}
+
+int64_t mio_window_pos_x(void *win) {
+    if (!win) {
+        return MIO_WIN_ERR_ARG;
+    }
+    @autoreleasepool {
+        MioWindowState *st = (MioWindowState *)win;
+        if (!st->window) {
+            return MIO_WIN_ERR_CREATE;
+        }
+        return (int64_t)llround([st->window frame].origin.x);
+    }
+}
+
+int64_t mio_window_pos_y(void *win) {
+    if (!win) {
+        return MIO_WIN_ERR_ARG;
+    }
+    @autoreleasepool {
+        MioWindowState *st = (MioWindowState *)win;
+        if (!st->window) {
+            return MIO_WIN_ERR_CREATE;
+        }
+        NSRect frame = [st->window frame];
+        CGFloat screen_h = mio_primary_screen_height();
+        if (screen_h > 0.0) {
+            return (int64_t)llround(screen_h - (frame.origin.y + frame.size.height));
+        }
+        return (int64_t)llround(frame.origin.y);
+    }
 }
 
 int64_t mio_window_poll_event(void *win) {
@@ -654,5 +738,135 @@ void *mio_window_surface_handle(void *win) {
 
         mio_sync_geometry(st);
         return (__bridge void *)layer;
+    }
+}
+
+static CGFloat mio_clamp_norm_u8(int64_t v) {
+    if (v < 0) {
+        return 0.0;
+    }
+    if (v > 255) {
+        return 1.0;
+    }
+    return (CGFloat)v / 255.0;
+}
+
+int64_t mio_window_raster_text_rgba(
+    const uint8_t *text_utf8,
+    int64_t text_len,
+    double font_size,
+    int64_t r,
+    int64_t g,
+    int64_t b,
+    int64_t a,
+    uint8_t *out_pixels,
+    int64_t out_w,
+    int64_t out_h,
+    int64_t out_stride
+) {
+    if (!out_pixels || out_w <= 0 || out_h <= 0 || text_len < 0) {
+        return MIO_WIN_ERR_ARG;
+    }
+    if (text_len > 0 && !text_utf8) {
+        return MIO_WIN_ERR_ARG;
+    }
+    if (out_w > INT64_MAX / 4 || out_stride < out_w * 4 || out_h > INT64_MAX / out_stride) {
+        return MIO_WIN_ERR_ARG;
+    }
+    if (font_size <= 0.0) {
+        font_size = 14.0;
+    }
+
+    memset(out_pixels, 0, (size_t)(out_stride * out_h));
+    if (text_len == 0) {
+        return 0;
+    }
+
+    @autoreleasepool {
+        NSString *str = mio_utf8_to_nsstring(text_utf8, text_len);
+        if (!str || [str length] == 0) {
+            return 0;
+        }
+
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (!cs) {
+            return MIO_WIN_ERR_CREATE;
+        }
+
+        CGBitmapInfo bitmap_info =
+            kCGBitmapByteOrderDefault | (CGBitmapInfo)kCGImageAlphaPremultipliedLast;
+        CGContextRef ctx = CGBitmapContextCreate(
+            out_pixels,
+            (size_t)out_w,
+            (size_t)out_h,
+            8,
+            (size_t)out_stride,
+            cs,
+            bitmap_info
+        );
+        if (!ctx) {
+            CGColorSpaceRelease(cs);
+            return MIO_WIN_ERR_CREATE;
+        }
+
+        CTFontRef font = CTFontCreateUIFontForLanguage(
+            kCTFontUIFontSystem,
+            (CGFloat)font_size,
+            NULL
+        );
+        if (!font) {
+            font = CTFontCreateWithName(CFSTR("Helvetica"), (CGFloat)font_size, NULL);
+        }
+        if (!font) {
+            CGContextRelease(ctx);
+            CGColorSpaceRelease(cs);
+            return MIO_WIN_ERR_CREATE;
+        }
+
+        CGFloat rgba[4] = {
+            mio_clamp_norm_u8(r),
+            mio_clamp_norm_u8(g),
+            mio_clamp_norm_u8(b),
+            mio_clamp_norm_u8(a)
+        };
+        CGColorRef color = CGColorCreate(cs, rgba);
+        NSDictionary *attrs = @{
+            (__bridge id)kCTFontAttributeName: (__bridge id)font,
+            (__bridge id)kCTForegroundColorAttributeName: (__bridge id)color
+        };
+        NSAttributedString *attr_str =
+            [[NSAttributedString alloc] initWithString:str attributes:attrs];
+        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attr_str);
+
+        CGFloat ascent = 0.0;
+        CGFloat descent = 0.0;
+        CGFloat leading = 0.0;
+        double line_w = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+
+        /* CGBitmapContext 默认原点在左下角，row 0 在内存顶部；baseline 放顶部下沉 ascent 处保证文字正向 */
+        CGFloat baseline_y = (CGFloat)out_h - ceil(ascent);
+        if (baseline_y < ceil(descent)) {
+            baseline_y = ceil(descent);
+        }
+        CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
+        CGContextSetTextPosition(ctx, 0.0, baseline_y);
+        CGContextSetShouldAntialias(ctx, true);
+        CGContextSetAllowsFontSmoothing(ctx, true);
+        CTLineDraw(line, ctx);
+
+        CFRelease(line);
+        CGColorRelease(color);
+        CFRelease(font);
+        CGContextRelease(ctx);
+        CGColorSpaceRelease(cs);
+
+        int64_t drawn_w = (int64_t)ceil(line_w);
+        if (drawn_w < 0) {
+            drawn_w = 0;
+        }
+        if (drawn_w > out_w) {
+            drawn_w = out_w;
+        }
+        return drawn_w;
     }
 }

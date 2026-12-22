@@ -269,3 +269,356 @@ koukai waza fb_pixel_channel(fb: Framebuffer, x: int64, y: int64, ch: int64) -> 
     }
     kaesu int64(fb.pixels[y * fb.stride + x * 4 + ch]);
 }
+
+// 1px 0px 直角细边框（四角不重复混色）
+koukai waza fb_stroke_rect(fb: Framebuffer, x: int64, y: int64, w: int64, h: int64, r: int64, g: int64, b: int64, a: int64) -> unit {
+    moshi (!fb_is_valid(fb) || w <= 0 || h <= 0 || a <= 0) { kaesu; }
+    kaku x1 = x + w - 1;
+    kaku y1 = y + h - 1;
+    kaku px = x;
+    aida (px <= x1) {
+        moshi (a >= 255) {
+            fb_set_pixel(fb, px, y, r, g, b, 255);
+            moshi (h > 1) {
+                fb_set_pixel(fb, px, y1, r, g, b, 255);
+            }
+        } sore {
+            fb_blend_pixel(fb, px, y, r, g, b, a);
+            moshi (h > 1) {
+                fb_blend_pixel(fb, px, y1, r, g, b, a);
+            }
+        }
+        px = px + 1;
+    }
+    kaku py = y + 1;
+    aida (py < y1) {
+        moshi (a >= 255) {
+            fb_set_pixel(fb, x, py, r, g, b, 255);
+            moshi (w > 1) {
+                fb_set_pixel(fb, x1, py, r, g, b, 255);
+            }
+        } sore {
+            fb_blend_pixel(fb, x, py, r, g, b, a);
+            moshi (w > 1) {
+                fb_blend_pixel(fb, x1, py, r, g, b, a);
+            }
+        }
+        py = py + 1;
+    }
+}
+
+// 0px 直角面板：背景填充 + 1px 边框（支持半透明混合）
+koukai waza fb_fill_panel(
+    fb: Framebuffer,
+    x: int64,
+    y: int64,
+    w: int64,
+    h: int64,
+    bg_r: int64,
+    bg_g: int64,
+    bg_b: int64,
+    bg_a: int64,
+    bd_r: int64,
+    bd_g: int64,
+    bd_b: int64,
+    bd_a: int64
+) -> unit {
+    moshi (!fb_is_valid(fb) || w <= 0 || h <= 0) { kaesu; }
+    fb_fill_rect(fb, x, y, w, h, bg_r, bg_g, bg_b, bg_a);
+    fb_stroke_rect(fb, x, y, w, h, bd_r, bd_g, bd_b, bd_a);
+}
+
+// 将预乘 RGBA8 缓冲（如 CoreText 光栅化输出）叠加到帧缓冲
+koukai waza fb_blit_premul_rgba(
+    dst: Framebuffer,
+    src: []uint8,
+    src_w: int64,
+    src_h: int64,
+    src_stride: int64,
+    dst_x: int64,
+    dst_y: int64
+) -> unit {
+    moshi (!fb_is_valid(dst) || src_w <= 0 || src_h <= 0 || src_stride < src_w * 4) { kaesu; }
+    moshi (len(src) < src_stride * src_h) { kaesu; }
+
+    kaku sy = 0;
+    aida (sy < src_h) {
+        kaku dy = dst_y + sy;
+        moshi (dy >= 0 && dy < dst.height) {
+            kaku sx = 0;
+            aida (sx < src_w) {
+                kaku dx = dst_x + sx;
+                moshi (dx >= 0 && dx < dst.width) {
+                    kaku soff = sy * src_stride + sx * 4;
+                    kaku sa = int64(src[soff + 3]);
+                    moshi (sa > 0) {
+                        kaku doff = dy * dst.stride + dx * 4;
+                        moshi (sa >= 255) {
+                            dst.pixels[doff] = src[soff];
+                            dst.pixels[doff + 1] = src[soff + 1];
+                            dst.pixels[doff + 2] = src[soff + 2];
+                            dst.pixels[doff + 3] = uint8(255);
+                        } sore {
+                            kaku inv = 255 - sa;
+                            kaku sr = int64(src[soff]);
+                            kaku sg = int64(src[soff + 1]);
+                            kaku sb = int64(src[soff + 2]);
+                            kaku dr = int64(dst.pixels[doff]);
+                            kaku dg = int64(dst.pixels[doff + 1]);
+                            kaku db = int64(dst.pixels[doff + 2]);
+                            kaku da = int64(dst.pixels[doff + 3]);
+                            dst.pixels[doff] = clamp_u8(sr + (dr * inv) / 255);
+                            dst.pixels[doff + 1] = clamp_u8(sg + (dg * inv) / 255);
+                            dst.pixels[doff + 2] = clamp_u8(sb + (db * inv) / 255);
+                            dst.pixels[doff + 3] = clamp_u8(sa + (da * inv) / 255);
+                        }
+                    }
+                }
+                sx = sx + 1;
+            }
+        }
+        sy = sy + 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 最小几何、命中测试与事件路由（纯 Mio，零外部依赖）
+// ---------------------------------------------------------------------------
+
+koukai kata Rect {
+    x: int64;
+    y: int64;
+    w: int64;
+    h: int64;
+}
+
+koukai waza rect_new(x: int64, y: int64, w: int64, h: int64) -> Rect {
+    kaesu Rect { x: x, y: y, w: w, h: h };
+}
+
+// 左闭右开命中测试：[x, x + w) x [y, y + h)
+koukai waza point_in_rect(r: Rect, px: int64, py: int64) -> bool {
+    moshi (r.w <= 0 || r.h <= 0) { kaesu iie; }
+    kaesu px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h;
+}
+
+// 按钮状态常量
+koukai teisu BTN_NORMAL  = 0;
+koukai teisu BTN_HOVER   = 1;
+koukai teisu BTN_PRESSED = 2;
+koukai teisu BTN_CLICKED = 3;
+
+koukai kata Button {
+    id: int64;
+    rect: Rect;
+    state: int64;
+    focused: bool;
+}
+
+koukai waza button_new(id: int64, x: int64, y: int64, w: int64, h: int64) -> Button {
+    kaesu Button {
+        id: id,
+        rect: rect_new(x, y, w, h),
+        state: BTN_NORMAL,
+        focused: iie
+    };
+}
+
+// 独立按钮状态机推进（normal / hover / pressed / clicked，移出取消）
+koukai waza button_update(
+    btn: Button,
+    mouse_x: int64,
+    mouse_y: int64,
+    mouse_down: bool,
+    mouse_pressed: bool,
+    mouse_released: bool
+) -> Button {
+    kaku inside = point_in_rect(btn.rect, mouse_x, mouse_y);
+    kaku was_pressed = btn.state == BTN_PRESSED;
+    kaku next_state = BTN_NORMAL;
+    kaku next_focused = btn.focused;
+
+    moshi (was_pressed) {
+        moshi (mouse_released) {
+            moshi (inside) {
+                next_state = BTN_CLICKED;
+            } sore {
+                next_state = BTN_NORMAL;
+            }
+        } sore {
+            moshi (inside && mouse_down) {
+                next_state = BTN_PRESSED;
+            } sore {
+                next_state = BTN_NORMAL;
+            }
+        }
+    } sore {
+        moshi (inside) {
+            moshi (mouse_pressed) {
+                next_state = BTN_PRESSED;
+                next_focused = hai;
+            } sore {
+                next_state = BTN_HOVER;
+            }
+        } sore {
+            moshi (mouse_pressed) {
+                next_focused = iie;
+            }
+            next_state = BTN_NORMAL;
+        }
+    }
+
+    kaesu Button {
+        id: btn.id,
+        rect: btn.rect,
+        state: next_state,
+        focused: next_focused
+    };
+}
+
+// 按帧 UI 事件与焦点上下文（多控件互不抢占）
+koukai kata UiContext {
+    mouse_x: int64;
+    mouse_y: int64;
+    mouse_down: bool;
+    mouse_pressed: bool;
+    mouse_released: bool;
+    active_id: int64;
+    hot_id: int64;
+    focus_id: int64;
+    last_key: int64;
+}
+
+koukai kata UiButtonStep {
+    ctx: UiContext;
+    btn: Button;
+    clicked: bool;
+}
+
+koukai waza ui_context_new() -> UiContext {
+    kaesu UiContext {
+        mouse_x: 0,
+        mouse_y: 0,
+        mouse_down: iie,
+        mouse_pressed: iie,
+        mouse_released: iie,
+        active_id: 0,
+        hot_id: 0,
+        focus_id: 0,
+        last_key: 0
+    };
+}
+
+koukai waza ui_begin_frame(ctx: UiContext) -> UiContext {
+    kaesu UiContext {
+        mouse_x: ctx.mouse_x,
+        mouse_y: ctx.mouse_y,
+        mouse_down: ctx.mouse_down,
+        mouse_pressed: iie,
+        mouse_released: iie,
+        active_id: ctx.active_id,
+        hot_id: 0,
+        focus_id: ctx.focus_id,
+        last_key: 0
+    };
+}
+
+koukai waza ui_handle_event(ctx: UiContext, ev: Event) -> UiContext {
+    kaku mx = ctx.mouse_x;
+    kaku my = ctx.mouse_y;
+    kaku mdown = ctx.mouse_down;
+    kaku mpress = ctx.mouse_pressed;
+    kaku mrel = ctx.mouse_released;
+    kaku key = ctx.last_key;
+
+    moshi (ev.kind == EV_MOUSE_MOVE) {
+        mx = int64(ev.x);
+        my = int64(ev.y);
+    } sore { moshi (ev.kind == EV_MOUSE_DOWN && ev.button == 1) {
+        mx = int64(ev.x);
+        my = int64(ev.y);
+        mdown = hai;
+        mpress = hai;
+    } sore { moshi (ev.kind == EV_MOUSE_UP && ev.button == 1) {
+        mx = int64(ev.x);
+        my = int64(ev.y);
+        mdown = iie;
+        mrel = hai;
+    } sore { moshi (ev.kind == EV_KEY_DOWN) {
+        key = ev.key;
+    } } } }
+
+    kaesu UiContext {
+        mouse_x: mx,
+        mouse_y: my,
+        mouse_down: mdown,
+        mouse_pressed: mpress,
+        mouse_released: mrel,
+        active_id: ctx.active_id,
+        hot_id: ctx.hot_id,
+        focus_id: ctx.focus_id,
+        last_key: key
+    };
+}
+
+koukai waza ui_step_button(ctx: UiContext, btn: Button) -> UiButtonStep {
+    kaku inside = point_in_rect(btn.rect, ctx.mouse_x, ctx.mouse_y);
+    kaku active = ctx.active_id;
+    kaku hot = ctx.hot_id;
+    kaku focus = ctx.focus_id;
+    kaku next_state = BTN_NORMAL;
+    kaku clicked = iie;
+
+    moshi (inside && (active == 0 || active == btn.id)) {
+        hot = btn.id;
+    }
+
+    moshi (active == btn.id) {
+        moshi (ctx.mouse_released) {
+            active = 0;
+            moshi (inside) {
+                next_state = BTN_CLICKED;
+                clicked = hai;
+            } sore {
+                next_state = BTN_NORMAL;
+            }
+        } sore {
+            moshi (inside) {
+                next_state = BTN_PRESSED;
+            } sore {
+                next_state = BTN_NORMAL;
+            }
+        }
+    } sore { moshi (active == 0 && inside) {
+        moshi (ctx.mouse_pressed) {
+            active = btn.id;
+            focus = btn.id;
+            next_state = BTN_PRESSED;
+        } sore {
+            next_state = BTN_HOVER;
+        }
+    } }
+
+    kaku next_ctx = UiContext {
+        mouse_x: ctx.mouse_x,
+        mouse_y: ctx.mouse_y,
+        mouse_down: ctx.mouse_down,
+        mouse_pressed: ctx.mouse_pressed,
+        mouse_released: ctx.mouse_released,
+        active_id: active,
+        hot_id: hot,
+        focus_id: focus,
+        last_key: ctx.last_key
+    };
+    kaku next_btn = Button {
+        id: btn.id,
+        rect: btn.rect,
+        state: next_state,
+        focused: focus == btn.id
+    };
+    kaesu UiButtonStep {
+        ctx: next_ctx,
+        btn: next_btn,
+        clicked: clicked
+    };
+}
