@@ -870,3 +870,276 @@ int64_t mio_window_raster_text_rgba(
         return drawn_w;
     }
 }
+
+/* ---------------------------------------------------------------------------
+ * 6. 应用顶部菜单栏（NSMenu / NSApp.mainMenu）
+ * --------------------------------------------------------------------------- */
+
+typedef struct MioMenuState {
+    __strong NSMenu *menu;
+} MioMenuState;
+
+@interface MioMenuTarget : NSObject
+- (void)mioMenuItemAction:(NSMenuItem *)sender;
+@end
+
+static __strong NSMenu *s_installed_main_menu = nil;
+
+static MioWindowState *mio_find_menu_target_window(void) {
+    NSWindow *candidates[2] = { [NSApp keyWindow], [NSApp mainWindow] };
+    for (int i = 0; i < 2; i++) {
+        NSWindow *w = candidates[i];
+        if (w && [[w contentView] isKindOfClass:[MioWindowView class]]) {
+            MioWindowView *v = (MioWindowView *)[w contentView];
+            if (v.state) {
+                return v.state;
+            }
+        }
+    }
+    NSArray<NSWindow *> *ordered = [NSApp orderedWindows];
+    for (NSWindow *w in ordered) {
+        if (w && [[w contentView] isKindOfClass:[MioWindowView class]]) {
+            MioWindowView *v = (MioWindowView *)[w contentView];
+            if (v.state) {
+                return v.state;
+            }
+        }
+    }
+    return NULL;
+}
+
+@implementation MioMenuTarget
+
+- (void)mioMenuItemAction:(NSMenuItem *)sender {
+    if (!sender) {
+        return;
+    }
+    MioWindowState *st = mio_find_menu_target_window();
+    if (!st) {
+        return;
+    }
+    MioWindowEvent ev = {0};
+    ev.type = MIO_EV_MENU_ITEM;
+    ev.key = (int64_t)[sender tag];
+    mio_push_event(st, ev);
+}
+
+@end
+
+static MioMenuTarget *mio_shared_menu_target(void) {
+    static __strong MioMenuTarget *s_target = nil;
+    if (!s_target) {
+        s_target = [[MioMenuTarget alloc] init];
+    }
+    return s_target;
+}
+
+static NSEventModifierFlags mio_mods_to_ns_flags(int64_t mods) {
+    NSEventModifierFlags flags = 0;
+    if (mods & MIO_MOD_SHIFT) {
+        flags |= NSEventModifierFlagShift;
+    }
+    if (mods & MIO_MOD_CTRL) {
+        flags |= NSEventModifierFlagControl;
+    }
+    if (mods & MIO_MOD_ALT) {
+        flags |= NSEventModifierFlagOption;
+    }
+    if (mods & MIO_MOD_SUPER) {
+        flags |= NSEventModifierFlagCommand;
+    }
+    return flags;
+}
+
+static NSMenuItem *mio_find_menu_item_recursive(NSMenu *menu, int64_t item_id) {
+    if (!menu) {
+        return nil;
+    }
+    for (NSMenuItem *item in [menu itemArray]) {
+        if ([item isSeparatorItem]) {
+            continue;
+        }
+        if ([item hasSubmenu]) {
+            NSMenuItem *found = mio_find_menu_item_recursive([item submenu], item_id);
+            if (found) {
+                return found;
+            }
+            continue;
+        }
+        if ((int64_t)[item tag] == item_id) {
+            return item;
+        }
+    }
+    return nil;
+}
+
+void *mio_menu_create(void) {
+    @autoreleasepool {
+        mio_ensure_app_initialized();
+        MioMenuState *ms = (MioMenuState *)calloc(1, sizeof(MioMenuState));
+        if (!ms) {
+            return NULL;
+        }
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+        if (!menu) {
+            free(ms);
+            return NULL;
+        }
+        [menu setAutoenablesItems:NO];
+        ms->menu = menu;
+        return (void *)ms;
+    }
+}
+
+void mio_menu_destroy(void *menu) {
+    if (!menu) {
+        return;
+    }
+    @autoreleasepool {
+        MioMenuState *ms = (MioMenuState *)menu;
+        ms->menu = nil;
+        free(ms);
+    }
+}
+
+void *mio_menu_add_submenu(void *parent, const uint8_t *title_utf8, int64_t title_len) {
+    if (!parent || title_len < 0 || (title_len > 0 && !title_utf8)) {
+        return NULL;
+    }
+    @autoreleasepool {
+        MioMenuState *pms = (MioMenuState *)parent;
+        if (!pms->menu) {
+            return NULL;
+        }
+        MioMenuState *sms = (MioMenuState *)calloc(1, sizeof(MioMenuState));
+        if (!sms) {
+            return NULL;
+        }
+        NSString *title = mio_utf8_to_nsstring(title_utf8, title_len);
+        NSMenu *submenu = [[NSMenu alloc] initWithTitle:title];
+        if (!submenu) {
+            free(sms);
+            return NULL;
+        }
+        [submenu setAutoenablesItems:NO];
+
+        NSMenuItem *holder = [[NSMenuItem alloc] initWithTitle:title
+                                                        action:nil
+                                                 keyEquivalent:@""];
+        [holder setSubmenu:submenu];
+        [pms->menu addItem:holder];
+
+        sms->menu = submenu;
+        return (void *)sms;
+    }
+}
+
+int64_t mio_menu_add_item(
+    void *menu,
+    int64_t item_id,
+    const uint8_t *title_utf8,
+    int64_t title_len,
+    const uint8_t *key_equiv_utf8,
+    int64_t key_len,
+    int64_t mods
+) {
+    if (!menu || title_len < 0 || key_len < 0) {
+        return MIO_WIN_ERR_ARG;
+    }
+    if ((title_len > 0 && !title_utf8) || (key_len > 0 && !key_equiv_utf8)) {
+        return MIO_WIN_ERR_ARG;
+    }
+    @autoreleasepool {
+        MioMenuState *ms = (MioMenuState *)menu;
+        if (!ms->menu) {
+            return MIO_WIN_ERR_ARG;
+        }
+        NSString *title = mio_utf8_to_nsstring(title_utf8, title_len);
+        NSString *key_equiv = mio_utf8_to_nsstring(key_equiv_utf8, key_len);
+        MioMenuTarget *target = mio_shared_menu_target();
+
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title
+                                                      action:@selector(mioMenuItemAction:)
+                                               keyEquivalent:key_equiv];
+        if (!item) {
+            return MIO_WIN_ERR_CREATE;
+        }
+        [item setTarget:target];
+        [item setTag:(NSInteger)item_id];
+        [item setEnabled:YES];
+        if ([key_equiv length] > 0) {
+            NSEventModifierFlags ns_mods = mio_mods_to_ns_flags(mods);
+            if (ns_mods == 0) {
+                /* macOS 菜单快捷键默认使用 Cmd */
+                ns_mods = NSEventModifierFlagCommand;
+            }
+            [item setKeyEquivalentModifierMask:ns_mods];
+        } else {
+            [item setKeyEquivalentModifierMask:0];
+        }
+        [ms->menu addItem:item];
+    }
+    return MIO_WIN_OK;
+}
+
+int64_t mio_menu_add_separator(void *menu) {
+    if (!menu) {
+        return MIO_WIN_ERR_ARG;
+    }
+    @autoreleasepool {
+        MioMenuState *ms = (MioMenuState *)menu;
+        if (!ms->menu) {
+            return MIO_WIN_ERR_ARG;
+        }
+        [ms->menu addItem:[NSMenuItem separatorItem]];
+    }
+    return MIO_WIN_OK;
+}
+
+int64_t mio_menu_set_item_enabled(void *menu, int64_t item_id, int64_t enabled) {
+    if (!menu) {
+        return MIO_WIN_ERR_ARG;
+    }
+    @autoreleasepool {
+        MioMenuState *ms = (MioMenuState *)menu;
+        NSMenuItem *item = mio_find_menu_item_recursive(ms->menu, item_id);
+        if (!item) {
+            return MIO_WIN_ERR_ARG;
+        }
+        [item setEnabled:(enabled != 0)];
+    }
+    return MIO_WIN_OK;
+}
+
+int64_t mio_menu_set_item_checked(void *menu, int64_t item_id, int64_t checked) {
+    if (!menu) {
+        return MIO_WIN_ERR_ARG;
+    }
+    @autoreleasepool {
+        MioMenuState *ms = (MioMenuState *)menu;
+        NSMenuItem *item = mio_find_menu_item_recursive(ms->menu, item_id);
+        if (!item) {
+            return MIO_WIN_ERR_ARG;
+        }
+        [item setState:(checked != 0 ? NSControlStateValueOn : NSControlStateValueOff)];
+    }
+    return MIO_WIN_OK;
+}
+
+int64_t mio_app_set_menu(void *menu) {
+    @autoreleasepool {
+        mio_ensure_app_initialized();
+        if (!menu) {
+            [NSApp setMainMenu:nil];
+            s_installed_main_menu = nil;
+            return MIO_WIN_OK;
+        }
+        MioMenuState *ms = (MioMenuState *)menu;
+        if (!ms->menu) {
+            return MIO_WIN_ERR_ARG;
+        }
+        s_installed_main_menu = ms->menu;
+        [NSApp setMainMenu:s_installed_main_menu];
+    }
+    return MIO_WIN_OK;
+}

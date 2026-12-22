@@ -31,6 +31,7 @@ extern "C" {
 #define MIO_EV_MOUSE_UP   7
 #define MIO_EV_SCROLL     8
 #define MIO_EV_FOCUS      9
+#define MIO_EV_MENU_ITEM  10
 
 /* 修饰键位掩码 */
 #define MIO_MOD_SHIFT  1
@@ -100,6 +101,26 @@ int64_t mio_window_raster_text_rgba(
     int64_t out_h,
     int64_t out_stride
 );
+
+/* 6. 应用顶部菜单栏（macOS NSMenu / NSApp.mainMenu）
+ * 菜单项点击时向当前 key window（或主窗口）事件队列投递 MIO_EV_MENU_ITEM，item_id 写入 event.key。
+ * mio_app_set_menu 对菜单持强引用；传 NULL 可卸载。句柄均由 mio_menu_destroy 释放。 */
+void *mio_menu_create(void);
+void mio_menu_destroy(void *menu);
+void *mio_menu_add_submenu(void *parent, const uint8_t *title_utf8, int64_t title_len);
+int64_t mio_menu_add_item(
+    void *menu,
+    int64_t item_id,
+    const uint8_t *title_utf8,
+    int64_t title_len,
+    const uint8_t *key_equiv_utf8,
+    int64_t key_len,
+    int64_t mods
+);
+int64_t mio_menu_add_separator(void *menu);
+int64_t mio_menu_set_item_enabled(void *menu, int64_t item_id, int64_t enabled);
+int64_t mio_menu_set_item_checked(void *menu, int64_t item_id, int64_t checked);
+int64_t mio_app_set_menu(void *menu);
 
 #ifdef __cplusplus
 }
