@@ -1,4 +1,11 @@
+yobu "kiso/aot/cabi";
+yobu "kiso/aot/lower";
+yobu "kiso/aot/macho";
+yobu "kiso/aot/sign";
+yobu "kiso/convert";
 yobu "kiso/encoding/mochi";
+yobu "kiso/os";
+yobu "kiso/string";
 yobu "selfhost/frontend";
 yobu "selfhost/i18n";
 yobu "selfhost/parser";
@@ -9,6 +16,49 @@ yobu "selfhost/shio/parallel";
 // worker 镜像禁用 fork/spawn_test，区域检测走非探测路径。
 waza select_language(explicit: string) -> string {
     kaesu i18n.select_without_probe(explicit);
+}
+
+waza can_parallel_darwin_lower(file: mochi.File, host: string, target: string, jobs: int64) -> bool {
+    // 实测纯 emit 仅占 lower 总耗时的 1%–3%，默认关闭以避免重复 prepare 引发负加速；需显式开启。
+    moshi (os.getenv("MIO_SHIO_PAR_LOWER") != "1") {
+        kaesu iie;
+    }
+    moshi (target != "darwin-arm64" || !shio.supports_workers(host, jobs) || len(file.functions) < 8) {
+        kaesu iie;
+    }
+    moshi (mochi.has_win64_c(file) || mochi.has_thread_natives(file)) {
+        kaesu iie;
+    }
+    kaku scan = 0;
+    aida (scan < len(file.functions)) {
+        kaku name = file.functions[scan].name;
+        moshi (cabi.is_external(name) || string.has_prefix(name, "$mma::mio/thread/runtime::start::") ||
+            string.has_prefix(name, "$mma::mio/thread/runtime::join::")) {
+            kaesu iie;
+        }
+        scan = scan + 1;
+    }
+    kaesu hai;
+}
+
+waza finish_parallel_darwin(data: []uint8, file: mochi.File, jobs: int64, stress: bool) -> pipeline.NativeBuildResult {
+    kaku result = parallel.lower_darwin_parallel(data, file, 1073741824, stress, jobs);
+    kaku lowered = result.lowered;
+    kaku problem = lowered.error;
+    moshi (problem != mu) {
+        kaku detail = string.concat(convert.format_int(lower.error_code(problem)), string.concat(" / ", convert.format_int(lower.error_detail(problem))));
+        kaesu pipeline.NativeBuildResult { bytes: [], error: string.concat("E_LOWER ", detail) };
+    }
+    kaku image = macho.executable(macho.ImageSpec {
+        words: lowered.words,
+        constants: lowered.constants,
+        globals: lowered.globals,
+        patches: lowered.patches
+    });
+    moshi (image.error != mu) { kaesu pipeline.NativeBuildResult { bytes: [], error: "E_MACHO cannot encode native image" }; }
+    kaku signed = sign.adhoc(image.bytes);
+    moshi (signed.error != "") { kaesu pipeline.NativeBuildResult { bytes: [], error: string.concat("E_SIGN ", signed.error) }; }
+    kaesu pipeline.NativeBuildResult { bytes: signed.bytes, error: "" };
 }
 
 waza build_jobs(entry: string, bunko: string, host: string, target: string, jobs: int64,
@@ -27,5 +77,8 @@ waza build_jobs(entry: string, bunko: string, host: string, target: string, jobs
     moshi (decoded.error != mu) { kaesu pipeline.NativeBuildResult { bytes: [], error: "E_IR frontend produced invalid Mochi" }; }
     kaku file = decoded.value;
     moshi (file == mu) { kaesu pipeline.NativeBuildResult { bytes: [], error: "E_IR frontend produced invalid Mochi" }; }
+    moshi (can_parallel_darwin_lower(file, host, target, jobs)) {
+        kaesu finish_parallel_darwin(checked.bytes, file, jobs, stress);
+    }
     kaesu pipeline.emit_shio_native(checked.bytes, file, target, stress);
 }

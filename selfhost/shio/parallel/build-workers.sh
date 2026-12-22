@@ -29,4 +29,7 @@ stage=$(mktemp -d build/shio-cli.XXXXXXXX)
 trap 'rm -rf "$stage"' EXIT
 cp selfhost/cli/*.mio "$stage/"
 cp selfhost/shio/parallel/driver/driver.mio "$stage/worker_driver.mio"
+if [[ "$target" == darwin-arm64 ]]; then
+    cp selfhost/shio/parallel/driver/darwin_test_driver.mio "$stage/test_driver.mio"
+fi
 "${MIO:-mio}" build "$stage" --bunko-root bunko --target="$target" -o "$output"
