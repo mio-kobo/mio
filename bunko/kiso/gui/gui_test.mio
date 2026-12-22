@@ -215,3 +215,101 @@ waza test_ui_context_multi_button_routing() -> unit {
     testing.expect(!b1.focused, "b1 lost focus on next frame");
     testing.expect(s2.clicked && b2.state == BTN_CLICKED && ctx.active_id == 0, "b2 clicked cleanly");
 }
+
+waza test_color_tokens_and_u32_decode() -> unit {
+    kaku bg = rgba_u32(COLOR_BG);
+    testing.expect(bg.r == 248 && bg.g == 250 && bg.b == 252 && bg.a == 255, "COLOR_BG decode");
+    testing.expect(color_to_u32(bg) == COLOR_BG, "COLOR_BG roundtrip");
+
+    kaku pri = color_from_token(COLOR_PRIMARY);
+    testing.expect(pri.r == 37 && pri.g == 99 && pri.b == 235 && pri.a == 255, "COLOR_PRIMARY decode");
+
+    kaku trans = rgba_u32(COLOR_TRANSPARENT);
+    testing.expect(trans.r == 0 && trans.g == 0 && trans.b == 0 && trans.a == 0, "COLOR_TRANSPARENT decode");
+
+    // rgb_u32: 0x2563EB = 2450411
+    kaku rgb = rgb_u32(2450411);
+    testing.expect(rgb.r == 37 && rgb.g == 99 && rgb.b == 235 && rgb.a == 255, "rgb_u32 decode");
+
+    kaku neg = rgba_u32(-10);
+    testing.expect(neg.r == 0 && neg.g == 0 && neg.b == 0 && neg.a == 0, "negative packed clamped to 0");
+
+    kaku clamped = color_rgba(300, -1, 128, 999);
+    testing.expect(clamped.r == 255 && clamped.g == 0 && clamped.b == 128 && clamped.a == 255, "color_rgba clamp");
+
+    kaku opaque = color_rgb(15, 23, 42);
+    testing.expect(opaque.r == 15 && opaque.g == 23 && opaque.b == 42 && opaque.a == 255, "color_rgb alpha 255");
+}
+
+waza test_style_presets_and_button_states() -> unit {
+    kaku panel = style_panel();
+    testing.expect(color_to_u32(panel.fill) == COLOR_PANEL, "panel fill token");
+    testing.expect(color_to_u32(panel.border) == COLOR_BORDER, "panel border token");
+    testing.expect(color_to_u32(panel.text) == COLOR_TEXT, "panel text token");
+    testing.expect(panel.border_width == BORDER_WIDTH_DEFAULT && panel.radius == RADIUS_NONE, "panel border/radius");
+    testing.expect(panel.font_size == FONT_SIZE_BODY, "panel font size");
+
+    kaku btn_acc = style_button(hai, BTN_NORMAL);
+    testing.expect(color_to_u32(btn_acc.fill) == COLOR_PRIMARY, "accent normal fill");
+    testing.expect(color_to_u32(btn_acc.text) == COLOR_TEXT_INVERSE, "accent normal text");
+
+    kaku btn_acc_h = style_button(hai, BTN_HOVER);
+    testing.expect(color_to_u32(btn_acc_h.fill) == COLOR_PRIMARY_HOVER, "accent hover fill");
+
+    kaku btn_acc_p = style_button(hai, BTN_PRESSED);
+    testing.expect(color_to_u32(btn_acc_p.fill) == COLOR_PRIMARY_PRESSED, "accent pressed fill");
+
+    kaku btn_sec_h = style_button(iie, BTN_HOVER);
+    testing.expect(color_to_u32(btn_sec_h.fill) == COLOR_SURFACE_HOVER, "secondary hover fill");
+    testing.expect(color_to_u32(btn_sec_h.border) == COLOR_BORDER_HOVER, "secondary hover border");
+
+    kaku btn_sec_p = style_button(iie, BTN_PRESSED);
+    testing.expect(color_to_u32(btn_sec_p.fill) == COLOR_SURFACE_PRESSED, "secondary pressed fill");
+    testing.expect(color_to_u32(btn_sec_p.border) == COLOR_BORDER_PRESSED, "secondary pressed border");
+}
+
+waza test_hidpi_scale_and_rect_helpers() -> unit {
+    testing.expect(normalize_scale(0.0) == 1.0, "zero scale falls back to 1.0");
+    testing.expect(normalize_scale(-2.0) == 1.0, "negative scale falls back to 1.0");
+    testing.expect(normalize_scale(2.0) == 2.0, "valid retina scale kept");
+
+    testing.expect(scale_px(10, 2.0) == 20, "scale_px 2x");
+    testing.expect(scale_px(10, 1.5) == 15, "scale_px 1.5x");
+    testing.expect(scale_px(10, 0.0) == 10, "scale_px fallback 1x");
+    testing.expect(scale_px(-10, 2.0) == -20, "scale_px negative");
+
+    testing.expect(scale_f64(14.0, 2.0) == 28.0, "scale_f64 2x");
+    testing.expect(scale_f64(14.0, -1.0) == 14.0, "scale_f64 fallback 1x");
+
+    testing.expect(resolve_fb_dim(1040, 520, 2.0) == 1040, "native fb dim preferred");
+    testing.expect(resolve_fb_dim(0, 520, 2.0) == 1040, "fallback scaled logical dim");
+    testing.expect(resolve_fb_dim(-1, 520, 0.0) == 520, "fallback 1x logical dim");
+
+    kaku r = rect_new(10, 20, 100, 40);
+    testing.expect(rect_contains(r, 10, 20) && !rect_contains(r, 110, 20), "rect_contains bounds");
+    kaku sr = rect_scale(r, 2.0);
+    testing.expect(sr.x == 20 && sr.y == 40 && sr.w == 200 && sr.h == 80, "rect_scale 2x");
+}
+
+waza test_event_helpers_and_null_handles() -> unit {
+    kaku none = event_none();
+    testing.expect(event_is_none(none) && !event_is_close(none), "event_is_none");
+
+    kaku ev_menu = Event { kind: EV_MENU_ITEM, key: 7, x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, button: 0, mods: 0, w: 0, h: 0 };
+    testing.expect(event_is_menu_item(ev_menu) && event_menu_id(ev_menu) == 7, "menu item id");
+    testing.expect(event_menu_id(none) == 0, "non-menu item id is 0");
+
+    kaku ev_key = Event { kind: EV_KEY_DOWN, key: KEY_ESC, x: 12.8, y: 34.2, dx: 0.0, dy: 0.0, button: 0, mods: 0, w: 640, h: 480 };
+    testing.expect(event_is_key_down(ev_key, KEY_ESC), "key down esc");
+    testing.expect(event_mouse_x(ev_key) == 12 && event_mouse_y(ev_key) == 34, "mouse int getters");
+    testing.expect(event_width(ev_key) == 640 && event_height(ev_key) == 480, "size getters");
+
+    kaku ev_resize = Event { kind: EV_RESIZE, key: 0, x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, button: 0, mods: 0, w: 800, h: 600 };
+    testing.expect(event_is_resize(ev_resize), "event_is_resize");
+
+    kaku w = window_none();
+    testing.expect(!window_is_valid(w) && window_scale(w) == 1.0, "window_none invalid with scale 1.0");
+    testing.expect(!menu_is_valid(Menu { handle: cptr(0) }), "empty menu invalid");
+    testing.expect(!tray_is_valid(Tray { handle: cptr(0) }), "empty tray invalid");
+    testing.expect(!surface3d_is_valid(Surface3D { window_handle: cptr(0), native_surface: cptr(0), width: 0, height: 0, scale: 1.0 }), "empty surface3d invalid");
+}
