@@ -419,6 +419,9 @@ class PackageManagerWorkflowTests(unittest.TestCase):
         self.assertEqual(submit.get('environment'), 'chocolatey-community')
         self.assertIn("vars.MIO_PACKAGE_PUBLISH_ENABLED == 'true'", str(propose.get('if')))
         self.assertIn("vars.MIO_CHOCOLATEY_PUBLISH_ENABLED == 'true'", str(submit.get('if')))
+        self.assertIn('inputs.propose_packages', str(propose.get('if')))
+        self.assertIn('needs.prepare.outputs.branch', str(propose.get('if')))
+        self.assertIn('needs.prepare.outputs.branch', str(submit.get('if')))
         # Only the privileged jobs mint or consume publication credentials.
         prepare = str(jobs['prepare'])
         self.assertNotIn('secrets.', prepare)

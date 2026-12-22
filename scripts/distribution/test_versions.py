@@ -98,6 +98,7 @@ class VersionParsingTests(unittest.TestCase):
             'v2.1.2': 'Mio-2.1.2',
             'v2.1.2-rc.1': 'Mio-2.1.2',
             'v2.2.0': 'Mio-2.2.0',
+            'v2.2.1': 'Mio-2.2.1',
             'v3.0.0': 'Mio-3.0.0',
             'v3.0.0-rc.1': 'Mio-3.0.0',
         }
@@ -296,7 +297,7 @@ class BootstrapProfileTests(unittest.TestCase):
         self.assertEqual(selected.returncode, 0, selected.stderr)
         self.assertEqual(json.loads(selected.stdout)['kind'], 'native-v21')
         for args, status in (([], 2), (['--list', '--version', '2.2.0'], 2),
-                             (['--version', 'x'], 1), (['--version', '2.2.1'], 1)):
+                             (['--version', 'x'], 1), (['--version', '2.2.2'], 1)):
             with self.subTest(args=args):
                 rejected = query(*args)
                 self.assertEqual(rejected.returncode, status)
@@ -309,8 +310,9 @@ class BootstrapProfileTests(unittest.TestCase):
         self.assertEqual(bootstrap.seed_kind_for('2.1.2'), 'native-v21')
         self.assertEqual(bootstrap.profile_for('2.1.2').artifact, 'trusted-native-v21')
         self.assertEqual(bootstrap.seed_kind_for('2.2.0'), 'native-v21')
+        self.assertEqual(bootstrap.seed_kind_for('2.2.1'), 'native-v21')
         self.assertEqual(bootstrap.profile_for('2.2.0').artifact, 'trusted-native-v21')
-        for version in ('2.2.1', '3.0.0', '10.0.0'):
+        for version in ('2.2.2', '3.0.0', '10.0.0'):
             with self.subTest(version=version), self.assertRaises(bootstrap.BootstrapProfileMissing):
                 bootstrap.seed_kind_for(version)
 
