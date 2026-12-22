@@ -1,0 +1,109 @@
+yobu "kiso/array";
+yobu "kiso/convert";
+yobu "kiso/string";
+
+waza bv_imm(v: int64) -> string {
+    kaesu string.concat(string.concat("(_ bv", w64_dec(w64_from_i64(v))), " 64)");
+}
+
+// abs_i64 的 SMT-LIB2 QF_BV 规格表达式
+koukai waza abs_i64_smt_spec() -> string {
+    kaesu "(let ((mask (bvashr r0 (_ bv63 64)))) (bvsub (bvxor r0 mask) mask))";
+}
+
+// clamp_nonneg 的 SMT-LIB2 QF_BV 规格表达式：max(r0, 0)
+koukai waza clamp_nonneg_smt_spec() -> string {
+    kaesu "(ite (bvslt r0 (_ bv0 64)) (_ bv0 64) r0)";
+}
+
+// tag_unbox 的 SMT-LIB2 QF_BV 规格表达式：r0 >>s 1
+koukai waza tag_unbox_smt_spec() -> string {
+    kaesu "(bvashr r0 (_ bv1 64))";
+}
+
+// 将候选指令序列翻译为 SMT-LIB2 (BitVec 64) 表达式
+koukai waza candidate_to_smt(insns: []int64) -> string {
+    kaku regs = ["r0", "r1", "(_ bv0 64)", "(_ bv0 64)"];
+    kaku flag_expr = "false";
+    kaku lets: []string = [];
+    kaku step = 0;
+
+    kaku i = 0;
+    aida (i < len(insns)) {
+        kaku d = decode_insn(insns[i]);
+        moshi (d.op == OP_NOP()) {
+            i = i + 1;
+            tsuzuku;
+        }
+        kaku a = regs[mod_i(d.src1, 4)];
+        kaku b = "";
+        moshi (d.use_imm) {
+            b = bv_imm(const_value(d.rhs));
+        } sore {
+            b = regs[mod_i(d.rhs, 4)];
+        }
+
+        moshi (d.op == OP_CMP_LT()) {
+            kaku fsym = string.concat("f", convert.format_int(step));
+            step = step + 1;
+            kaku bind_f = string.concat(string.concat("(", fsym), string.concat(" (bvslt ", string.concat(a, string.concat(" ", string.concat(b, "))")))));
+            array.push(lets, bind_f);
+            flag_expr = fsym;
+            i = i + 1;
+            tsuzuku;
+        }
+
+        kaku sh = string.concat("(bvand ", string.concat(b, " (_ bv63 64))"));
+        kaku expr = a;
+        moshi (d.op == OP_MOV()) { expr = a; }
+        moshi (d.op == OP_ADD()) { expr = string.concat("(bvadd ", string.concat(a, string.concat(" ", string.concat(b, ")")))); }
+        moshi (d.op == OP_SUB()) { expr = string.concat("(bvsub ", string.concat(a, string.concat(" ", string.concat(b, ")")))); }
+        moshi (d.op == OP_MUL()) { expr = string.concat("(bvmul ", string.concat(a, string.concat(" ", string.concat(b, ")")))); }
+        moshi (d.op == OP_SHL()) { expr = string.concat("(bvshl ", string.concat(a, string.concat(" ", string.concat(sh, ")")))); }
+        moshi (d.op == OP_SHR()) { expr = string.concat("(bvlshr ", string.concat(a, string.concat(" ", string.concat(sh, ")")))); }
+        moshi (d.op == OP_SAR()) { expr = string.concat("(bvashr ", string.concat(a, string.concat(" ", string.concat(sh, ")")))); }
+        moshi (d.op == OP_AND()) { expr = string.concat("(bvand ", string.concat(a, string.concat(" ", string.concat(b, ")")))); }
+        moshi (d.op == OP_OR()) { expr = string.concat("(bvor ", string.concat(a, string.concat(" ", string.concat(b, ")")))); }
+        moshi (d.op == OP_XOR()) { expr = string.concat("(bvxor ", string.concat(a, string.concat(" ", string.concat(b, ")")))); }
+        moshi (d.op == OP_NEG()) { expr = string.concat("(bvneg ", string.concat(a, ")")); }
+        moshi (d.op == OP_NOT()) { expr = string.concat("(bvnot ", string.concat(a, ")")); }
+        moshi (d.op == OP_CNEG()) {
+            expr = string.concat("(ite ", string.concat(flag_expr, string.concat(" (bvneg ", string.concat(a, string.concat(") ", string.concat(a, ")"))))));
+        }
+        moshi (d.op == OP_CSEL()) {
+            expr = string.concat("(ite ", string.concat(flag_expr, string.concat(" ", string.concat(a, string.concat(" ", string.concat(b, ")"))))));
+        }
+
+        kaku sym = string.concat("s", convert.format_int(step));
+        step = step + 1;
+        kaku binding = string.concat(string.concat("(", sym), string.concat(" ", string.concat(expr, ")")));
+        array.push(lets, binding);
+        regs[mod_i(d.dst, 4)] = sym;
+        i = i + 1;
+    }
+
+    kaku body = regs[0];
+    kaku j = len(lets) - 1;
+    aida (j >= 0) {
+        body = string.concat("(let (", string.concat(lets[j], string.concat(") ", string.concat(body, ")"))));
+        j = j - 1;
+    }
+    kaesu body;
+}
+
+// 生成完整 Z3 QF_BV 等价性验证查询（返回 unsat 表示对全部 2^64 输入等价）
+koukai waza build_equiv_query(spec_smt: string, cand_insns: []int64) -> string {
+    kaku out = string.new_builder();
+    string.write_string(out, "(set-logic QF_BV)\n");
+    string.write_string(out, "(declare-const r0 (_ BitVec 64))\n");
+    string.write_string(out, "(declare-const r1 (_ BitVec 64))\n");
+    string.write_string(out, "(define-fun spec () (_ BitVec 64) ");
+    string.write_string(out, spec_smt);
+    string.write_string(out, ")\n");
+    string.write_string(out, "(define-fun cand () (_ BitVec 64) ");
+    string.write_string(out, candidate_to_smt(cand_insns));
+    string.write_string(out, ")\n");
+    string.write_string(out, "(assert (not (= spec cand)))\n");
+    string.write_string(out, "(check-sat)\n");
+    kaesu string.builder_string(out);
+}

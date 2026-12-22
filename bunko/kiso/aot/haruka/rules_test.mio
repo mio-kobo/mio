@@ -1,0 +1,41 @@
+yobu "kiso/string";
+yobu "kiso/testing";
+
+waza sample_rules_json() -> []uint8 {
+    kaku b = string.new_builder();
+    string.write_string(b, "[1,\n");
+    string.write_string(b, "[\"apple-m4\",\"abs_i64\",\"asr x2,x0,#63; eor x0,x0,x2; sub x0,x0,x2\",\"cmp r0, #0; cneg r0, r0, lt\",\"h_abs\",1159,1],\n");
+    string.write_string(b, "[\"apple-m4\",\"clamp_nonneg\",\"asr x2,x0,#63; bic x0,x0,x2\",\"cmp r0, #0; csel r0, r2, r0, lt\",\"h_clamp\",1146,1],\n");
+    string.write_string(b, "[\"apple-m4\",\"unproven\",\"a\",\"b\",\"h_u\",1200,0],\n");
+    string.write_string(b, "[\"apple-m4\",\"too_slow\",\"a\",\"b\",\"h_s\",1029,1],\n");
+    string.write_string(b, "[\"other-cpu\",\"abs_i64\",\"a\",\"b\",\"h_o\",1300,1]]\n");
+    kaesu string.to_bytes(string.builder_string(b));
+}
+
+waza test_disabled_by_default() -> unit {
+    kaku t = decode_rule_table(sample_rules_json(), "apple-m4", iie);
+    testing.expect(!t.enabled, "disabled by default");
+    testing.expect(match_rule(t, "abs_i64") == mu, "no match when disabled");
+
+    kaku t2 = load_rules_opt_in("/nonexistent/haruka_rules.json", "apple-m4", iie);
+    testing.expect(!t2.enabled && match_rule(t2, "abs_i64") == mu, "zero-io disabled load");
+}
+
+waza test_opt_in_gate_filtering() -> unit {
+    kaku t = decode_rule_table(sample_rules_json(), "apple-m4", hai);
+    testing.expect(t.enabled, "enabled table");
+
+    kaku r_abs = match_rule(t, "abs_i64");
+    moshi (r_abs == mu) { testing.fail("expected abs_i64 rule hit"); kaesu; }
+    testing.expect(r_abs.speedup_milli == 1159 && r_abs.z3_proven, "abs_i64 matched");
+
+    kaku r_clamp = match_rule(t, "clamp_nonneg");
+    moshi (r_clamp == mu) { testing.fail("expected clamp_nonneg rule hit"); kaesu; }
+    testing.expect(r_clamp.speedup_milli == 1146 && r_clamp.z3_proven, "clamp_nonneg matched");
+
+    testing.expect(match_rule(t, "unproven") == mu, "reject z3_proven == false");
+    testing.expect(match_rule(t, "too_slow") == mu, "reject speedup_milli < 1030");
+
+    kaku t_other = decode_rule_table(sample_rules_json(), "x86_64-zen4", hai);
+    testing.expect(match_rule(t_other, "abs_i64") == mu, "reject cpu_profile mismatch");
+}
