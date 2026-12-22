@@ -1,0 +1,42 @@
+yobu "kiso/testing";
+
+// 纯 Mio 单元测试：不依赖 GPU 硬件、不强制链接 Metal / CUDA。
+
+waza test_gpu_constants() -> unit {
+    testing.expect(GPU_BACKEND_NONE == 0 && GPU_BACKEND_METAL == 1 && GPU_BACKEND_CUDA == 2, "backend constants");
+    testing.expect(GPU_MEM_DEVICE == 0 && GPU_MEM_PINNED == 1 && GPU_MEM_SHARED == 2, "memory mode constants");
+    testing.expect(GPU_OK == 0, "GPU_OK is 0");
+    testing.expect(GPU_ERR_NODEV == -1 && GPU_ERR_COMPILE == -2 && GPU_ERR_OOM == -3, "device/compile/oom codes");
+    testing.expect(GPU_ERR_ARG == -4 && GPU_ERR_RUNTIME == -5 && GPU_ERR_UNSUPPORTED == -6, "arg/runtime/unsupported codes");
+}
+
+waza test_gpu_names_and_errors() -> unit {
+    testing.expect(is_ok(int32(GPU_OK)) && !is_ok(int32(GPU_ERR_UNSUPPORTED)), "is_ok helper");
+    testing.expect(error_name(int32(GPU_OK)) == "GPU_OK", "GPU_OK name");
+    testing.expect(error_name(int32(GPU_ERR_UNSUPPORTED)) == "GPU_ERR_UNSUPPORTED", "GPU_ERR_UNSUPPORTED name");
+    testing.expect(error_name(int32(-99)) == "GPU_ERR_UNKNOWN", "unknown error name");
+    testing.expect(backend_name(int32(GPU_BACKEND_METAL)) == "metal", "metal backend name");
+    testing.expect(backend_name(int32(GPU_BACKEND_CUDA)) == "cuda", "cuda backend name");
+    testing.expect(backend_name(int32(GPU_BACKEND_NONE)) == "none", "none backend name");
+}
+
+waza test_gpu_grid_and_packers() -> unit {
+    testing.expect(grid_dim(0, 256) == uint32(0), "zero total grid");
+    testing.expect(grid_dim(257, 256) == uint32(2), "ceiling division grid");
+    testing.expect(grid_dim(1024, 32) == uint32(32), "exact grid");
+
+    kaku u = pack_u32_le(16777216 + 65536 * 2 + 256 * 3 + 4);
+    testing.expect(len(u) == 4 && u[0] == uint8(4) && u[1] == uint8(3) && u[2] == uint8(2) && u[3] == uint8(1), "u32 LE packing");
+
+    kaku g = pack_gemm_params(1024, 2048, 4096);
+    testing.expect(len(g) == 12, "gemm params byte length");
+    testing.expect(g[0] == uint8(0) && g[1] == uint8(4), "M=1024 LE");
+    testing.expect(g[4] == uint8(0) && g[5] == uint8(8), "N=2048 LE");
+    testing.expect(g[8] == uint8(0) && g[9] == uint8(16), "K=4096 LE");
+}
+
+waza test_gpu_null_handle_guards() -> unit {
+    // 仅测试纯 Mio 参数边界逻辑，避免测试二进制引用外部 mio_gpu_* 符号而触发链接。
+    testing.expect(len(pack_u32_le(0)) == 4 && pack_u32_le(0)[0] == uint8(0), "zero u32 packing");
+    testing.expect(grid_dim(-1, 256) == uint32(0) && grid_dim(256, 0) == uint32(0), "invalid grid guards");
+}

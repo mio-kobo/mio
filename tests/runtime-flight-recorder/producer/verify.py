@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+from geometry.verify import HEADER_BYTES
 from classes.verify import CAPS, MAX, OFFSETS, STRIDE, Meta, Row, image
 from harness import ROOT, run
 
@@ -29,7 +30,7 @@ def sample(cls, head, ordinals, filtered=0, tick=10, actor=0):
 
 def wire(tracks, issued, sealed=True, slot=0, generation=0, cycle=0):
     data = image(Meta(issued=issued, generation=generation, cycle=cycle), slot=slot, sealed=sealed)
-    base = 320 + slot * STRIDE
+    base = HEADER_BYTES + slot * STRIDE
     for cls, track in enumerate(tracks, 1):
         meta = Meta(track.head, max(0, track.head-CAPS[cls-1]), track.filtered,
                     track.rows[-1].producer if track.rows else 0, issued, generation, cycle)
@@ -68,7 +69,8 @@ def feasible(tracks, issued):
 
 def expected(tracks, issued, *, bad=0, generation=0, cycle=0, duplicates=(), regressions=(),
              row_errors=None, class_errors=(), removed=(), missing=None):
-    values = [issued, generation, cycle, bad, 4]
+    tracks = [*tracks, *[Track()] * (len(CAPS) - len(tracks))]
+    values = [issued, generation, cycle, bad, len(CAPS)]
     for i, t in enumerate(tracks):
         values += [t.head, max(0, t.head-CAPS[i]), t.filtered, (missing or {}).get(i, 0),
                    (row_errors or {}).get(i, 0), int(i in class_errors)]
@@ -117,7 +119,7 @@ def cases():
     yield 'open-accounting-provisional', wire(tracks, 4, False), 0, expected(tracks, 4)
     tracks = [sample(1, 1, [1]), sample(2, 2, [2, 3]), empty, empty]
     data = wire(tracks, 4, False)
-    offset = 320 + OFFSETS[1] + 64
+    offset = HEADER_BYTES + OFFSETS[1] + 64
     struct.pack_into('<Q', data, offset, 3)  # unpublished overwrite; all other bytes still from class_seq 1
     yield 'unsealed-class-overwrite', data, 0, expected(tracks, 4, missing={1: 1}, removed=tracks[1].rows[:1])
     clocks = [sample(1, 1, [1], tick=30), sample(2, 1, [2], tick=10), sample(3, 1, [3], tick=11), empty]
@@ -125,20 +127,20 @@ def cases():
     multi = [sample(1, 1, [1], actor=257), empty, empty, empty]
     data = wire(multi, 1, slot=1, generation=1)
     main = [sample(1, 1, [1]), empty, empty, empty]
-    data[320:320+STRIDE] = wire(main, 1)[320:]
+    data[HEADER_BYTES:HEADER_BYTES+STRIDE] = wire(main, 1)[HEADER_BYTES:]
     yield 'different-slots-main', data, 0, expected(main, 1)
     yield 'different-slots-worker', data, 1, expected(multi, 1, generation=1)
     tracks = [empty, sample(2, MAX, [MAX-1, MAX]), empty, empty]
     yield 'max-sparse', wire(tracks, MAX), 0, expected(tracks, MAX)
     broken = [sample(1, 1, [1]), empty, empty, empty]
     data = wire(broken, 1)
-    data[448 + 72] ^= 1
+    data[HEADER_BYTES + 128 + 72] ^= 1
     yield 'only-row-damaged', data, 0, expected(broken, 1, row_errors={0: 1}, removed=broken[0].rows)
     data = wire(all_empty, 0)
-    data[320+24] = 1
-    yield 'bad-shared-metadata', data, 0, expected(all_empty, 0, bad=1, class_errors=range(4))
+    data[HEADER_BYTES+24] = 1
+    yield 'bad-shared-metadata', data, 0, expected(all_empty, 0, bad=1, class_errors=range(len(CAPS)))
     data = wire(all_empty, 0)
-    data[320+OFFSETS[2]+32] = 1
+    data[HEADER_BYTES+OFFSETS[2]+32] = 1
     yield 'bad-single-class-metadata', data, 0, expected(all_empty, 0, class_errors=[2])
     extreme = [Track(filtered=MAX), Track(filtered=MAX), empty, empty]
     yield 'multiple-maximum-counters', wire(extreme, MAX), 0, expected(extreme, MAX, bad=1)
@@ -151,7 +153,7 @@ def cases():
     # word in the same 64-byte header can still prove an excessive subtotal.
     for issued, bad in ((2, 1), (4, 0)):
         data = wire(all_empty, issued)
-        struct.pack_into('<3Q', data, 320 + OFFSETS[1], 1 << 63, 0, 3)
+        struct.pack_into('<3Q', data, HEADER_BYTES + OFFSETS[1], 1 << 63, 0, 3)
         yield f'bad-head-known-filter-{issued}', data, 0, expected(all_empty, issued, bad=bad, class_errors=[1])
     for slot in (-1, 1):
         yield f'invalid-slot-{slot}', wire(all_empty, 0), slot, [0, 0, 0, 1, 0, 0, 0, 0]
