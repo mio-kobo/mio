@@ -1,0 +1,355 @@
+// 双窗口 + 置顶切换 + 0px 直角控件 + CoreText 文字渲染 Demo（Mio v2.3 GUI Phase 2）
+// 视觉遵循教程「晴空露台」规范：浅色背景、0px 直角面板、1px #CBD5E1 边框、#2563EB 强调色。
+
+yobu "kiso/gui";
+yobu "kiso/string";
+yobu "kiso/window";
+
+waza digit_str(d: int64) -> string {
+    moshi (d == 0) { kaesu "0"; }
+    moshi (d == 1) { kaesu "1"; }
+    moshi (d == 2) { kaesu "2"; }
+    moshi (d == 3) { kaesu "3"; }
+    moshi (d == 4) { kaesu "4"; }
+    moshi (d == 5) { kaesu "5"; }
+    moshi (d == 6) { kaesu "6"; }
+    moshi (d == 7) { kaesu "7"; }
+    moshi (d == 8) { kaesu "8"; }
+    kaesu "9";
+}
+
+waza int_to_string(v: int64) -> string {
+    moshi (v == 0) { kaesu "0"; }
+    kaku neg = iie;
+    kaku n = v;
+    moshi (n < 0) {
+        neg = hai;
+        n = -n;
+    }
+    kaku out = "";
+    aida (n > 0) {
+        kaku d = n - (n / 10) * 10;
+        out = string.concat(digit_str(d), out);
+        n = n / 10;
+    }
+    moshi (neg) {
+        out = string.concat("-", out);
+    }
+    kaesu out;
+}
+
+waza draw_text(
+    fb: gui.Framebuffer,
+    scratch: gui.Framebuffer,
+    text: string,
+    font_size: float64,
+    r: int64,
+    g: int64,
+    b: int64,
+    x: int64,
+    y: int64
+) -> int64 {
+    kaku bytes = string.to_bytes(text);
+    kaku drawn_w = window.mio_window_raster_text_rgba(
+        bytes,
+        len(bytes),
+        font_size,
+        r,
+        g,
+        b,
+        255,
+        scratch.pixels,
+        scratch.width,
+        scratch.height,
+        scratch.stride
+    );
+    moshi (drawn_w > 0) {
+        gui.fb_blit_premul_rgba(fb, scratch.pixels, drawn_w, scratch.height, scratch.stride, x, y);
+    }
+    kaesu drawn_w;
+}
+
+waza draw_button(
+    fb: gui.Framebuffer,
+    scratch: gui.Framebuffer,
+    btn: gui.Button,
+    label: string,
+    accent: bool
+) -> unit {
+    kaku bg_r = 255;
+    kaku bg_g = 255;
+    kaku bg_b = 255;
+    kaku bd_r = 203;
+    kaku bd_g = 213;
+    kaku bd_b = 225;
+    kaku tx_r = 15;
+    kaku tx_g = 23;
+    kaku tx_b = 42;
+
+    moshi (accent) {
+        bg_r = 37;
+        bg_g = 99;
+        bg_b = 235;
+        bd_r = 29;
+        bd_g = 78;
+        bd_b = 216;
+        tx_r = 255;
+        tx_g = 255;
+        tx_b = 255;
+        moshi (btn.state == gui.BTN_HOVER) {
+            bg_r = 29;
+            bg_g = 78;
+            bg_b = 216;
+        } sore { moshi (btn.state == gui.BTN_PRESSED) {
+            bg_r = 30;
+            bg_g = 64;
+            bg_b = 175;
+        } }
+    } sore {
+        moshi (btn.state == gui.BTN_HOVER) {
+            bg_r = 241;
+            bg_g = 245;
+            bg_b = 249;
+            bd_r = 148;
+            bd_g = 163;
+            bd_b = 184;
+        } sore { moshi (btn.state == gui.BTN_PRESSED) {
+            bg_r = 226;
+            bg_g = 232;
+            bg_b = 240;
+            bd_r = 100;
+            bd_g = 116;
+            bd_b = 139;
+        } }
+    }
+
+    gui.fb_fill_panel(
+        fb,
+        btn.rect.x,
+        btn.rect.y,
+        btn.rect.w,
+        btn.rect.h,
+        bg_r,
+        bg_g,
+        bg_b,
+        255,
+        bd_r,
+        bd_g,
+        bd_b,
+        255
+    );
+    draw_text(fb, scratch, label, 14.0, tx_r, tx_g, tx_b, btn.rect.x + 14, btn.rect.y + 10);
+}
+
+waza create_companion_window(main_win: cptr, always_on_top: bool) -> cptr {
+    kaku title = string.to_bytes("Mio 副窗口 · 坐标感知");
+    kaku flags = window.MIO_WIN_FLAG_RESIZABLE + window.MIO_WIN_FLAG_HIGH_DPI;
+    moshi (always_on_top) {
+        flags = flags + window.MIO_WIN_FLAG_ALWAYS_ON_TOP;
+    }
+    kaku win2 = window.mio_window_create(title, len(title), 360, 190, flags);
+    moshi (win2 != cptr(0)) {
+        kaku mx = window.mio_window_pos_x(main_win);
+        kaku my = window.mio_window_pos_y(main_win);
+        window.mio_window_set_pos(win2, mx + 540, my + 24);
+    }
+    kaesu win2;
+}
+
+waza poll_to_gui_event(win: cptr, ev_type: int64) -> gui.Event {
+    kaesu gui.Event {
+        kind: ev_type,
+        key: window.mio_event_key(win),
+        x: window.mio_event_x(win),
+        y: window.mio_event_y(win),
+        dx: window.mio_event_dx(win),
+        dy: window.mio_event_dy(win),
+        button: window.mio_event_button(win),
+        mods: window.mio_event_mods(win),
+        w: window.mio_event_w(win),
+        h: window.mio_event_h(win)
+    };
+}
+
+waza main() -> unit {
+    kaku main_title = string.to_bytes("Mio GUI Phase 2 · 主控制台");
+    kaku main_w = 520;
+    kaku main_h = 300;
+    kaku win1 = window.mio_window_create(
+        main_title,
+        len(main_title),
+        main_w,
+        main_h,
+        window.MIO_WIN_FLAG_RESIZABLE + window.MIO_WIN_FLAG_HIGH_DPI
+    );
+    moshi (win1 == cptr(0)) {
+        kaesu;
+    }
+    window.mio_window_set_pos(win1, 140, 160);
+
+    kaku top_enabled = hai;
+    kaku win2 = create_companion_window(win1, top_enabled);
+
+    kaku fb1 = gui.fb_create(main_w, main_h);
+    kaku fb2 = gui.fb_create(360, 190);
+    kaku text_scratch = gui.fb_create(460, 32);
+
+    kaku ui = gui.ui_context_new();
+    kaku btn_toggle_top = gui.button_new(1, 32, 168, 210, 40);
+    kaku btn_reset_win2 = gui.button_new(2, 260, 168, 228, 40);
+
+    kaku running = hai;
+    kaku click_count = 0;
+
+    aida (running && window.mio_window_should_close(win1) == 0) {
+        ui = gui.ui_begin_frame(ui);
+
+        // 主窗口事件循环
+        kaku ev1 = window.mio_window_poll_event(win1);
+        aida (ev1 != window.MIO_EV_NONE) {
+            moshi (ev1 == window.MIO_EV_CLOSE) {
+                running = iie;
+            } sore { moshi (ev1 == window.MIO_EV_KEY_DOWN && window.mio_event_key(win1) == 53) {
+                running = iie;
+            } sore { moshi (ev1 == window.MIO_EV_RESIZE) {
+                kaku nw = window.mio_event_w(win1);
+                kaku nh = window.mio_event_h(win1);
+                moshi (nw > 0 && nh > 0 && (nw != fb1.width || nh != fb1.height)) {
+                    fb1 = gui.fb_create(nw, nh);
+                }
+            } sore {
+                ui = gui.ui_handle_event(ui, poll_to_gui_event(win1, ev1));
+            } } }
+            ev1 = window.mio_window_poll_event(win1);
+        }
+
+        // 副窗口事件循环（独立队列，关闭不影响主窗口）
+        moshi (win2 != cptr(0)) {
+            kaku ev2 = window.mio_window_poll_event(win2);
+            aida (ev2 != window.MIO_EV_NONE) {
+                moshi (ev2 == window.MIO_EV_CLOSE) {
+                    window.mio_window_destroy(win2);
+                    win2 = cptr(0);
+                    ev2 = window.MIO_EV_NONE;
+                } sore { moshi (ev2 == window.MIO_EV_KEY_DOWN && window.mio_event_key(win2) == 53) {
+                    running = iie;
+                    ev2 = window.mio_window_poll_event(win2);
+                } sore { moshi (ev2 == window.MIO_EV_RESIZE) {
+                    kaku nw2 = window.mio_event_w(win2);
+                    kaku nh2 = window.mio_event_h(win2);
+                    moshi (nw2 > 0 && nh2 > 0 && (nw2 != fb2.width || nh2 != fb2.height)) {
+                        fb2 = gui.fb_create(nw2, nh2);
+                    }
+                    ev2 = window.mio_window_poll_event(win2);
+                } sore {
+                    ev2 = window.mio_window_poll_event(win2);
+                } } }
+            }
+            moshi (win2 != cptr(0) && window.mio_window_should_close(win2) != 0) {
+                window.mio_window_destroy(win2);
+                win2 = cptr(0);
+            }
+        }
+
+        // 控件状态机推进
+        kaku step_top = gui.ui_step_button(ui, btn_toggle_top);
+        ui = step_top.ctx;
+        btn_toggle_top = step_top.btn;
+        moshi (step_top.clicked) {
+            click_count = click_count + 1;
+            top_enabled = !top_enabled;
+            moshi (win2 != cptr(0)) {
+                kaku flag = 0;
+                moshi (top_enabled) { flag = 1; }
+                window.mio_window_set_always_on_top(win2, flag);
+            }
+        }
+
+        kaku step_reset = gui.ui_step_button(ui, btn_reset_win2);
+        ui = step_reset.ctx;
+        btn_reset_win2 = step_reset.btn;
+        moshi (step_reset.clicked) {
+            click_count = click_count + 1;
+            moshi (win2 == cptr(0)) {
+                win2 = create_companion_window(win1, top_enabled);
+            } sore {
+                kaku mx = window.mio_window_pos_x(win1);
+                kaku my = window.mio_window_pos_y(win1);
+                window.mio_window_set_pos(win2, mx + 540, my + 24);
+                kaku flag = 0;
+                moshi (top_enabled) { flag = 1; }
+                window.mio_window_set_always_on_top(win2, flag);
+            }
+        }
+
+        // 渲染主窗口（晴空露台 0px 直角规范）
+        gui.fb_clear(fb1, 248, 250, 252, 255);
+        gui.fb_fill_panel(fb1, 16, 16, fb1.width - 32, fb1.height - 32, 255, 255, 255, 255, 203, 213, 225, 255);
+        draw_text(fb1, text_scratch, "Mio v2.3 活体编程 · 双窗口控制台", 18.0, 15, 23, 42, 32, 36);
+
+        kaku status_line = "副窗口状态：已关闭";
+        moshi (win2 != cptr(0)) {
+            kaku wx = window.mio_window_pos_x(win2);
+            kaku wy = window.mio_window_pos_y(win2);
+            kaku top_label = "普通层级";
+            moshi (top_enabled) { top_label = "置顶浮动"; }
+            status_line = string.concat(
+                string.concat(string.concat("副窗口：", top_label), string.concat("  pos=(", int_to_string(wx))),
+                string.concat(string.concat(", ", int_to_string(wy)), ")")
+            );
+        }
+        draw_text(fb1, text_scratch, status_line, 14.0, 71, 85, 105, 32, 82);
+        draw_text(fb1, text_scratch, string.concat("mio_window_set_always_on_top(win2, flag)  // clicks=", int_to_string(click_count)), 12.0, 100, 116, 139, 32, 118);
+
+        kaku top_btn_text = "切换副窗口：置顶开";
+        moshi (top_enabled) {
+            top_btn_text = "切换副窗口：置顶关";
+        }
+        draw_button(fb1, text_scratch, btn_toggle_top, top_btn_text, top_enabled);
+
+        kaku reset_btn_text = "重置副窗口位置";
+        moshi (win2 == cptr(0)) {
+            reset_btn_text = "重新打开副窗口";
+        }
+        draw_button(fb1, text_scratch, btn_reset_win2, reset_btn_text, iie);
+
+        draw_text(fb1, text_scratch, "提示：拖动副窗口观察坐标变化，按 Esc 退出。", 12.0, 100, 116, 139, 32, 236);
+        window.mio_window_present_rgba(win1, fb1.pixels, fb1.width, fb1.height, fb1.stride);
+
+        // 渲染副窗口
+        moshi (win2 != cptr(0)) {
+            gui.fb_clear(fb2, 241, 245, 249, 255);
+            gui.fb_fill_panel(fb2, 12, 12, fb2.width - 24, fb2.height - 24, 255, 255, 255, 255, 203, 213, 225, 255);
+            kaku badge_r = 37;
+            kaku badge_g = 99;
+            kaku badge_b = 235;
+            kaku badge_txt = "置顶浮动 (NSFloatingWindowLevel)";
+            moshi (!top_enabled) {
+                badge_r = 100;
+                badge_g = 116;
+                badge_b = 139;
+                badge_txt = "普通层级 (NSNormalWindowLevel)";
+            }
+            gui.fb_fill_rect(fb2, 12, 12, fb2.width - 24, 4, badge_r, badge_g, badge_b, 255);
+
+            kaku wx2 = window.mio_window_pos_x(win2);
+            kaku wy2 = window.mio_window_pos_y(win2);
+            draw_text(fb2, text_scratch, "副窗口 · 拖动我测试遮挡", 16.0, 15, 23, 42, 26, 30);
+            draw_text(fb2, text_scratch, badge_txt, 13.0, badge_r, badge_g, badge_b, 26, 68);
+            kaku coord_line = string.concat(
+                string.concat("屏幕坐标: x=", int_to_string(wx2)),
+                string.concat("  y=", int_to_string(wy2))
+            );
+            draw_text(fb2, text_scratch, coord_line, 13.0, 71, 85, 105, 26, 104);
+            draw_text(fb2, text_scratch, "关闭本窗口不会退出主控制台", 12.0, 100, 116, 139, 26, 140);
+            window.mio_window_present_rgba(win2, fb2.pixels, fb2.width, fb2.height, fb2.stride);
+        }
+    }
+
+    moshi (win2 != cptr(0)) {
+        window.mio_window_destroy(win2);
+    }
+    window.mio_window_destroy(win1);
+}
+
+main();
