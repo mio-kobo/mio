@@ -228,6 +228,15 @@ class SourceVersionTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.temp = temp
 
+    def test_committed_cli_banner_prepares_stable_and_candidate(self):
+        banner = (Path(__file__).resolve().parents[2] / 'selfhost/cli/main.mio').read_text(encoding='utf-8')
+        for name, kwargs, expected in (('stable-current', {'stable_version': '2.2.1'}, '2.2.1'),
+                                       ('candidate-current', {}, '2.2.1-pr.' + 'a' * 12)):
+            with self.subTest(name=name):
+                source = self.source(name, '2.2.1')
+                (source / 'selfhost/cli/main.mio').write_text(banner, encoding='utf-8')
+                self.assertEqual(prepare(source, 'a' * 40, **kwargs)['version'], expected)
+
     def test_source_version_mismatch_is_rejected(self):
         source = self.source('mismatch', '2.1.1')
         with self.assertRaisesRegex(ValueError, 'source declares Mio 2.1.1'):
