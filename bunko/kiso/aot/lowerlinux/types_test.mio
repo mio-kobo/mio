@@ -1,0 +1,33 @@
+yobu "kiso/encoding/binary";
+yobu "kiso/encoding/mochi";
+yobu "kiso/testing";
+
+waza test_amd64_specializes_direct_calls() -> unit {
+    kaku number = mochi.Constant { tag: uint8(1), bits: binary.U64 { high: uint32(0), low: uint32(7) }, data: [] };
+    kaku sink = mochi.Function { id: 0, name: "sink", name_bytes: [], parameter_count: 1,
+        local_count: 1, returns_value: iie, captures: [], instructions: [26] };
+    kaku entry = mochi.Function { id: 1, name: "$export::entry:v", name_bytes: [], parameter_count: 0,
+        local_count: 0, returns_value: iie, captures: [], instructions: [26] };
+    // Call the same erased signature with int64 and bool arguments.
+    kaku file = mochi.File { version: 14, constants: [number], global_count: 0,
+        instructions: [1, 0, 0, 25, 0, 0, 8, 25, 0, 0], functions: [sink, entry] };
+    kaku executable = compile(file);
+    testing.expect(executable.error == "" && len(executable.bytes) > 0, "AMD64 executable lowers both calls");
+    kaku shared = compile_shared(file, 33554432);
+    testing.expect(shared.error == "" && len(shared.bytes) > 0 && len(shared.locals) == 3,
+        "AMD64 shared code includes the specialized callee");
+}
+
+waza test_amd64_rejects_unsafe_types() -> unit {
+    kaku entry = mochi.Function { id: 0, name: "$export::entry:v", name_bytes: [], parameter_count: 0,
+        local_count: 0, returns_value: iie, captures: [], instructions: [26] };
+    // A bool cannot satisfy the declared int64 representation at byte 1.
+    kaku file = mochi.File { version: 15, constants: [], global_count: 0,
+        instructions: [8, 66, 1, 3], functions: [entry] };
+    kaku executable = compile(file);
+    testing.expect(executable.error == "UNSAFE_TYPE 166" && len(executable.bytes) == 0,
+        "AMD64 executable rejects the type error before emitting code");
+    kaku shared = compile_shared(file, 33554432);
+    testing.expect(shared.error == "UNSAFE_TYPE 166" && len(shared.bytes) == 0,
+        "AMD64 shared lowering rejects the same type error");
+}

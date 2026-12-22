@@ -65,6 +65,17 @@ koukai kata TypeAnalysis {
     cells: [][]bool;
     blocks: []TypeBlock;
     error_detail: int64;
+    // Main has function ID -1. A successful analysis has -1 in all three fields.
+    error_function: int64;
+    error_offset: int64;
+    error_opcode: int64;
+}
+
+kata TypeLocation {
+    function_id: int64;
+    offset: int64;
+    opcode: int64;
+    detail: int64;
 }
 
 waza type_arena() -> TypeArena {
@@ -724,13 +735,13 @@ waza call_hints_with_shapes(file: mochi.File, shapes: []int64) -> [][]int64 {
     kaesu hints;
 }
 
-waza type_block_depths(file: mochi.File, shapes: []int64, data: []uint8, function_id: int64, hints: []int64) -> []int64 {
+waza type_block_depths(file: mochi.File, shapes: []int64, data: []uint8, hints: []int64, failure_offset: []int64) -> []int64 {
     kaku depths = array.make[int64](len(data) + 1, -1);
     kaku boundary = array.make[bool](len(data) + 1, iie);
     kaku offset = 0;
     aida (offset < len(data)) {
         kaku width = type_instruction_width(int64(data[offset]));
-        moshi (width == 0 || offset + width > len(data)) { kaesu []; }
+        moshi (width == 0 || offset + width > len(data)) { failure_offset[0] = offset; kaesu []; }
         boundary[offset] = hai;
         offset = offset + width;
     }
@@ -754,7 +765,7 @@ waza type_block_depths(file: mochi.File, shapes: []int64, data: []uint8, functio
         }
         moshi (opcode == 54) { operand2 = int64(data[offset + 2]); }
         kaku effect = type_stack_effect(file, opcode, operand, operand2);
-        moshi (effect < 0) { kaesu []; }
+        moshi (effect < 0) { failure_offset[0] = offset; kaesu []; }
         kaku effect_push = effect / 65536;
         kaku effect_need = effect - effect_push * 65536;
         moshi (opcode == 45) {
@@ -763,8 +774,8 @@ waza type_block_depths(file: mochi.File, shapes: []int64, data: []uint8, functio
                 effect_push = call_push_with_shapes(file, shapes, data, offset, operand);
             }
         }
-        moshi (effect_push < 0) { kaesu []; }
-        moshi (effect_need < 0 || depths[offset] < effect_need) { kaesu []; }
+        moshi (effect_push < 0) { failure_offset[0] = offset; kaesu []; }
+        moshi (effect_need < 0 || depths[offset] < effect_need) { failure_offset[0] = offset; kaesu []; }
         kaku next_depth = depths[offset] - effect_need + effect_push;
         kaku next = offset + width;
         kaku targets: []int64 = [];
@@ -777,12 +788,12 @@ waza type_block_depths(file: mochi.File, shapes: []int64, data: []uint8, functio
         kaku index = 0;
         aida (index < len(targets)) {
             kaku target = targets[index];
-            moshi (target < 0 || target > len(data) || !boundary[target]) { kaesu []; }
+            moshi (target < 0 || target > len(data) || !boundary[target]) { failure_offset[0] = offset; kaesu []; }
             moshi (depths[target] < 0) {
                 depths[target] = next_depth;
                 array.push(queue, target);
             }
-            moshi (depths[target] != next_depth) { kaesu []; }
+            moshi (depths[target] != next_depth) { failure_offset[0] = offset; kaesu []; }
             index = index + 1;
         }
     }
@@ -827,8 +838,25 @@ waza type_copy_stack(source: []int64) -> []int64 {
     kaesu result;
 }
 
-waza type_fail(function_id: int64, offset: int64, opcode: int64) -> int64 {
+waza type_error_detail(function_id: int64, offset: int64, opcode: int64) -> int64 {
     kaesu (function_id + 1) * 1000000 + offset * 100 + opcode;
+}
+
+waza type_location(block: TypeBlock, offset: int64, opcode: int64) -> TypeLocation {
+    kaesu TypeLocation { function_id: block.function_id, offset: offset, opcode: int64(block.data[offset]),
+        detail: type_error_detail(block.function_id, offset, opcode) };
+}
+
+waza remember_type_location(locations: []TypeLocation, block: TypeBlock, offset: int64, opcode: int64) -> int64 {
+    kaku index = len(locations);
+    array.push(locations, type_location(block, offset, opcode));
+    kaesu index;
+}
+
+waza type_fail(analysis: TypeAnalysis, location: TypeLocation) -> TypeAnalysis {
+    kaesu TypeAnalysis { arena: analysis.arena, globals: analysis.globals, locals: analysis.locals, returns: analysis.returns,
+        upvalues: analysis.upvalues, cells: analysis.cells, blocks: analysis.blocks, error_detail: location.detail,
+        error_function: location.function_id, error_offset: location.offset, error_opcode: location.opcode };
 }
 
 // Build the graph in two stages: reachability establishes exact stack depths,
@@ -1405,21 +1433,21 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
         root = root + 1;
     }
     kaku blocks: []TypeBlock = [];
+    kaku analysis = TypeAnalysis { arena: arena, globals: globals, locals: locals, returns: returns, upvalues: upvalues,
+        cells: cells, blocks: blocks, error_detail: 0, error_function: -1, error_offset: -1, error_opcode: -1 };
+    kaku failure_offset: []int64 = [0];
     kaku block_index = -1;
     aida (block_index < len(file.functions)) {
         kaku data = file.instructions;
         moshi (block_index >= 0) { data = file.functions[block_index].instructions; }
-        kaku depths = type_block_depths(file, arity_shapes, data, block_index, hints[block_index + 1]);
+        kaku depths = type_block_depths(file, arity_shapes, data, hints[block_index + 1], failure_offset);
         moshi (len(depths) == 0) {
-            kaku opcode = 1;
-            moshi (len(data) > 0) {
-                opcode = int64(data[0]);
-                moshi (opcode == 0) {
-                    opcode = 1;
-                }
-            }
-            kaesu TypeAnalysis {
-                arena: arena, globals: globals, locals: locals, returns: returns, upvalues: upvalues, cells: cells, blocks: blocks, error_detail: type_fail(block_index, 0, opcode) };
+            // Keep the legacy block-level error code for stack-depth failures.
+            kaku legacy_opcode = int64(data[0]);
+            moshi (legacy_opcode == 0) { legacy_opcode = 1; }
+            kaku offset = failure_offset[0];
+            kaesu type_fail(analysis, TypeLocation { function_id: block_index, offset: offset,
+                opcode: int64(data[offset]), detail: type_error_detail(block_index, 0, legacy_opcode) });
         }
         kaku entries = array.with_capacity[[]int64](len(data) + 1);
         kaku reachable = array.with_capacity[bool](len(data) + 1);
@@ -1458,10 +1486,12 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
     kaku call_nodes: []int64 = [];
     kaku call_arguments: [][]int64 = [];
     kaku call_results: []int64 = [];
-    kaku call_details: []int64 = [];
-    kaku failed_detail = 0;
+    kaku call_locations: []int64 = [];
+    // Deferred constraints store an index into locations, independent of the legacy code.
+    kaku locations: []TypeLocation = [];
+    kaku failure = TypeLocation { function_id: -1, offset: -1, opcode: -1, detail: 0 };
     block_index = 0;
-    aida (block_index < len(blocks) && failed_detail == 0) {
+    aida (block_index < len(blocks) && failure.detail == 0) {
         kaku block = blocks[block_index];
         kaku local_count = 0;
         moshi (block.function_id >= 0) {
@@ -1469,7 +1499,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
         }
         kaku nonnil = type_nonnil_entries(file, block.data, local_count);
         kaku offset = 0;
-        aida (offset < len(block.data) && failed_detail == 0) {
+        aida (offset < len(block.data) && failure.detail == 0) {
             kaku opcode = int64(block.data[offset]);
             kaku width = type_instruction_width(opcode);
             moshi (!block.reachable[offset]) {
@@ -1492,12 +1522,12 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                     operand = 0;
                 }
             }
-            arena.context[0] = type_fail(block.function_id, offset, opcode);
+            arena.context[0] = type_error_detail(block.function_id, offset, opcode);
             kaku stack = type_copy_stack(block.entry[offset]);
             kaku ok = hai;
             kaku expected = type_stack_effect(file, opcode, operand, operand2);
             moshi (expected < 0) {
-                failed_detail = type_fail(block.function_id, offset, opcode);
+                failure = type_location(block, offset, opcode);
                 offset = offset + width;
                 tsuzuku;
             }
@@ -1510,7 +1540,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                 }
             }
             moshi (expected_push < 0 || len(stack) < expected_need) {
-                failed_detail = type_fail(block.function_id, offset, opcode);
+                failure = type_location(block, offset, opcode);
                 offset = offset + width;
                 tsuzuku;
             }
@@ -1570,7 +1600,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                     kaku node = locals[block.function_id][operand];
                     moshi (nonnil[offset][operand]) {
                         kaku view = type_new(arena, type_unknown);
-                        array.push(projections, [view, node, type_fail(block.function_id, offset, opcode)]);
+                        array.push(projections, [view, node, remember_type_location(locations, block, offset, opcode)]);
                         node = view;
                     }
                     array.push(stack, node);
@@ -1633,7 +1663,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                 ok = type_require(arena, stack[first], type_function_ref);
                 array.push(call_nodes, stack[first]);
                 array.push(call_arguments, args);
-                array.push(call_details, type_fail(block.function_id, offset, opcode));
+                array.push(call_locations, remember_type_location(locations, block, offset, opcode));
                 array.truncate(stack, first);
                 kaku result = -1;
                 moshi (expected_push != 0) {
@@ -1661,7 +1691,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                     kaku parameter = 0;
                     aida (parameter < count && ok) {
                         moshi (is_float_predicate(file.functions[operand])) {
-                            array.push(float_predicate_arguments, [stack[first + parameter], type_fail(block.function_id, offset, opcode)]);
+                            array.push(float_predicate_arguments, [stack[first + parameter], remember_type_location(locations, block, offset, opcode)]);
                         }
                         sore { moshi (!type_join(arena, locals[operand][parameter], stack[first + parameter])) { ok = iie; } }
                         parameter = parameter + 1;
@@ -1742,11 +1772,11 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                     kaku input = type_pop(stack);
                     moshi (operand == 13) { ok = ok && type_require(arena, input, type_string_id); }
                     sore {
-                        array.push(math_arguments, [input, operand, type_fail(block.function_id, offset, opcode)]);
+                        array.push(math_arguments, [input, operand, remember_type_location(locations, block, offset, opcode)]);
                         kaku result = type_new(arena, type_bool);
                         moshi (operand <= 5) {
                             result = type_new(arena, type_unknown);
-                            array.push(kind_links, [result, input, type_fail(block.function_id, offset, opcode)]);
+                            array.push(kind_links, [result, input, remember_type_location(locations, block, offset, opcode)]);
                         }
                         array.push(stack, result);
                     }
@@ -1792,7 +1822,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                 array.push(enum_reads, result);
                 array.push(enum_reads, operand);
                 array.push(enum_reads, enum_read_tag(file, block.data, offset));
-                array.push(enum_reads, type_fail(block.function_id, offset, opcode));
+                array.push(enum_reads, remember_type_location(locations, block, offset, opcode));
                 array.push(stack, result);
                 handled = hai;
             }
@@ -1858,8 +1888,8 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                 kaku left = stack[len(stack) - 1];
                 array.truncate(stack, len(stack) - 1);
                 kaku result = type_new(arena, type_unknown);
-                array.push(kind_links, [left, right, type_fail(block.function_id, offset, opcode)]);
-                array.push(kind_links, [result, left, type_fail(block.function_id, offset, opcode)]);
+                array.push(kind_links, [left, right, remember_type_location(locations, block, offset, opcode)]);
+                array.push(kind_links, [result, left, remember_type_location(locations, block, offset, opcode)]);
                 ok = type_same_kind(arena, left, right, hai) && type_same_kind(arena, result, left, hai);
                 array.push(stack, result);
                 handled = hai;
@@ -1869,7 +1899,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                 array.truncate(stack, len(stack) - 1);
                 kaku left = stack[len(stack) - 1];
                 array.truncate(stack, len(stack) - 1);
-                array.push(kind_links, [left, right, type_fail(block.function_id, offset, opcode)]);
+                array.push(kind_links, [left, right, remember_type_location(locations, block, offset, opcode)]);
                 array.push(stack, type_new(arena, type_bool));
                 handled = hai;
             }
@@ -1877,7 +1907,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                 kaku value = stack[len(stack) - 1];
                 array.truncate(stack, len(stack) - 1);
                 kaku result = type_new(arena, type_unknown);
-                array.push(kind_links, [result, value, type_fail(block.function_id, offset, opcode)]);
+                array.push(kind_links, [result, value, remember_type_location(locations, block, offset, opcode)]);
                 ok = type_same_kind(arena, result, value, hai);
                 array.push(stack, result);
                 handled = hai;
@@ -1905,7 +1935,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                     kaku first = len(stack) - operand;
                     kaku index = first;
                     aida (index < len(stack) && ok) {
-                        array.push(array_links, [node, stack[index], 1, type_fail(block.function_id, offset, opcode)]);
+                        array.push(array_links, [node, stack[index], 1, remember_type_location(locations, block, offset, opcode)]);
                         ok = type_array_link(arena, node, stack[index], hai);
                         index = index + 1;
                     }
@@ -1913,7 +1943,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                 }
                 moshi (opcode == 57) {
                     kaku initial = type_pop(stack);
-                    array.push(array_links, [node, initial, 1, type_fail(block.function_id, offset, opcode)]);
+                    array.push(array_links, [node, initial, 1, remember_type_location(locations, block, offset, opcode)]);
                     ok = ok && type_array_link(arena, node, initial, hai);
                     ok = ok && type_require(arena, type_pop(stack), type_integer);
                 }
@@ -1927,7 +1957,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                 kaku element = type_array_element(arena, receiver);
                 ok = element >= 0 && value >= 0;
                 moshi (ok && opcode == 64) { ok = type_join(arena, receiver, value); }
-                moshi (ok && opcode == 59) { array.push(array_links, [receiver, value, 1, type_fail(block.function_id, offset, opcode)]); }
+                moshi (ok && opcode == 59) { array.push(array_links, [receiver, value, 1, remember_type_location(locations, block, offset, opcode)]); }
                 handled = hai;
             }
             moshi (!handled && (opcode == 60 || opcode == 61 || opcode == 62 || opcode == 63)) {
@@ -1944,7 +1974,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                 kaku result = type_new(arena, type_unknown);
                 array.push(deferred_indexes, receiver);
                 array.push(deferred_indexes, result);
-                array.push(deferred_indexes, type_fail(block.function_id, offset, opcode));
+                array.push(deferred_indexes, remember_type_location(locations, block, offset, opcode));
                 array.push(stack, result);
                 handled = hai;
             }
@@ -1954,7 +1984,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                 kaku receiver = type_pop(stack);
                 kaku element = type_array_element(arena, receiver);
                 ok = element >= 0;
-                moshi (ok) { array.push(array_links, [receiver, value, 1, type_fail(block.function_id, offset, opcode)]); }
+                moshi (ok) { array.push(array_links, [receiver, value, 1, remember_type_location(locations, block, offset, opcode)]); }
                 handled = hai;
             }
             moshi (!handled && (opcode == 3 || opcode == 22)) {
@@ -1983,7 +2013,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                     pushes = pushes - 1;
                 }
             }
-            moshi (!ok) { failed_detail = type_fail(block.function_id, offset, opcode); }
+            moshi (!ok) { failure = type_location(block, offset, opcode); }
             sore {
                 kaku next = offset + width;
                 moshi (opcode == 17) { ok = type_merge_entry(arena, block.entry, operand, stack); }
@@ -1993,7 +2023,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                 moshi (opcode != 17 && opcode != 18 && opcode != 26 && opcode != 27) {
                     ok = type_merge_entry(arena, block.entry, next, stack);
                 }
-                moshi (!ok) { failed_detail = type_fail(block.function_id, offset, opcode); }
+                moshi (!ok) { failure = type_location(block, offset, opcode); }
             }
             offset = offset + width;
         }
@@ -2004,25 +2034,25 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
     // function targets, including recursively through parameters and captures.
     kaku pass = 0;
     kaku changed = hai;
-    aida (changed && failed_detail == 0) {
+    aida (changed && failure.detail == 0) {
         arena.context[0] = -1;
         kaku before = arena.revision[0];
         kaku ki = 0;
-        aida (ki < len(kind_links) && failed_detail == 0) {
+        aida (ki < len(kind_links) && failure.detail == 0) {
             kaku link = kind_links[ki];
-            arena.context[0] = link[2];
-            moshi (!type_same_kind(arena, link[0], link[1], link[2] - (link[2] / 100) * 100 <= 7)) {
-                failed_detail = link[2];
+            arena.context[0] = locations[link[2]].detail;
+            moshi (!type_same_kind(arena, link[0], link[1], locations[link[2]].opcode <= 7)) {
+                failure = locations[link[2]];
             }
             ki = ki + 1;
         }
         ki = 0;
-        aida (ki < len(projections) && failed_detail == 0) {
+        aida (ki < len(projections) && failure.detail == 0) {
             kaku link = projections[ki];
-            arena.context[0] = link[2];
+            arena.context[0] = locations[link[2]].detail;
             kaku view = type_root(arena, link[0]);
             kaku source = type_root(arena, link[1]);
-            moshi (!type_same_kind(arena, view, source, hai)) { failed_detail = link[2]; }
+            moshi (!type_same_kind(arena, view, source, hai)) { failure = locations[link[2]]; }
             // References already use one representation for nil/non-nil.
             // Keep their complete shape/target/variant edges in the existing
             // union; only scalar boxes need a distinct non-nil value view.
@@ -2035,12 +2065,12 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                     arena.revision[0] = arena.revision[0] + 1;
                 }
             } sore { moshi (kind == type_array_ref || kind == type_struct_ref || kind == type_enum_ref || kind == type_map_ref || kind == type_string_id) {
-                    moshi (!type_join(arena, view, source)) { failed_detail = link[2]; }
+                    moshi (!type_join(arena, view, source)) { failure = locations[link[2]]; }
                 } }
             ki = ki + 1;
         }
         kaku di = 0;
-        aida (di < len(deferred_indexes) && failed_detail == 0) {
+        aida (di < len(deferred_indexes) && failure.detail == 0) {
             kaku receiver = deferred_indexes[di];
             moshi (receiver >= 0) {
                 kaku kind = arena.kind[type_root(arena, receiver)];
@@ -2054,32 +2084,32 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                     array.push(array_links, [receiver, result, 0, deferred_indexes[di + 2]]);
                     deferred_indexes[di] = -1;
                 }
-                moshi (!ok) { failed_detail = deferred_indexes[di + 2]; }
+                moshi (!ok) { failure = locations[deferred_indexes[di + 2]]; }
             }
             di = di + 3;
         }
         di = 0;
-        aida (di < len(enum_reads) && failed_detail == 0) {
+        aida (di < len(enum_reads) && failure.detail == 0) {
             kaku variants = arena.variants[type_root(arena, enum_reads[di])];
             kaku tag = enum_reads[di + 3];
             kaku field = enum_reads[di + 2] + 1;
             moshi (tag >= 0 && tag < len(variants) && len(variants[tag]) > field) {
-                moshi (!type_join(arena, enum_reads[di + 1], variants[tag][field])) { failed_detail = enum_reads[di + 4]; }
+                moshi (!type_join(arena, enum_reads[di + 1], variants[tag][field])) { failure = locations[enum_reads[di + 4]]; }
             }
             di = di + 5;
         }
         kaku al = 0;
-        aida (al < len(array_links) && failed_detail == 0) {
+        aida (al < len(array_links) && failure.detail == 0) {
             kaku link = array_links[al];
-            moshi (!type_array_link(arena, link[0], link[1], link[2] == 1)) { failed_detail = link[3]; }
+            moshi (!type_array_link(arena, link[0], link[1], link[2] == 1)) { failure = locations[link[3]]; }
             al = al + 1;
         }
         kaku ci = 0;
-        aida (ci < len(call_nodes) && failed_detail == 0) {
+        aida (ci < len(call_nodes) && failure.detail == 0) {
             kaku node = call_nodes[ci];
             kaku targets = arena.targets[type_root(arena, node)];
             kaku ti = 0;
-            aida (ti < len(targets) && failed_detail == 0) {
+            aida (ti < len(targets) && failure.detail == 0) {
                 kaku target = targets[ti];
                 kaku fn = file.functions[target];
                 kaku args = call_arguments[ci];
@@ -2090,7 +2120,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                     ai = ai + 1;
                 }
                 moshi (ok && fn.returns_value) { ok = type_join(arena, call_results[ci], returns[target]); }
-                moshi (!ok || arena.kind[type_root(arena, node)] != type_function_ref) { failed_detail = call_details[ci]; }
+                moshi (!ok || arena.kind[type_root(arena, node)] != type_function_ref) { failure = locations[call_locations[ci]]; }
                 ti = ti + 1;
             }
             ci = ci + 1;
@@ -2111,12 +2141,12 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
         map_index = map_index + 1;
     }
     kaku ki = 0;
-    aida (ki < len(kind_links) && failed_detail == 0) {
+    aida (ki < len(kind_links) && failure.detail == 0) {
         kaku link = kind_links[ki];
-        kaku op = link[2] - (link[2] / 100) * 100;
+        kaku op = locations[link[2]].opcode;
         kaku kind = arena.kind[type_root(arena, link[0])];
         moshi (kind == type_unknown || ((op == 2 || op == 4 || op == 5 || op == 6 || op == 7) && kind != type_integer && kind != type_float32 && kind != type_float64 && kind != type_float_any)) {
-            failed_detail = link[2];
+            failure = locations[link[2]];
         }
         ki = ki + 1;
     }
@@ -2133,29 +2163,29 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
         index = index + 1;
     }
     kaku mi = 0;
-    aida (mi < len(math_arguments) && failed_detail == 0) {
+    aida (mi < len(math_arguments) && failure.detail == 0) {
         kaku item = math_arguments[mi];
         kaku kind = arena.kind[type_root(arena, item[0])];
         kaku floating = kind == type_float32 || kind == type_float64 || kind == type_float_any;
-        moshi ((!floating && item[1] <= 9) || (!floating && kind != type_integer && item[1] >= 11)) { failed_detail = item[2]; }
+        moshi ((!floating && item[1] <= 9) || (!floating && kind != type_integer && item[1] >= 11)) { failure = locations[item[2]]; }
         mi = mi + 1;
     }
     kaku fi = 0;
-    aida (fi < len(float_predicate_arguments) && failed_detail == 0) {
+    aida (fi < len(float_predicate_arguments) && failure.detail == 0) {
         kaku arg = float_predicate_arguments[fi];
         kaku kind = arena.kind[type_root(arena, arg[0])];
-        moshi (kind != type_float32 && kind != type_float64) { failed_detail = arg[1]; }
+        moshi (kind != type_float32 && kind != type_float64) { failure = locations[arg[1]]; }
         fi = fi + 1;
     }
     kaku ci = 0;
-    aida (ci < len(call_nodes) && failed_detail == 0) {
-        moshi (len(arena.targets[type_root(arena, call_nodes[ci])]) == 0) { failed_detail = call_details[ci]; }
+    aida (ci < len(call_nodes) && failure.detail == 0) {
+        moshi (len(arena.targets[type_root(arena, call_nodes[ci])]) == 0) { failure = locations[call_locations[ci]]; }
         ci = ci + 1;
     }
     // Index is overloaded for strings and arrays. Resolve after all direct
     // call/return edges exist, without guessing unknown receiver kinds.
     kaku progress = hai;
-    aida (progress && failed_detail == 0) {
+    aida (progress && failure.detail == 0) {
         progress = iie;
         kaku index = 0;
         aida (index < len(deferred_indexes)) {
@@ -2167,7 +2197,7 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
                     kaku ok = iie;
                     moshi (kind == type_string_id) { ok = type_require(arena, result, type_integer); }
                     moshi (kind == type_array_ref) { ok = type_array_link(arena, receiver, result, iie); }
-                    moshi (!ok) { failed_detail = deferred_indexes[index + 2]; }
+                    moshi (!ok) { failure = locations[deferred_indexes[index + 2]]; }
                     deferred_indexes[index] = -1;
                     progress = hai;
                 }
@@ -2185,6 +2215,6 @@ waza analyze_types_from(file: mochi.File, trace: bool, exports: []ScalarExport) 
         }
         ni = ni + 1;
     }
-    kaesu TypeAnalysis { arena: arena, globals: globals, locals: locals, returns: returns, upvalues: upvalues, cells: cells,
-        blocks: blocks, error_detail: failed_detail };
+    moshi (failure.detail != 0) { kaesu type_fail(analysis, failure); }
+    kaesu analysis;
 }
