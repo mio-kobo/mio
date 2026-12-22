@@ -183,13 +183,18 @@ waza emit_shared_init(code: x86_64.Assembler, file: mochi.File, analysis: types.
     kaesu "";
 }
 
-koukai waza compile_shared(file: mochi.File, gc_threshold: int64) -> SharedLowerResult {
-    moshi (mochi.has_win64_c(file)) { kaesu shared_failed("E_FFI_TARGET Windows AMD64 C ABI requires windows-amd64"); }
+koukai waza compile_shared(input_file: mochi.File, gc_threshold: int64) -> SharedLowerResult {
+    moshi (mochi.has_win64_c(input_file)) { kaesu shared_failed("E_FFI_TARGET Windows AMD64 C ABI requires windows-amd64"); }
     moshi (gc_threshold < 4096) { kaesu shared_failed("INVALID_GC_THRESHOLD"); }
-    moshi (mochi.has_thread_natives(file)) { kaesu shared_failed("E_SHARED_UNSUPPORTED OS threads cannot be used inside a shared library"); }
-    kaku checked = shared_check_exports(file);
+    moshi (mochi.has_thread_natives(input_file)) { kaesu shared_failed("E_SHARED_UNSUPPORTED OS threads cannot be used inside a shared library"); }
+    kaku checked = shared_check_exports(input_file);
     moshi (checked != "") { kaesu shared_failed(checked); }
-    kaku analysis = types.analyze_types(file);
+    kaku specialized = types.specialize_calls(input_file, types.analyze_types(input_file));
+    kaku file = specialized.file;
+    kaku analysis = specialized.analysis;
+    moshi (analysis.error_detail != 0) {
+        kaesu shared_failed(string.concat("UNSAFE_TYPE ", convert.format_int(analysis.error_detail)));
+    }
     kaku code = x86_64.assembler();
     // Compile-time switches, the same label mechanism as cabi_sysv/darwin_abi: "pic" selects rip-relative data
     // addressing, "cabi_shared" enables the Mio -> C bridge for declared C dependencies.

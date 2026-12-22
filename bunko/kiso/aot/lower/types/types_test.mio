@@ -1,9 +1,12 @@
+yobu "kiso/array";
+yobu "kiso/encoding/binary";
 yobu "kiso/testing";
 
 waza test_precise_root_categories() -> unit {
     kaku arena = type_arena();
     kaku analysis = TypeAnalysis {
-        arena: arena, globals: [], locals: [], returns: [], upvalues: [], cells: [], blocks: [], error_detail: 0 };
+        arena: arena, globals: [], locals: [], returns: [], upvalues: [], cells: [], blocks: [], error_detail: 0,
+        error_function: -1, error_offset: -1, error_opcode: -1 };
     kaku scalar: []int64 = [type_integer, type_float32, type_float64, type_float_any, type_bool];
     kaku i = 0;
     aida (i < len(scalar)) {
@@ -55,4 +58,51 @@ waza test_nonnil_facts_intersect_and_invalidate() -> unit {
     testing.expect(facts[9][0] && !facts[12][0], "a store invalidates the local's non-nil fact");
     facts = type_nonnil_entries(file, [24, 0, 0, 34, 18, 0, 10, 17, 0, 10, 24, 0, 0, 3, 26], 1);
     testing.expect(!facts[10][0], "a nil path at the merge prevents narrowing");
+}
+
+waza test_specialization_distinguishes_colliding_call_locations() -> unit {
+    // Push true and pop it 5000 times, then leave a bool argument for the call.
+    kaku long_body: []uint8 = [];
+    kaku padding: []uint8 = [8, 3];
+    aida (len(long_body) < 10000) { array.append_all(long_body, padding); }
+    kaku short_body: []uint8 = [8, 25, 0, 2, 26];
+    array.append_all(long_body, short_body);
+    kaku long_caller = mochi.Function { id: 0, name: "long_caller", name_bytes: [], parameter_count: 0,
+        local_count: 0, returns_value: iie, captures: [], instructions: long_body };
+    kaku short_caller = mochi.Function { id: 1, name: "short_caller", name_bytes: [], parameter_count: 0,
+        local_count: 0, returns_value: iie, captures: [], instructions: short_body };
+    kaku sink = mochi.Function { id: 2, name: "sink", name_bytes: [], parameter_count: 1,
+        local_count: 1, returns_value: iie, captures: [], instructions: [26] };
+    kaku number = mochi.Constant { tag: uint8(1), bits: binary.U64 { high: uint32(0), low: uint32(7) }, data: [] };
+    // Main constrains sink's original parameter to int64 before both callers pass bools.
+    kaku file = mochi.File { version: 14, constants: [number], global_count: 0,
+        instructions: [1, 0, 0, 25, 0, 2, 25, 0, 0, 25, 0, 1], functions: [long_caller, short_caller, sink] };
+    kaku initial = analyze_types(file);
+    testing.expect(initial.error_detail == 2000125, "the legacy code collides with function 1 at byte 1");
+    testing.expect(initial.error_function == 0 && initial.error_offset == 10001 && initial.error_opcode == 25,
+        "the error points to the call in the long function");
+
+    kaku specialized = specialize_calls(file, initial);
+    testing.expect(specialized.analysis.error_detail == 0, "both colliding sites specialize");
+    testing.expect(specialized.analysis.error_function == -1 && specialized.analysis.error_offset == -1
+        && specialized.analysis.error_opcode == -1, "successful analysis clears the location");
+    testing.expect(len(specialized.file.functions) == 5, "each call gets its own callee");
+    testing.expect(specialized.file.functions[0].instructions[10003] == uint8(3)
+        && specialized.file.functions[1].instructions[3] == uint8(4), "both exact call operands were rewritten");
+    testing.expect(long_body[10003] == uint8(2) && short_body[3] == uint8(2), "the original callers are unchanged");
+}
+
+waza test_type_error_locations_in_main() -> unit {
+    // The float-only math argument is checked after the instruction walk.
+    kaku deferred = analyze_types(mochi.File { version: 14, constants: [], global_count: 0,
+        instructions: [8, 54, 6, 1, 3], functions: [] });
+    testing.expect(deferred.error_detail == 154 && deferred.error_function == -1
+        && deferred.error_offset == 1 && deferred.error_opcode == 54, "deferred type errors retain the main location");
+
+    kaku invalid = mochi.File { version: 14, constants: [], global_count: 0,
+        instructions: [8, 3, 25, 0, 0], functions: [] };
+    kaku rejected = specialize_calls(invalid, analyze_types(invalid));
+    testing.expect(rejected.analysis.error_detail == 8 && rejected.analysis.error_function == -1
+        && rejected.analysis.error_offset == 2 && rejected.analysis.error_opcode == 25,
+        "an invalid target retains its exact location and the legacy block-level code");
 }
