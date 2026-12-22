@@ -660,9 +660,9 @@ waza emit_status_entry(code: arm64.Assembler, label: string, kind: int64, empty_
 }
 
 waza emit_io_entry(code: arm64.Assembler, label: string, reading: bool, empty_tagged: int64) -> unit {
-    emit_resource_io_entry(code, label, reading, empty_tagged, 1);
+    emit_resource_io_entry(code, label, reading, empty_tagged, 1, iie);
 }
-waza emit_resource_io_entry(code: arm64.Assembler, label: string, reading: bool, empty_tagged: int64, kind: int64) -> unit {
+waza emit_resource_io_entry(code: arm64.Assembler, label: string, reading: bool, empty_tagged: int64, kind: int64, no_sigpipe: bool) -> unit {
     arm64.assembler_label(code, label);
     enter(code);
     emit(code, arm64.sub_imm_x(31, 31, 64, iie));
@@ -695,9 +695,17 @@ waza emit_resource_io_entry(code: arm64.Assembler, label: string, reading: bool,
     emit(code, arm64.ldr_x(1, 31, 40));
     emit(code, arm64.add_x(1, 1, 10));
     mov(code, 2, 11);
-    emit(code, arm64.movz_x(16, 4, 0));
-    moshi (reading) {
-        emit(code, arm64.movz_x(16, 3, 0));
+    moshi (no_sigpipe) {
+        // Linux TCP 写入使用 sendto(fd, buf, len, MSG_NOSIGNAL, NULL, 0)。
+        emit(code, arm64.movz_x(3, 16384, 0));
+        emit(code, arm64.movz_x(4, 0, 0));
+        emit(code, arm64.movz_x(5, 0, 0));
+        emit(code, arm64.movz_x(16, 133, 0));
+    } sore {
+        emit(code, arm64.movz_x(16, 4, 0));
+        moshi (reading) {
+            emit(code, arm64.movz_x(16, 3, 0));
+        }
     }
     emit(code, arm64.svc(128));
     arm64.assembler_b_cond(code, 2, string.concat(label, "_syserr"));
