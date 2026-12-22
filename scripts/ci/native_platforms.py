@@ -338,7 +338,7 @@ def cli_checks(report, cli, target, work):
     check("unknown-command", ["--lang", "zh-CN", "help", "missing-command"], code=2, contains=("E_COMMAND", "未知命令"))
     distribution = report.data.get("distribution_input")
     if distribution is None:
-        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip() + "-dev"
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
     else:
         version = distribution["version"]
     check("version", ["--lang", "en-US", "--version"], contains=(f"mio v{version} (",))
