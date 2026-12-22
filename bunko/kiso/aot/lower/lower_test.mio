@@ -305,3 +305,65 @@ waza test_inline_scalar_leaf_matches_body_not_name() -> unit {
         threshold = threshold + 1;
     }
 }
+
+waza scalar_test_abs(value: int64) -> int64 {
+    moshi (value < 0) { kaesu -value; }
+    kaesu value;
+}
+
+waza scalar_test_clamp(value: int64) -> int64 {
+    moshi (value < 0) { kaesu 0; }
+    kaesu value;
+}
+
+waza scalar_test_add3(a: int64, b: int64, c: int64) -> int64 {
+    kaesu (a + b) + c;
+}
+
+waza test_scalar_leaf_abs_boundaries() -> unit {
+    kaku maximum: int64 = 9223372036854775807;
+    kaku minimum = -maximum - 1;
+    testing.expect(scalar_test_abs(minimum) == minimum, "abs(INT64_MIN) wraps");
+    testing.expect(scalar_test_abs(-1) == 1, "abs(-1)");
+    testing.expect(scalar_test_abs(0) == 0, "abs(0)");
+    testing.expect(scalar_test_abs(1) == 1, "abs(1)");
+    testing.expect(scalar_test_abs(maximum) == maximum, "abs(INT64_MAX)");
+}
+
+waza test_scalar_leaf_clamp_zero() -> unit {
+    kaku maximum: int64 = 9223372036854775807;
+    kaku minimum = -maximum - 1;
+    testing.expect(scalar_test_clamp(minimum) == 0, "clamp(INT64_MIN, 0)");
+    testing.expect(scalar_test_clamp(-1) == 0, "clamp(-1, 0)");
+    testing.expect(scalar_test_clamp(0) == 0, "clamp(0, 0)");
+    testing.expect(scalar_test_clamp(1) == 1, "clamp(1, 0)");
+    testing.expect(scalar_test_clamp(maximum) == maximum, "clamp(INT64_MAX, 0)");
+}
+
+waza test_scalar_leaf_add3_boundaries() -> unit {
+    kaku maximum: int64 = 9223372036854775807;
+    kaku minimum = -maximum - 1;
+    testing.expect(scalar_test_add3(7, -11, 3) == -1, "add3 mixed signs");
+    testing.expect(scalar_test_add3(-7, 11, -3) == 1, "add3 mixed signs");
+    testing.expect(scalar_test_add3(maximum, 0, 1) == minimum, "add3 final positive overflow wraps");
+    testing.expect(scalar_test_add3(minimum, 0, -1) == maximum, "add3 final negative overflow wraps");
+    testing.expect(scalar_test_add3(maximum, 1, -1) == maximum, "add3 intermediate overflow wraps");
+}
+
+waza test_scalar_leaf_stack_depth_with_two_returns() -> unit {
+    kaku constants: []mochi.Constant = [
+        mochi.Constant { tag: uint8(1), bits: binary.U64 { high: uint32(0), low: uint32(1) }, data: [] }
+    ];
+    kaku functions: []mochi.Function = [mochi.Function {
+        id: 0, name: "two_returns", name_bytes: [], parameter_count: 0, local_count: 0,
+        returns_value: hai, captures: [],
+        // 两个出口各自从栈顶返回同一个值。
+        instructions: [1, 0, 0, 8, 18, 0, 8, 27, 27]
+    }];
+    kaku file = mochi.File { version: 16, constants: constants, global_count: 0,
+        instructions: [25, 0, 0, 22], functions: functions };
+    kaku prepared = prepare_darwin_functions(file);
+    moshi (prepared.error != mu) { testing.fail("two-return leaf must prepare"); kaesu; }
+    testing.expect(prepared.leaf_max_stack[0] == 2, "CFG peak includes value and branch condition");
+    testing.expect(lower_darwin_function_chunk(prepared, 0).error == mu, "two-return leaf chunk lowers");
+}

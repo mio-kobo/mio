@@ -1990,22 +1990,14 @@ waza cmp_condition_code(opcode: int64) -> int64 {
     kaesu -1;
 }
 
-// 计算纯标量叶子函数的最大操作数栈深度（字节码不合法或超限时返回 -1）。
-waza scalar_leaf_max_stack(data: []uint8) -> int64 {
-    kaku depth = 0;
+// CFG 已求出每条可达指令的入口深度，并包含可达的块末尾。
+waza scalar_leaf_max_stack(block: types.TypeBlock) -> int64 {
     kaku max_depth = 0;
     kaku off = 0;
-    aida (off < len(data)) {
-        kaku op = int64(data[off]);
-        kaku w = width(op);
-        moshi (w == 0 || off + w > len(data)) { kaesu -1; }
-        moshi (op == 1 || op == 8 || op == 9 || op == 24) { depth = depth + 1; }
-        sore { moshi (op == 3 || op == 18 || op == 23 || op == 27) { depth = depth - 1; }
-        sore { moshi (op == 2 || op == 4 || op == 5 || (op >= 11 && op <= 16)) { depth = depth - 1; }
-        sore { moshi (op != 7 && op != 10 && op != 17 && op != 26) { kaesu -1; } } } }
-        moshi (depth < 0) { kaesu -1; }
+    aida (off < len(block.entry)) {
+        kaku depth = len(block.entry[off]);
         moshi (depth > max_depth) { max_depth = depth; }
-        off = off + w;
+        off = off + 1;
     }
     kaesu max_depth;
 }
@@ -2068,7 +2060,7 @@ waza scalar_leaf_stacks(file: mochi.File, analysis: types.TypeAnalysis, special_
     kaku id = 0;
     aida (id < len(file.functions)) {
         moshi (is_scalar_leaf_fn(file, analysis, id, special_gc)) {
-            stacks[id] = scalar_leaf_max_stack(file.functions[id].instructions);
+            stacks[id] = scalar_leaf_max_stack(analysis.blocks[id + 1]);
         }
         id = id + 1;
     }
@@ -3362,6 +3354,7 @@ koukai waza lower_darwin_function_chunk(prepared: PreparedFunctions, id: int64) 
         }
         emit_function_epilogue(code, id);
     } }
+    moshi (len(code.errors) != 0) { kaesu failed_chunk(id, LowerError.EncodeFailure()); }
     kaesu FunctionChunk {
         id: id,
         words: code.words,

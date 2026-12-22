@@ -1,3 +1,5 @@
+yobu "kiso/array";
+yobu "kiso/encoding/binary";
 yobu "kiso/aot/lower";
 yobu "kiso/aot/macho";
 yobu "kiso/aot/sign";
@@ -41,4 +43,25 @@ waza test_parallel_macho_matches_serial() -> unit {
         testing.expect(same, "signed Mach-O is byte-identical");
         mode = mode + 1;
     }
+}
+
+waza test_parallel_merges_specialized_functions() -> unit {
+    kaku sink = mochi.Function { id: 0, name: "sink", name_bytes: [115, 105, 110, 107],
+        parameter_count: 1, local_count: 1, returns_value: iie, captures: [], instructions: [26] };
+    kaku caller = mochi.Function { id: 1, name: "caller", name_bytes: [99, 97, 108, 108, 101, 114],
+        parameter_count: 0, local_count: 0, returns_value: iie, captures: [], instructions: [8, 25, 0, 0, 26] };
+    kaku functions = [sink, caller];
+    // 补足并行门槛；入口先以 int64 调用 sink，caller 再以 bool 调用。
+    aida (len(functions) < 8) {
+        array.push(functions, mochi.Function { id: len(functions), name: "unused", name_bytes: [117, 110, 117, 115, 101, 100],
+            parameter_count: 0, local_count: 0, returns_value: iie, captures: [], instructions: [26] });
+    }
+    kaku number = mochi.Constant { tag: uint8(1), bits: binary.U64 { high: uint32(0), low: uint32(7) }, data: [] };
+    kaku file = mochi.File { version: 14, constants: [number], global_count: 0,
+        instructions: [1, 0, 0, 25, 0, 0, 25, 0, 1], functions: functions };
+    kaku prepared = lower.prepare_darwin_functions(file);
+    testing.expect(prepared.error == mu && len(prepared.file.functions) == 9, "preparation clones the conflicting callee");
+    kaku result = lower_darwin_parallel(mochi.canonical_bytes(file), file, 1073741824, iie, 2);
+    testing.expect(result.used_workers == 2, "specialized chunks merge without serial fallback");
+    testing.expect(result.lowered.error == mu && len(result.lowered.function_words) == 9, "image includes the specialized function");
 }
