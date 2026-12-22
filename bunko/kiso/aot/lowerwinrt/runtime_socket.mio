@@ -1,3 +1,4 @@
+yobu "kiso/aot/lowerlinux";
 yobu "kiso/aot/pe";
 yobu "kiso/aot/x86_64";
 yobu "kiso/array";
@@ -5,20 +6,20 @@ yobu "kiso/convert";
 yobu "kiso/string";
 
 // The PE writer numbers IAT entries across libraries. Winsock follows KERNEL32.
-teisu import_wsa_startup = 31;
-teisu import_wsa_cleanup = 32;
-teisu import_wsa_error = 33;
-teisu import_wsa_socket = 34;
-teisu import_socket_option = 35;
-teisu import_socket_bind = 36;
-teisu import_socket_connect = 37;
-teisu import_socket_listen = 38;
-teisu import_socket_accept = 39;
-teisu import_socket_recv = 40;
-teisu import_socket_send = 41;
-teisu import_socket_close = 42;
-teisu import_socket_ioctl = 43;
-teisu import_socket_getsockopt = 44;
+teisu import_wsa_startup = 33;
+teisu import_wsa_cleanup = 34;
+teisu import_wsa_error = 35;
+teisu import_wsa_socket = 36;
+teisu import_socket_option = 37;
+teisu import_socket_bind = 38;
+teisu import_socket_connect = 39;
+teisu import_socket_listen = 40;
+teisu import_socket_accept = 41;
+teisu import_socket_recv = 42;
+teisu import_socket_send = 43;
+teisu import_socket_close = 44;
+teisu import_socket_ioctl = 45;
+teisu import_socket_getsockopt = 46;
 teisu socket_state = 20; // 20 open, 20 + status failed. File states occupy 1 through 17.
 
 waza winsock_imports() -> pe.ImportLibrary {
@@ -27,7 +28,13 @@ waza winsock_imports() -> pe.ImportLibrary {
             "bind", "connect", "listen", "accept", "recv", "send", "closesocket", "ioctlsocket", "getsockopt"] };
 }
 
-waza winsock_started_cell() -> int64 { kaesu gc_state() + 104; }
+waza winsock_started_cell() -> int64 { kaesu data_base() + winsock_started_offset; }
+
+waza winsock_call(code: x86_64.Assembler, ctx: WinContext, index: int64) -> unit {
+    kaku slot = index;
+    moshi (lowerlinux.windows_threads(code)) { slot = slot + thread_kernel_import_count; }
+    import_call(code, ctx, slot);
+}
 
 // Mio's internal calls can enter with either stack alignment. Reserve the Win64 shadow
 // space (and any stack arguments) below the rbp-relative locals.
@@ -36,6 +43,16 @@ waza socket_frame(code: x86_64.Assembler, name: string, bytes: int64) -> int64 {
     x86_64.and_ri(code, x86_64.rsp, -16);
     x86_64.sub_ri(code, x86_64.rsp, bytes);
     kaesu begin;
+}
+
+// 阻塞期间发布托管调用栈；传给 Winsock 的数组必须在 GC 中保持存活。
+waza socket_block_enter(code: x86_64.Assembler, buffer: int64, status: int64) -> unit {
+    x86_64.mov_load(code, x86_64.rdi, x86_64.rbp, 0);
+    moshi (buffer == 0) { x86_64.xor_rr(code, x86_64.rsi, x86_64.rsi); }
+    sore { x86_64.mov_load(code, x86_64.rsi, x86_64.rbp, buffer); }
+    moshi (status == 0) { x86_64.xor_rr(code, x86_64.rdx, x86_64.rdx); }
+    sore { x86_64.mov_load(code, x86_64.rdx, x86_64.rbp, status); }
+    x86_64.call(code, "rt.blk_enter");
 }
 
 waza socket_status_label(code: int64) -> string {
@@ -103,7 +120,7 @@ waza emit_socket_status(code: x86_64.Assembler) -> unit {
 
 waza emit_socket_errors(code: x86_64.Assembler, ctx: WinContext) -> unit {
     kaku begin = socket_frame(code, "rt.sock_last_error", 32);
-    import_call(code, ctx, import_wsa_error);
+    winsock_call(code, ctx, import_wsa_error);
     x86_64.zero_extend_eax(code);
     emit_epilogue(code);
     close_frame(code, ctx, begin, 0);
@@ -172,7 +189,7 @@ waza emit_socket_resources(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_ne, "rt.sock_wrap.done");
     x86_64.mov_load(code, x86_64.rcx, x86_64.rbp, -8);
-    import_call(code, ctx, import_socket_close);
+    winsock_call(code, ctx, import_socket_close);
     x86_64.mov_ri(code, x86_64.rax, 0);
     x86_64.jmp(code, "rt.sock_wrap.done");
     x86_64.label(code, "rt.sock_wrap.failed");
@@ -198,7 +215,7 @@ waza emit_socket_resources(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.mov_store(code, x86_64.rax, 8, x86_64.r8);
     x86_64.mov_ri(code, x86_64.rax, 0);
     x86_64.jcc(code, x86_64.cc_ne, "rt.sock_close.done");
-    import_call(code, ctx, import_socket_close);
+    winsock_call(code, ctx, import_socket_close);
     x86_64.call(code, "rt.sock_int_status");
     x86_64.jmp(code, "rt.sock_close.done");
     x86_64.label(code, "rt.sock_close.closed");
@@ -214,13 +231,14 @@ waza emit_socket_resources(code: x86_64.Assembler, ctx: WinContext) -> unit {
 waza emit_socket_open(code: x86_64.Assembler, ctx: WinContext) -> unit {
     // 32-byte shadow space plus room for the 64-bit WSADATA struct.
     kaku begin = socket_frame(code, "rt.sock_startup", 448);
+    moshi (lowerlinux.windows_threads(code)) { x86_64.call(code, "rt.mut_lock_acquire"); }
     x86_64.mov_ri(code, x86_64.rcx, winsock_started_cell());
     x86_64.mov_load(code, x86_64.rax, x86_64.rcx, 0);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_ne, "rt.sock_startup.ok");
     x86_64.mov_ri(code, x86_64.rcx, 514); // MAKEWORD(2, 2)
     x86_64.lea(code, x86_64.rdx, x86_64.rsp, 32);
-    import_call(code, ctx, import_wsa_startup);
+    winsock_call(code, ctx, import_wsa_startup);
     x86_64.zero_extend_eax(code);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_ne, "rt.sock_startup.done"); // WSAStartup returns its own error.
@@ -228,7 +246,7 @@ waza emit_socket_open(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.and_ri(code, x86_64.rax, 65535); // WSADATA.wVersion
     x86_64.cmp_ri(code, x86_64.rax, 514);
     x86_64.jcc(code, x86_64.cc_e, "rt.sock_startup.started");
-    import_call(code, ctx, import_wsa_cleanup);
+    winsock_call(code, ctx, import_wsa_cleanup);
     x86_64.mov_ri(code, x86_64.rax, 10092); // WSAVERNOTSUPPORTED
     x86_64.jmp(code, "rt.sock_startup.done");
     x86_64.label(code, "rt.sock_startup.started");
@@ -238,6 +256,7 @@ waza emit_socket_open(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.label(code, "rt.sock_startup.ok");
     x86_64.mov_ri(code, x86_64.rax, 0);
     x86_64.label(code, "rt.sock_startup.done");
+    moshi (lowerlinux.windows_threads(code)) { x86_64.call(code, "rt.mut_lock_release"); }
     emit_epilogue(code);
     close_frame(code, ctx, begin, 0);
 
@@ -253,7 +272,7 @@ waza emit_socket_open(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.mov_store(code, x86_64.rsp, 32, x86_64.rax);
     x86_64.mov_ri(code, x86_64.rax, 128); // WSA_FLAG_NO_HANDLE_INHERIT
     x86_64.mov_store(code, x86_64.rsp, 40, x86_64.rax);
-    import_call(code, ctx, import_wsa_socket);
+    winsock_call(code, ctx, import_wsa_socket);
     x86_64.call(code, "rt.sock_wrap");
     x86_64.jmp(code, "rt.sock_open.done");
     x86_64.label(code, "rt.sock_open.failed");
@@ -317,17 +336,21 @@ waza emit_socket_address(code: x86_64.Assembler, ctx: WinContext, name: string, 
         x86_64.lea(code, x86_64.r9, x86_64.rbp, -16);
         x86_64.mov_ri(code, x86_64.rax, 4); // sizeof(BOOL)
         x86_64.mov_store(code, x86_64.rsp, 32, x86_64.rax);
-        import_call(code, ctx, import_socket_option);
+        winsock_call(code, ctx, import_socket_option);
         x86_64.call(code, "rt.sock_int_status");
         x86_64.test_rr(code, x86_64.rax, x86_64.rax);
         x86_64.jcc(code, x86_64.cc_ne, string.concat(name, ".done"));
     }
+    kaku blocks = !binding && lowerlinux.windows_threads(code);
+    moshi (blocks) { socket_block_enter(code, 0, -8); }
     x86_64.mov_load(code, x86_64.rcx, x86_64.rbp, -40);
     x86_64.lea(code, x86_64.rdx, x86_64.rbp, -64);
     x86_64.mov_ri(code, x86_64.r8, 16);
-    moshi (binding) { import_call(code, ctx, import_socket_bind); }
-    sore { import_call(code, ctx, import_socket_connect); }
+    moshi (binding) { winsock_call(code, ctx, import_socket_bind); }
+    sore { winsock_call(code, ctx, import_socket_connect); }
     x86_64.call(code, "rt.sock_int_status");
+    // 在重入 GC 前读取 WSA 错误；TLS 查询可能改写 LastError。
+    moshi (blocks) { x86_64.call(code, "rt.blk_leave"); }
     // A nonblocking connect reports WSAEWOULDBLOCK (status 8) while it is in progress: that is status 10 (in progress), not "would block".
     moshi (!binding) {
         x86_64.cmp_ri(code, x86_64.rax, 8);
@@ -365,7 +388,7 @@ waza emit_socket_listen(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.jcc(code, x86_64.cc_a, "rt.sock_listen.invalid");
     x86_64.mov_load(code, x86_64.rcx, x86_64.rax, 0);
     x86_64.mov_rr(code, x86_64.rdx, x86_64.rsi);
-    import_call(code, ctx, import_socket_listen);
+    winsock_call(code, ctx, import_socket_listen);
     x86_64.call(code, "rt.sock_int_status");
     x86_64.jmp(code, "rt.sock_listen.done");
     x86_64.label(code, "rt.sock_listen.invalid");
@@ -380,14 +403,33 @@ waza emit_socket_listen(code: x86_64.Assembler, ctx: WinContext) -> unit {
     emit_epilogue(code);
     close_frame(code, ctx, begin, 0);
 
-    begin = socket_frame(code, "rt.sock_accept", 32);
+    kaku threads = lowerlinux.windows_threads(code);
+    kaku accept_frame_bytes = 32;
+    moshi (threads) { accept_frame_bytes = 48; }
+    begin = socket_frame(code, "rt.sock_accept", accept_frame_bytes);
     x86_64.call(code, "rt.sock_slot");
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_l, "rt.sock_accept.state");
     x86_64.mov_load(code, x86_64.rcx, x86_64.rax, 0);
+    moshi (threads) {
+        x86_64.mov_store(code, x86_64.rbp, -8, x86_64.rcx);
+        socket_block_enter(code, 0, 0);
+        x86_64.mov_load(code, x86_64.rcx, x86_64.rbp, -8);
+    }
     x86_64.mov_ri(code, x86_64.rdx, 0);
     x86_64.mov_ri(code, x86_64.r8, 0);
-    import_call(code, ctx, import_socket_accept);
+    winsock_call(code, ctx, import_socket_accept);
+    moshi (threads) {
+        x86_64.cmp_ri(code, x86_64.rax, -1);
+        x86_64.jcc(code, x86_64.cc_ne, "rt.sock_accept.reenter");
+        x86_64.call(code, "rt.sock_last_error");
+        x86_64.call(code, "rt.sock_classify");
+        x86_64.neg_r(code, x86_64.rax);
+        x86_64.call(code, "rt.blk_leave");
+        x86_64.jmp(code, "rt.sock_accept.state");
+        x86_64.label(code, "rt.sock_accept.reenter");
+        x86_64.call(code, "rt.blk_leave");
+    }
     x86_64.call(code, "rt.sock_wrap");
     x86_64.jmp(code, "rt.sock_accept.done");
     x86_64.label(code, "rt.sock_accept.state");
@@ -399,7 +441,10 @@ waza emit_socket_listen(code: x86_64.Assembler, ctx: WinContext) -> unit {
 
 // rdi = token, rsi = bytes, rdx = offset, rcx = length, r8 = status array.
 waza emit_socket_transfer(code: x86_64.Assembler, ctx: WinContext, name: string, reading: bool) -> unit {
-    kaku begin = socket_frame(code, name, 80);
+    kaku threads = lowerlinux.windows_threads(code);
+    kaku frame_bytes = 80;
+    moshi (threads) { frame_bytes = 96; }
+    kaku begin = socket_frame(code, name, frame_bytes);
     x86_64.mov_store(code, x86_64.rbp, -8, x86_64.rsi);
     x86_64.mov_store(code, x86_64.rbp, -16, x86_64.rdx);
     x86_64.mov_store(code, x86_64.rbp, -24, x86_64.rcx);
@@ -435,15 +480,21 @@ waza emit_socket_transfer(code: x86_64.Assembler, ctx: WinContext, name: string,
     x86_64.jcc(code, x86_64.cc_le, string.concat(name, ".length"));
     x86_64.mov_ri(code, x86_64.r8, 2147483647);
     x86_64.label(code, string.concat(name, ".length"));
+    moshi (threads) {
+        x86_64.mov_store(code, x86_64.rbp, -48, x86_64.rsi);
+        socket_block_enter(code, -8, -32);
+        x86_64.mov_load(code, x86_64.rsi, x86_64.rbp, -48);
+    }
     x86_64.mov_load(code, x86_64.rcx, x86_64.rbp, -40);
     x86_64.mov_rr(code, x86_64.rdx, x86_64.rsi);
     x86_64.mov_ri(code, x86_64.r9, 0);
-    moshi (reading) { import_call(code, ctx, import_socket_recv); }
-    sore { import_call(code, ctx, import_socket_send); }
+    moshi (reading) { winsock_call(code, ctx, import_socket_recv); }
+    sore { winsock_call(code, ctx, import_socket_send); }
     x86_64.zero_extend_eax(code);
     x86_64.mov_ri(code, x86_64.rdx, 4294967295);
     x86_64.cmp_rr(code, x86_64.rax, x86_64.rdx);
     x86_64.jcc(code, x86_64.cc_e, string.concat(name, ".error"));
+    moshi (threads) { x86_64.call(code, "rt.blk_leave"); }
     x86_64.mov_rr(code, x86_64.rsi, x86_64.rax);
     x86_64.mov_ri(code, x86_64.rcx, 0);
     x86_64.mov_ri(code, x86_64.rdx, 0);
@@ -456,6 +507,7 @@ waza emit_socket_transfer(code: x86_64.Assembler, ctx: WinContext, name: string,
     x86_64.label(code, string.concat(name, ".error"));
     x86_64.call(code, "rt.sock_last_error");
     x86_64.call(code, "rt.sock_classify");
+    moshi (threads) { x86_64.call(code, "rt.blk_leave"); }
     x86_64.jmp(code, string.concat(name, ".no_bytes"));
     x86_64.label(code, string.concat(name, ".range"));
     x86_64.mov_ri(code, x86_64.rax, 1);
@@ -491,7 +543,7 @@ waza emit_socket_nonblock(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.mov_load(code, x86_64.rcx, x86_64.rax, 0);
     x86_64.mov_ri(code, x86_64.rdx, 2147772030); // FIONBIO
     x86_64.lea(code, x86_64.r8, x86_64.rbp, -24);
-    import_call(code, ctx, import_socket_ioctl);
+    winsock_call(code, ctx, import_socket_ioctl);
     x86_64.call(code, "rt.sock_int_status");
     x86_64.jmp(code, "rt.sock_nonblock.done");
     x86_64.label(code, "rt.sock_nonblock.invalid");
@@ -520,7 +572,7 @@ waza emit_socket_option_call(code: x86_64.Assembler, ctx: WinContext, option: in
     x86_64.lea(code, x86_64.r9, x86_64.rbp, -24);
     x86_64.lea(code, x86_64.rax, x86_64.rbp, -32);
     x86_64.mov_store(code, x86_64.rsp, 32, x86_64.rax);
-    import_call(code, ctx, import_socket_getsockopt);
+    winsock_call(code, ctx, import_socket_getsockopt);
     x86_64.call(code, "rt.sock_int_status");
 }
 

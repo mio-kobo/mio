@@ -12,6 +12,7 @@ import (
 	"Mio/internal/resolver"
 	"Mio/internal/token"
 	"Mio/internal/value"
+	"Mio/mma"
 )
 
 // Bytecode 保存编译结果
@@ -108,6 +109,19 @@ type Compiler struct {
 func (c *Compiler) ConfigureFunctionCache(keys map[string]string, cache FunctionCache) {
 	c.functionKeys = keys
 	c.functionCache = cache
+}
+
+// NativeStdinSignature describes the AOT-only operations reachable from shared
+// compiler checkpoints. The Go VM rejects these operations if called.
+func NativeStdinSignature(name string) (mma.FunctionSignature, bool) {
+	switch name {
+	case "mio/os/runtime::stdin_ready":
+		return mma.FunctionSignature{Return: mma.TypeInt64}, true
+	case "mio/os/runtime::stdin_wait":
+		return mma.FunctionSignature{Parameters: []mma.Type{mma.TypeInt64}, Return: mma.TypeInt64}, true
+	default:
+		return mma.FunctionSignature{}, false
+	}
 }
 
 // IncrementalStats 返回函数编译复用统计
@@ -1092,8 +1106,13 @@ func (c *Compiler) registerFunctions(program *ast.Program) error {
 			c.omittedFunctions[symbol] = true
 			continue
 		}
+		name := fn.Name.Name
 		if fn.Native && (strings.HasPrefix(symbol.Name, "mio/thread/runtime::") || strings.HasPrefix(symbol.Name, "mio/os/runtime::")) {
-			return fmt.Errorf("native operation %s is unsupported by the reference VM", symbol.Name)
+			signature, ok := NativeStdinSignature(symbol.Name)
+			if !ok {
+				return fmt.Errorf("native operation %s is unsupported by the reference VM", symbol.Name)
+			}
+			name = "$mma::" + symbol.Name + "::" + mma.SignatureFingerprint(signature)
 		}
 		returnsValue := fn.ReturnType != nil && fn.ReturnType.Name != "unit"
 		if fn.Intrinsic != "" {
@@ -1105,7 +1124,6 @@ func (c *Compiler) registerFunctions(program *ast.Program) error {
 		id := len(c.functions)
 		c.functionIDs[symbol] = id
 		c.functionReturns[symbol] = returnsValue
-		name := fn.Name.Name
 		if fn.CABI {
 			params := make([]string, len(fn.Parameters))
 			for i, p := range fn.Parameters {

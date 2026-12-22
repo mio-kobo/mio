@@ -9,8 +9,9 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from release import stable, immutable, formula, winget, validate, windows_product_code
 from package import digest, inventory, write_json
-from seed_evidence import (GF4, GF4_LOGS, GF4_SEED_SHA256, GF4_SOURCE, NATIVE_V21, SEED_KINDS,
-                           TARGETS, release_context, seed_binding, seed_identity, seed_record)
+from seed_evidence import (GF4, GF4_LOGS, GF4_SEED_SHA256, GF4_SOURCE, NATIVE_V21, NATIVE_V22,
+                           SEED_KINDS, TARGETS, release_context, seed_binding, seed_identity,
+                           seed_record)
 from stable_release import (BUNDLE, EVIDENCE_SCHEMAS, REPORT, archives, assemble, authenticate,
                             check_seed_artifact, docker_archive, evidence_files, installers)
 
@@ -357,14 +358,19 @@ class ReleaseTests(unittest.TestCase):
                                 files={name: digest(base / name) for name in evidence_files(version, kind)})
                 write_json(base / REPORT, evidence)
                 self.assertEqual(authenticate(base, tag, SOURCE), (RUN, kind))
-                self.assertEqual(len(validate(base, tag, release, SOURCE)[1]), 8)
+                if kind == NATIVE_V22:
+                    # The v2.1.1 fixture is reviewed for the v2.1 seed.
+                    with self.assertRaisesRegex(ValueError, 'does not use the reviewed bootstrap seed'):
+                        validate(base, tag, release, SOURCE)
+                else:
+                    self.assertEqual(len(validate(base, tag, release, SOURCE)[1]), 8)
                 args = gh.call_args.args[0]
                 self.assertIn(str(base / BUNDLE), args)
                 self.assertEqual(args[args.index('--source-ref') + 1], 'refs/tags/' + tag)
                 self.assertEqual(args[args.index('--signer-digest') + 1], SOURCE)
                 self.assertEqual(args[args.index('--source-digest') + 1], SOURCE)
                 self.assertIn('--deny-self-hosted-runners', args)
-                wrong_schema = EVIDENCE_SCHEMAS[NATIVE_V21 if kind == GF4 else GF4]
+                wrong_schema = EVIDENCE_SCHEMAS[GF4 if kind == NATIVE_V21 else NATIVE_V21]
                 write_json(base / REPORT, dict(evidence, schema_version=wrong_schema))
                 with self.assertRaisesRegex(ValueError, 'describes different inputs'):
                     authenticate(base, tag, SOURCE)

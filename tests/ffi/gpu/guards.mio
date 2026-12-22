@@ -1,0 +1,60 @@
+yobu "kiso/gpu";
+yobu "kiso/math";
+
+waza expect(ok: bool, operation: string) -> unit {
+    moshi (!ok) { math.fail(operation); }
+}
+
+// 在没有 GPU 设备的 CI 主机上，验证真实后端的 C ABI 和参数边界。
+kaku none = cptr(0);
+kaku buffer: []uint8 = [uint8(165)];
+kaku arg_error = int32(gpu.GPU_ERR_ARG);
+
+gpu.mio_gpu_set_trace_sink(none, none);
+expect(gpu.mio_gpu_device_count() >= int32(0), "device count");
+expect(gpu.mio_gpu_device_create(int32(-1)) == none, "invalid device index");
+gpu.mio_gpu_device_destroy(none);
+expect(gpu.mio_gpu_device_backend(none) == int32(gpu.GPU_BACKEND_NONE), "null device backend");
+expect(!gpu.mio_gpu_device_is_unified(none), "null unified memory");
+expect(gpu.mio_gpu_device_name(none, buffer, 1) == int64(arg_error), "null device name");
+
+expect(gpu.mio_gpu_stream_create(none) == none, "null stream device");
+gpu.mio_gpu_stream_destroy(none);
+expect(gpu.mio_gpu_stream_flush(none) == arg_error, "null stream flush");
+expect(gpu.mio_gpu_stream_sync(none) == arg_error, "null stream sync");
+
+expect(gpu.mio_gpu_buf_alloc(none, 1, int32(gpu.GPU_MEM_SHARED)) == none, "null buffer device");
+gpu.mio_gpu_buf_free(none);
+expect(gpu.mio_gpu_buf_host_ptr(none) == none, "null buffer host pointer");
+expect(gpu.mio_gpu_buf_size(none) == 0, "null buffer size");
+expect(gpu.mio_gpu_copy_async(none, none, 0, none, 0, 1) == arg_error, "null device copy");
+expect(gpu.mio_gpu_copy_h2d_async(none, none, 0, buffer, 1) == arg_error, "null upload");
+expect(gpu.mio_gpu_copy_d2h_async(none, buffer, none, 0, 1) == arg_error, "null download");
+expect(buffer[0] == uint8(165), "invalid writes preserve host bytes");
+
+expect(gpu.mio_gpu_module_load(none, buffer, 1, iie) == none, "null module device");
+expect(gpu.load_module_source(none, "source") == none, "null source module device");
+gpu.mio_gpu_module_free(none);
+expect(gpu.mio_gpu_kernel_get(none, buffer, 1) == none, "null kernel module");
+expect(gpu.get_kernel(none, "entry") == none, "null named kernel module");
+gpu.mio_gpu_kernel_free(none);
+expect(gpu.mio_gpu_kernel_max_threads(none) == int32(0), "null kernel thread count");
+
+gpu.mio_gpu_arg_reset(none);
+expect(gpu.mio_gpu_arg_buf(none, int32(0), none, 0) == arg_error, "null buffer argument");
+expect(gpu.mio_gpu_arg_bytes(none, int32(0), buffer, 1) == arg_error, "null byte argument");
+kaku one = uint32(1);
+expect(gpu.mio_gpu_launch(none, none, one, one, one, one, one, one, uint32(0)) == arg_error, "null kernel launch");
+
+expect(gpu.mio_gpu_event_create(none) == none, "null event device");
+gpu.mio_gpu_event_destroy(none);
+expect(gpu.mio_gpu_event_record(none, none) == arg_error, "null event record");
+expect(gpu.mio_gpu_stream_wait_event(none, none) == arg_error, "null stream wait");
+expect(!gpu.mio_gpu_event_poll(none), "null event poll");
+expect(gpu.mio_gpu_event_wait(none) == arg_error, "null event wait");
+
+expect(gpu.mio_gpu_device_memory_bytes(none) == 0, "null device memory size");
+expect(!gpu.mio_gpu_device_can_peer(none, none), "null peer capability");
+expect(gpu.mio_gpu_device_enable_peer(none, none) == arg_error, "null peer enable");
+expect(gpu.mio_gpu_copy_peer_async(none, none, none, 0, none, none, 0, 1) == arg_error, "null peer copy");
+chant("gpu C ABI guards: ok");

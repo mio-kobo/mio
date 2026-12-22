@@ -222,6 +222,8 @@ waza wr_call(c:arm64.Assembler,name:string) -> unit {
         arm64.assembler_bl(c, "trace_worker_finished");
         arm64.assembler_label(c, started_label);
     }
+    // Linux / Windows worker start handles an OS create failure after the partial context has been closed.
+    moshi (name == "thread_open_shared" && (arm64.assembler_label_word(c, "linux_thread_abi") >= 0 || arm64.assembler_label_word(c, "windows_thread_abi") >= 0)) { kaesu; }
     moshi(arm64.assembler_label_word(c,"worker_evidence")>=0){arm64.assembler_cbnz_x(c,0,"runtime_error");}
     sore {
         kaku names=["gc_block_enter","gc_block_leave","thread_open_shared","thread_wait_started","thread_wait_completion","thread_close","gc_mutator_poll","gc_heap_enter","thread_attach","thread_enter","thread_leave","gc_scan_roots"];
@@ -446,7 +448,12 @@ waza emit_worker_tlab(c:arm64.Assembler,p:[]macho.AddressPatch,first:int64) -> u
     wr_num(c,0,wr_tlab_bytes-16);
     emit(c,arm64.movz_x(1,0,0));
     arm64.assembler_bl(c,"runtime_alloc_reserve");
-    arm64.assembler_cbz_x(c,0,"runtime_tlab_refill_done");
+    arm64.assembler_cbnz_x(c,0,"runtime_tlab_refill_ok");
+    // 堆碎片化无连续 32 KiB 空闲块时，持锁直接回退 runtime_alloc_try，避免每个小对象释放锁并退入完整 STW Epoch。
+    emit(c,arm64.ldp_x(0,1,31,8));
+    arm64.assembler_bl(c,"runtime_alloc_try");
+    arm64.assembler_b(c,"runtime_tlab_refill_done");
+    arm64.assembler_label(c,"runtime_tlab_refill_ok");
     emit(c,arm64.ldr_x(9,31,0));
     wr_addr(c,9,9,wr_tlab);
     emit(c,arm64.sub_imm_x(10,0,16,iie));
@@ -499,8 +506,28 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
     }
     moshi(old_mark_proto_enabled(c)){wr_ctx(c,p,first,9,0);wr_addr(c,9,9,8696);kaku link_slot=0;aida(link_slot<3){wr_ctx(c,p,first,10,link_slot);emit(c,arm64.str_x(9,10,8704));link_slot=link_slot+1;}}
     wr_call(c,"thread_attach");attached_restore(c);
+    // 普通线程构建（无 --observe / worker_evidence）下，若全局 epoch owner == 0（无人持有 stopped epoch），
+    // 直接跳过 attached_save、pthread_getspecific 与 gc_mutator_poll，避免 -j 1 与无竞争轮询的 TLS/协议开销。
+    kaku fast_poll = !wr_observed(c) && arm64.assembler_label_word(c, "worker_evidence") < 0;
     kaku names=["attached_roots_publish","attached_roots_poll","attached_heap_enter"];
-    i=0;aida(i<3){attached_save(c,names[i]);moshi(i>0){wr_obs_begin(c,p,first);}wr_current(c,p,first);wr_increment(c,0,488);
+    i=0;aida(i<3){
+        moshi (fast_poll && (i == 0 || i == 1)) {
+            kaku slow_lbl = string.concat(names[i], "_slow");
+            arm64.assembler_label(c, names[i]);
+            emit(c, arm64.stp_pre_x(9, 10, 31, -16));
+            wr_ctx(c, p, first, 9, 0);
+            emit(c, arm64.add_imm_x(9, 9, 400 + gc.gc_registry_owner, iie));
+            emit(c, arm64.ldar_x(10, 9));
+            arm64.assembler_cbnz_x(c, 10, slow_lbl);
+            emit(c, arm64.ldp_post_x(9, 10, 31, 16));
+            emit(c, arm64.ret());
+            arm64.assembler_label(c, slow_lbl);
+            emit(c, arm64.ldp_post_x(9, 10, 31, 16));
+            attached_save(c, string.concat(names[i], "_enter"));
+        } sore {
+            attached_save(c,names[i]);
+        }
+        moshi(i>0){wr_obs_begin(c,p,first);}wr_current(c,p,first);wr_increment(c,0,488);
         moshi(i==1){wr_increment(c,0,480);move_x(c,1,24);wr_call(c,"gc_mutator_poll");wr_obs_end(c,p,first,1);}
         moshi(i==2){move_x(c,1,24);wr_call(c,"gc_heap_enter");wr_obs_end(c,p,first,0);}
         attached_restore(c);i=i+1;
@@ -509,7 +536,22 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
     // to continue a straight-line run of this thread's own epoch. The thread that owns the epoch is the only one that can clear the owner word, so
     // when the owner is this thread nothing is released and only the shadow-root head is republished (release store, as gc_mutator_poll does);
     // when the epoch is not owned any more (a blocking native in the previous opcode ended it) this is exactly gc_mutator_poll.
-    attached_save(c,"attached_roots_retain");wr_current(c,p,first);wr_increment(c,0,488);
+    moshi (fast_poll) {
+        arm64.assembler_label(c, "attached_roots_retain");
+        emit(c, arm64.stp_pre_x(9, 10, 31, -16));
+        wr_ctx(c, p, first, 9, 0);
+        emit(c, arm64.add_imm_x(9, 9, 400 + gc.gc_registry_owner, iie));
+        emit(c, arm64.ldar_x(10, 9));
+        arm64.assembler_cbnz_x(c, 10, "attached_roots_retain_slow");
+        emit(c, arm64.ldp_post_x(9, 10, 31, 16));
+        emit(c, arm64.ret());
+        arm64.assembler_label(c, "attached_roots_retain_slow");
+        emit(c, arm64.ldp_post_x(9, 10, 31, 16));
+        attached_save(c, "attached_roots_retain_enter");
+    } sore {
+        attached_save(c,"attached_roots_retain");
+    }
+    wr_current(c,p,first);wr_increment(c,0,488);
     emit(c,arm64.ldr_x(9,0,gc.thread_registry));emit(c,arm64.add_imm_x(9,9,gc.gc_registry_owner,iie));emit(c,arm64.ldar_x(10,9));emit(c,arm64.cmp_x(10,0));arm64.assembler_b_cond(c,1,"attached_retain_not_owner");
     emit(c,arm64.add_imm_x(9,0,gc.thread_shadow,iie));emit(c,arm64.stlr_x(24,9));
     moshi(wr_observed(c)){wr_num(c,11,wr_obs+wr_obs_retained);emit(c,arm64.add_x(11,0,11));emit(c,arm64.ldr_x(12,11,0));emit(c,arm64.add_imm_x(12,12,1,iie));emit(c,arm64.str_x(12,11,0));}
@@ -840,10 +882,30 @@ waza emit_worker_root_runtime(c:arm64.Assembler,p:[]macho.AddressPatch,first:int
     emit(c,arm64.str_x(9,10,gc.thread_user));emit(c,arm64.str_x(9,10,560));emit(c,arm64.str_x(31,10,544));wr_num(c,11,1);emit(c,arm64.str_x(11,10,552));emit(c,arm64.add_imm_x(9,10,544,iie));emit(c,arm64.str_x(9,10,gc.thread_shadow));
     emit(c,arm64.str_x(23,10,568));emit(c,arm64.str_x(28,10,8640));
     kaku worker_address=len(c.words);emit(c,arm64.movz_x(9,0,0));emit(c,arm64.str_x(9,10,gc.thread_entry));
-    wr_poll(c,p,first,"gc_block_enter");emit(c,arm64.ldr_x(0,31,0));wr_imports(c,p,first);wr_call(c,"thread_open_shared");emit(c,arm64.ldr_x(0,31,0));wr_imports(c,p,first);wr_call(c,"thread_wait_started");
+    wr_poll(c,p,first,"gc_block_enter");emit(c,arm64.ldr_x(0,31,0));wr_imports(c,p,first);wr_call(c,"thread_open_shared");
+    kaku linux_threads = arm64.assembler_label_word(c, "linux_thread_abi") >= 0 || arm64.assembler_label_word(c, "windows_thread_abi") >= 0;
+    moshi (linux_threads) { arm64.assembler_cbnz_x(c, 0, "worker_open_failed"); }
+    emit(c,arm64.ldr_x(0,31,0));wr_imports(c,p,first);wr_call(c,"thread_wait_started");
     wr_current(c,p,first);wr_call(c,"gc_block_leave");emit(c,arm64.ldr_x(10,31,0));wr_ctx(c,p,first,9,1);emit(c,arm64.sub_x(9,10,9));wr_num(c,13,wr_stride);emit(c,arm64.udiv_x(9,9,13));emit(c,arm64.add_imm_x(11,9,1,iie));wr_num(c,12,wr_generation);emit(c,arm64.add_x(12,10,12));emit(c,arm64.ldr_x(12,12,0));wr_num(c,13,256);emit(c,arm64.mul_x(12,12,13));emit(c,arm64.add_x(11,11,12));
     wr_addr(c,14,10,wr_claim);emit(c,arm64.stlr_x(11,14));
     emit(c,arm64.str_x(11,31,176));emit(c,arm64.add_imm_x(31,31,32,iie));attached_restore(c);
+    moshi (linux_threads) {
+        // thread_open_shared already closed the partial context. Return its errno and release the slot.
+        arm64.assembler_label(c, "worker_open_failed");
+        emit(c, arm64.cmp_imm_x(0, 35, iie));
+        arm64.assembler_b_cond(c, 1, "worker_open_errno");
+        wr_num(c, 0, 11); // The public API uses Linux EAGAIN for creation limits.
+        arm64.assembler_label(c, "worker_open_errno");
+        emit(c, arm64.sub_x(9, 31, 0));
+        emit(c, arm64.str_x(9, 31, 176));
+        wr_current(c, p, first);
+        wr_call(c, "gc_block_leave");
+        emit(c, arm64.ldr_x(10, 31, 0));
+        wr_addr(c, 14, 10, wr_claim);
+        emit(c, arm64.stlr_x(31, 14));
+        emit(c, arm64.add_imm_x(31, 31, 32, iie));
+        attached_restore(c);
+    }
     attached_save(c,"attached_worker_join");
     emit(c,arm64.sub_imm_x(31,31,32,iie));
     wr_current(c,p,first);

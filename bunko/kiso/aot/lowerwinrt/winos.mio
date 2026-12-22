@@ -1,3 +1,4 @@
+yobu "kiso/aot/lowerlinux";
 yobu "kiso/aot/lower/types";
 yobu "kiso/aot/pe";
 yobu "kiso/aot/x86_64";
@@ -48,6 +49,8 @@ koukai teisu import_startup_info = 27;
 koukai teisu import_peek_pipe = 28;
 koukai teisu import_file_type = 29;
 koukai teisu import_sleep = 30;
+koukai teisu import_get_console_mode = 31;
+koukai teisu import_write_console = 32;
 koukai teisu io_failure_exit = 111;
 koukai teisu heap_reserve = 8589934592;
 koukai teisu heap_first_commit = 16777216;
@@ -62,11 +65,15 @@ koukai kata WinContext {
 }
 // .data is the first section, at RVA 0x1000 (pe.executable_placed data-first layout): every absolute data address is a
 // link-time constant and the image has no RVA gap.
-koukai teisu data_rva = 4096;
+koukai teisu data_rva = lowerlinux.windows_data_rva;
 koukai waza data_base() -> int64 { kaesu pe.image_base + data_rva; }
 // Scratch zone between the directory buffers and the Mochi globals (131072 bytes): +0 UTF-16 path buffer (64 KiB),
 // +65536 directory-enumeration state, 64 slots x 1024 bytes: [0] find handle (0 = free), [8] entry pending flag,
 // [16..608) WIN32_FIND_DATAW.
+// WinRT 私有槽位在 .data 的空闲区，避开 GC 状态、目录表和堆锁。
+teisu winsock_started_offset = 16;
+teisu records_cache_offset = 24;
+
 waza scratch_path() -> int64 { kaesu data_base() + 8192 + 2097152; }
 waza dir_state() -> int64 { kaesu scratch_path() + 65536; }
 
@@ -127,7 +134,7 @@ waza emit_win_exit(code: x86_64.Assembler, ctx: WinContext) -> unit {
     close_frame(code, ctx, begin, 0);
 }
 
-// rt.write: rcx = fd (1 or 2), rdx = pointer, r8 = length. Writes everything to the inherited synchronous handle;
+// rt.write: rcx = fd (1 or 2), rdx = UTF-8 pointer, r8 = length. Writes everything to the inherited synchronous handle;
 // any failure, zero progress or oversized count exits with 111. Preserves rsi, rdi, rbx (nonvolatile); clobbers the rest.
 // Frame after realignment: [0,32) shadow, +32 fifth argument, +40 bytes written, +48 handle, +56 cursor, +64 remaining.
 waza emit_win_write(code: x86_64.Assembler, ctx: WinContext) -> unit {
@@ -147,6 +154,13 @@ waza emit_win_write(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.cmp_ri(code, x86_64.rax, -1);
     x86_64.jcc(code, x86_64.cc_e, "rt.write.failure");
     x86_64.mov_store(code, x86_64.rsp, 48, x86_64.rax);
+    x86_64.mov_rr(code, x86_64.rcx, x86_64.rax);
+    x86_64.lea(code, x86_64.rdx, x86_64.rsp, 40);
+    import_call(code, ctx, import_get_console_mode);
+    x86_64.zero_extend_eax(code);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.write.console");
+    // Redirection to files and pipes keeps the original UTF-8 bytes.
     x86_64.label(code, "rt.write.again");
     x86_64.mov_load(code, x86_64.r8, x86_64.rsp, 64);
     x86_64.test_rr(code, x86_64.r8, x86_64.r8);
@@ -173,9 +187,101 @@ waza emit_win_write(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.add_rr(code, x86_64.rdx, x86_64.rax);
     x86_64.mov_store(code, x86_64.rsp, 56, x86_64.rdx);
     x86_64.jmp(code, "rt.write.again");
+    x86_64.label(code, "rt.write.console");
+    x86_64.mov_load(code, x86_64.rcx, x86_64.rsp, 48);
+    x86_64.mov_load(code, x86_64.rdx, x86_64.rsp, 56);
+    x86_64.mov_load(code, x86_64.r8, x86_64.rsp, 64);
+    x86_64.call(code, "rt.console_write");
     x86_64.label(code, "rt.write.done");
     emit_epilogue(code);
     x86_64.label(code, "rt.write.failure");
+    x86_64.mov_ri(code, x86_64.rcx, io_failure_exit);
+    x86_64.call(code, "rt.exit");
+    close_frame(code, ctx, begin, 0);
+}
+
+// rt.console_write: rcx = console handle, rdx = UTF-8 pointer, r8 = byte count.
+// Convert up to 512 bytes at a time in a stack buffer, independently of the console's output code page.
+// After shadow space and stack arguments, locals are: +48 count written, +56 handle, +64 UTF-8 cursor,
+// +72 UTF-8 bytes left, +80 chunk bytes, +88 UTF-16 cursor, +96 UTF-16 units left, +112 UTF-16 buffer.
+waza emit_win_console_write(code: x86_64.Assembler, ctx: WinContext) -> unit {
+    kaku chunk = 512;
+    kaku begin = open_frame(code, "rt.console_write", 0);
+    x86_64.and_ri(code, x86_64.rsp, -16);
+    x86_64.sub_ri(code, x86_64.rsp, 112 + chunk * 2);
+    x86_64.mov_store(code, x86_64.rsp, 56, x86_64.rcx);
+    x86_64.mov_store(code, x86_64.rsp, 64, x86_64.rdx);
+    x86_64.mov_store(code, x86_64.rsp, 72, x86_64.r8);
+    x86_64.label(code, "rt.console_write.next");
+    x86_64.mov_load(code, x86_64.r9, x86_64.rsp, 72);
+    x86_64.test_rr(code, x86_64.r9, x86_64.r9);
+    x86_64.jcc(code, x86_64.cc_e, "rt.console_write.done");
+    x86_64.mov_load(code, x86_64.r8, x86_64.rsp, 64);
+    x86_64.cmp_ri(code, x86_64.r9, chunk);
+    x86_64.jcc(code, x86_64.cc_be, "rt.console_write.convert");
+    x86_64.mov_ri(code, x86_64.r9, chunk);
+    // If the next chunk would start on a UTF-8 continuation byte, move the boundary back to its lead byte.
+    x86_64.label(code, "rt.console_write.boundary");
+    x86_64.mov_rr(code, x86_64.rax, x86_64.r8);
+    x86_64.add_rr(code, x86_64.rax, x86_64.r9);
+    x86_64.mov_load8(code, x86_64.rax, x86_64.rax, 0);
+    x86_64.and_ri(code, x86_64.rax, 192);
+    x86_64.cmp_ri(code, x86_64.rax, 128);
+    x86_64.jcc(code, x86_64.cc_ne, "rt.console_write.convert");
+    x86_64.sub_ri(code, x86_64.r9, 1);
+    x86_64.cmp_ri(code, x86_64.r9, chunk - 3);
+    x86_64.jcc(code, x86_64.cc_a, "rt.console_write.boundary");
+    x86_64.label(code, "rt.console_write.convert");
+    x86_64.mov_store(code, x86_64.rsp, 80, x86_64.r9);
+    x86_64.mov_ri(code, x86_64.rcx, 65001);
+    x86_64.mov_ri(code, x86_64.rdx, 0);
+    x86_64.lea(code, x86_64.rax, x86_64.rsp, 112);
+    x86_64.mov_store(code, x86_64.rsp, 32, x86_64.rax);
+    x86_64.mov_store(code, x86_64.rsp, 88, x86_64.rax);
+    x86_64.mov_ri(code, x86_64.rax, chunk);
+    x86_64.mov_store(code, x86_64.rsp, 40, x86_64.rax);
+    import_call(code, ctx, import_multibyte);
+    x86_64.zero_extend_eax(code);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_e, "rt.console_write.failure");
+    x86_64.mov_store(code, x86_64.rsp, 96, x86_64.rax);
+    x86_64.label(code, "rt.console_write.flush");
+    x86_64.mov_load(code, x86_64.rcx, x86_64.rsp, 56);
+    x86_64.mov_load(code, x86_64.rdx, x86_64.rsp, 88);
+    x86_64.mov_load(code, x86_64.r8, x86_64.rsp, 96);
+    x86_64.lea(code, x86_64.r9, x86_64.rsp, 48);
+    x86_64.mov_ri(code, x86_64.rax, 0);
+    x86_64.mov_store(code, x86_64.rsp, 32, x86_64.rax);
+    import_call(code, ctx, import_write_console);
+    x86_64.zero_extend_eax(code);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_e, "rt.console_write.failure");
+    x86_64.mov_load32(code, x86_64.rax, x86_64.rsp, 48);
+    x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+    x86_64.jcc(code, x86_64.cc_e, "rt.console_write.failure");
+    x86_64.mov_load(code, x86_64.r8, x86_64.rsp, 96);
+    x86_64.cmp_rr(code, x86_64.rax, x86_64.r8);
+    x86_64.jcc(code, x86_64.cc_a, "rt.console_write.failure");
+    x86_64.jcc(code, x86_64.cc_e, "rt.console_write.advance");
+    x86_64.sub_rr(code, x86_64.r8, x86_64.rax);
+    x86_64.mov_store(code, x86_64.rsp, 96, x86_64.r8);
+    x86_64.shl_ri(code, x86_64.rax, 1);
+    x86_64.mov_load(code, x86_64.rdx, x86_64.rsp, 88);
+    x86_64.add_rr(code, x86_64.rdx, x86_64.rax);
+    x86_64.mov_store(code, x86_64.rsp, 88, x86_64.rdx);
+    x86_64.jmp(code, "rt.console_write.flush");
+    x86_64.label(code, "rt.console_write.advance");
+    x86_64.mov_load(code, x86_64.rax, x86_64.rsp, 80);
+    x86_64.mov_load(code, x86_64.rdx, x86_64.rsp, 64);
+    x86_64.add_rr(code, x86_64.rdx, x86_64.rax);
+    x86_64.mov_store(code, x86_64.rsp, 64, x86_64.rdx);
+    x86_64.mov_load(code, x86_64.r8, x86_64.rsp, 72);
+    x86_64.sub_rr(code, x86_64.r8, x86_64.rax);
+    x86_64.mov_store(code, x86_64.rsp, 72, x86_64.r8);
+    x86_64.jmp(code, "rt.console_write.next");
+    x86_64.label(code, "rt.console_write.done");
+    emit_epilogue(code);
+    x86_64.label(code, "rt.console_write.failure");
     x86_64.mov_ri(code, x86_64.rcx, io_failure_exit);
     x86_64.call(code, "rt.exit");
     close_frame(code, ctx, begin, 0);
@@ -281,14 +387,24 @@ waza emit_win_heap_grow(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.jmp(code, "rt.alloc.bump_check");
 }
 
-// UTF-8 path (descriptor-less syscalls: saved rdi at +64) -> UTF-16 in the scratch buffer; rax = 0 on failure. Inline so the
+// 读取当前路径缓冲地址（线程镜像使用栈上局部缓冲，非线程镜像沿用 scratch_path()）。
+waza emit_path_buf_load(code: x86_64.Assembler, dst: int64, offset: int64) -> unit {
+    moshi (lowerlinux.windows_threads(code)) {
+        x86_64.mov_load(code, dst, x86_64.rsp, 152);
+        moshi (offset != 0) { x86_64.add_ri(code, dst, offset); }
+    } sore {
+        x86_64.mov_ri(code, dst, scratch_path() + offset);
+    }
+}
+
+// UTF-8 path (descriptor-less syscalls: saved rdi at +64) -> UTF-16 in the path buffer; rax = 0 on failure. Inline so the
 // API call sees an aligned stack with its own shadow space.
 waza emit_path_to_wide(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.mov_ri(code, x86_64.rcx, 65001);
     x86_64.mov_ri(code, x86_64.rdx, 0);
     x86_64.mov_load(code, x86_64.r8, x86_64.rsp, 64);
     x86_64.mov_ri(code, x86_64.r9, -1);
-    x86_64.mov_ri(code, x86_64.rax, scratch_path());
+    emit_path_buf_load(code, x86_64.rax, 0);
     x86_64.mov_store(code, x86_64.rsp, 32, x86_64.rax);
     x86_64.mov_ri(code, x86_64.rax, 16384);
     x86_64.mov_store(code, x86_64.rsp, 40, x86_64.rax);
@@ -326,13 +442,45 @@ waza emit_descriptor_handle(code: x86_64.Assembler, ctx: WinContext, tag: string
 waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     kaku begin = open_frame(code, "rt.syscall", 0);
     x86_64.and_ri(code, x86_64.rsp, -16);
-    x86_64.sub_ri(code, x86_64.rsp, 144);
+    moshi (lowerlinux.windows_threads(code)) {
+        // 线程镜像为路径系统调用分配 64 KiB 栈上局部缓冲（按 4 KiB 逐页探测以满足 Win64 guard page 增长），
+        // 避免并发 open/stat/mkdir/unlink/rmdir/fullpath 争抢全局 rt.mut_lock。
+        x86_64.xor_rr(code, x86_64.r11, x86_64.r11);
+        x86_64.cmp_ri(code, x86_64.rax, 2);
+        x86_64.jcc(code, x86_64.cc_e, "rt.syscall.path_alloc");
+        x86_64.cmp_ri(code, x86_64.rax, 4);
+        x86_64.jcc(code, x86_64.cc_e, "rt.syscall.path_alloc");
+        x86_64.cmp_ri(code, x86_64.rax, 83);
+        x86_64.jcc(code, x86_64.cc_e, "rt.syscall.path_alloc");
+        x86_64.cmp_ri(code, x86_64.rax, 87);
+        x86_64.jcc(code, x86_64.cc_e, "rt.syscall.path_alloc");
+        x86_64.cmp_ri(code, x86_64.rax, 84);
+        x86_64.jcc(code, x86_64.cc_e, "rt.syscall.path_alloc");
+        x86_64.cmp_ri(code, x86_64.rax, 1000);
+        x86_64.jcc(code, x86_64.cc_ne, "rt.syscall.path_done");
+        x86_64.label(code, "rt.syscall.path_alloc");
+        x86_64.mov_ri(code, x86_64.rcx, 16);
+        x86_64.label(code, "rt.syscall.path_probe");
+        x86_64.sub_ri(code, x86_64.rsp, 4096);
+        x86_64.mov_store(code, x86_64.rsp, 0, x86_64.rcx);
+        x86_64.sub_ri(code, x86_64.rcx, 1);
+        x86_64.jcc(code, x86_64.cc_ne, "rt.syscall.path_probe");
+        x86_64.mov_rr(code, x86_64.r11, x86_64.rsp);
+        x86_64.label(code, "rt.syscall.path_done");
+    }
+    x86_64.sub_ri(code, x86_64.rsp, 160);
     x86_64.mov_store(code, x86_64.rsp, 64, x86_64.rdi);
     x86_64.mov_store(code, x86_64.rsp, 72, x86_64.rsi);
     x86_64.mov_store(code, x86_64.rsp, 80, x86_64.rdx);
     x86_64.mov_store(code, x86_64.rsp, 88, x86_64.r8);
     x86_64.mov_store(code, x86_64.rsp, 96, x86_64.r9);
     x86_64.mov_store(code, x86_64.rsp, 104, x86_64.r10);
+    moshi (lowerlinux.windows_threads(code)) {
+        // [rsp+144] 记录本次系统调用是否持有共享 dir_state() 锁；[rsp+152] 保存栈上路径缓冲基址。
+        x86_64.xor_rr(code, x86_64.rcx, x86_64.rcx);
+        x86_64.mov_store(code, x86_64.rsp, 144, x86_64.rcx);
+        x86_64.mov_store(code, x86_64.rsp, 152, x86_64.r11);
+    }
     x86_64.cmp_ri(code, x86_64.rax, 0);
     x86_64.jcc(code, x86_64.cc_e, "rt.syscall.read");
     x86_64.cmp_ri(code, x86_64.rax, 1);
@@ -401,6 +549,11 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.jmp(code, "rt.syscall.out");
     // close(fd)
     x86_64.label(code, "rt.syscall.close");
+    moshi (lowerlinux.windows_threads(code)) {
+        x86_64.call(code, "rt.mut_lock_acquire");
+        x86_64.mov_ri(code, x86_64.rcx, 1);
+        x86_64.mov_store(code, x86_64.rsp, 144, x86_64.rcx);
+    }
     x86_64.mov_load(code, x86_64.rcx, x86_64.rsp, 64);
     x86_64.mov_ri(code, x86_64.rax, 0);
     x86_64.cmp_ri(code, x86_64.rcx, 2);
@@ -450,7 +603,7 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.call(code, "rt.syscall.dev");
     x86_64.cmp_ri(code, x86_64.rax, 0);
     x86_64.jcc(code, x86_64.cc_l, "rt.syscall.open_convert");
-    x86_64.mov_ri(code, x86_64.rcx, scratch_path());
+    emit_path_buf_load(code, x86_64.rcx, 0);
     kaku nul: []int64 = [78, 0, 85, 0, 76, 0, 0, 0];
     kaku k = 0;
     aida (k < len(nul)) {
@@ -459,13 +612,13 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
         k = k + 1;
     }
     x86_64.jmp(code, "rt.syscall.open_flags");
-    // UTF-8 -> UTF-16 into the scratch buffer
+    // UTF-8 -> UTF-16 into the path buffer
     x86_64.label(code, "rt.syscall.open_convert");
     x86_64.mov_ri(code, x86_64.rcx, 65001);
     x86_64.mov_ri(code, x86_64.rdx, 0);
     x86_64.mov_load(code, x86_64.r8, x86_64.rsp, 64);
     x86_64.mov_ri(code, x86_64.r9, -1);
-    x86_64.mov_ri(code, x86_64.rax, scratch_path());
+    emit_path_buf_load(code, x86_64.rax, 0);
     x86_64.mov_store(code, x86_64.rsp, 32, x86_64.rax);
     x86_64.mov_ri(code, x86_64.rax, 16384);
     x86_64.mov_store(code, x86_64.rsp, 40, x86_64.rax);
@@ -495,7 +648,7 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.jcc(code, x86_64.cc_e, "rt.syscall.open_call");
     x86_64.jmp(code, "rt.syscall.einval");
     x86_64.label(code, "rt.syscall.open_call");
-    x86_64.mov_ri(code, x86_64.rcx, scratch_path());
+    emit_path_buf_load(code, x86_64.rcx, 0);
     x86_64.mov_ri(code, x86_64.r8, 7);
     x86_64.mov_ri(code, x86_64.rax, 0);
     x86_64.mov_store(code, x86_64.rsp, 32, x86_64.r9);
@@ -508,10 +661,11 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.cmp_ri(code, x86_64.rax, -1);
     x86_64.jcc(code, x86_64.cc_e, "rt.syscall.error");
     x86_64.jmp(code, "rt.syscall.out");
-    // opendir: the path is already UTF-16 in the scratch buffer (rax from MultiByteToWideChar was clobbered: recompute end)
+    // opendir: the path is already UTF-16 in the path buffer (rax from MultiByteToWideChar was clobbered: recompute end)
     x86_64.label(code, "rt.syscall.opendir");
+    emit_path_buf_load(code, x86_64.rax, 0);
     x86_64.call(code, "rt.syscall.wide_end");
-    x86_64.mov_ri(code, x86_64.rcx, scratch_path());
+    emit_path_buf_load(code, x86_64.rcx, 0);
     x86_64.cmp_rr(code, x86_64.rax, x86_64.rcx);
     x86_64.jcc(code, x86_64.cc_be, "rt.syscall.einval");
     // rax = address of the terminating NUL; append "\\*" unless the path already ends in a separator
@@ -532,13 +686,19 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.mov_store8(code, x86_64.rax, 1, x86_64.rdx);
     x86_64.mov_store8(code, x86_64.rax, 2, x86_64.rdx);
     x86_64.mov_store8(code, x86_64.rax, 3, x86_64.rdx);
+    // 仅在访问共享 dir_state() 时获取锁。
+    moshi (lowerlinux.windows_threads(code)) {
+        x86_64.call(code, "rt.mut_lock_acquire");
+        x86_64.mov_ri(code, x86_64.rcx, 1);
+        x86_64.mov_store(code, x86_64.rsp, 144, x86_64.rcx);
+    }
     // find a free slot (handle 0)
     x86_64.mov_ri(code, x86_64.rcx, 0);
     x86_64.call(code, "rt.syscall.dir_slot");
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_e, "rt.syscall.emfile");
     x86_64.mov_store(code, x86_64.rsp, 112, x86_64.rax);
-    x86_64.mov_ri(code, x86_64.rcx, scratch_path());
+    emit_path_buf_load(code, x86_64.rcx, 0);
     x86_64.lea(code, x86_64.rdx, x86_64.rax, 16);
     import_call(code, ctx, import_find_first);
     x86_64.cmp_ri(code, x86_64.rax, -1);
@@ -551,9 +711,8 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.label(code, "rt.syscall.emfile");
     x86_64.mov_ri(code, x86_64.rax, -24);
     x86_64.jmp(code, "rt.syscall.out");
-    // wide_end: rax = address of the NUL terminator of the UTF-16 string in the scratch buffer
+    // wide_end: rax = path buffer start -> rax = address of its UTF-16 NUL terminator
     x86_64.label(code, "rt.syscall.wide_end");
-    x86_64.mov_ri(code, x86_64.rax, scratch_path());
     x86_64.label(code, "rt.syscall.wide_end_loop");
     x86_64.mov_load8(code, x86_64.rdx, x86_64.rax, 0);
     x86_64.mov_load8(code, x86_64.rcx, x86_64.rax, 1);
@@ -582,7 +741,7 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     emit_path_to_wide(code, ctx);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_e, "rt.syscall.einval");
-    x86_64.mov_ri(code, x86_64.rcx, scratch_path());
+    emit_path_buf_load(code, x86_64.rcx, 0);
     import_call(code, ctx, import_get_attributes);
     x86_64.zero_extend_eax(code);
     x86_64.mov_ri(code, x86_64.rcx, 4294967295);
@@ -602,7 +761,7 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     emit_path_to_wide(code, ctx);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_e, "rt.syscall.einval");
-    x86_64.mov_ri(code, x86_64.rcx, scratch_path());
+    emit_path_buf_load(code, x86_64.rcx, 0);
     x86_64.mov_ri(code, x86_64.rdx, 0);
     import_call(code, ctx, import_create_directory);
     x86_64.zero_extend_eax(code);
@@ -612,6 +771,11 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.jmp(code, "rt.syscall.out");
     // getdents(fd, buffer, count): Linux linux_dirent64 records (ino 8, off 8, reclen 2, type 1, name) built from FindNextFileW
     x86_64.label(code, "rt.syscall.getdents");
+    moshi (lowerlinux.windows_threads(code)) {
+        x86_64.call(code, "rt.mut_lock_acquire");
+        x86_64.mov_ri(code, x86_64.rcx, 1);
+        x86_64.mov_store(code, x86_64.rsp, 144, x86_64.rcx);
+    }
     x86_64.mov_load(code, x86_64.rcx, x86_64.rsp, 64);
     x86_64.call(code, "rt.syscall.dir_slot");
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
@@ -716,7 +880,7 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     emit_path_to_wide(code, ctx);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_e, "rt.syscall.einval");
-    x86_64.mov_ri(code, x86_64.rcx, scratch_path());
+    emit_path_buf_load(code, x86_64.rcx, 0);
     import_call(code, ctx, import_delete_file);
     x86_64.zero_extend_eax(code);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
@@ -727,7 +891,7 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     emit_path_to_wide(code, ctx);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_e, "rt.syscall.einval");
-    x86_64.mov_ri(code, x86_64.rcx, scratch_path());
+    emit_path_buf_load(code, x86_64.rcx, 0);
     import_call(code, ctx, import_remove_directory);
     x86_64.zero_extend_eax(code);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
@@ -748,7 +912,7 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.test_rr(code, x86_64.rcx, x86_64.rcx);
     x86_64.jcc(code, x86_64.cc_ne, "rt.syscall.fullpath.regular");
     x86_64.mov_ri(code, x86_64.rcx, 0);
-    x86_64.mov_ri(code, x86_64.rdx, scratch_path() + 32768);
+    emit_path_buf_load(code, x86_64.rdx, 32768);
     x86_64.mov_ri(code, x86_64.r8, 16384);
     import_call(code, ctx, 22);
     x86_64.zero_extend_eax(code);
@@ -761,15 +925,15 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     emit_path_to_wide(code, ctx);
     x86_64.test_rr(code, x86_64.rax, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_e, "rt.syscall.einval");
-    x86_64.mov_ri(code, x86_64.rcx, scratch_path());
+    emit_path_buf_load(code, x86_64.rcx, 0);
     import_call(code, ctx, import_get_attributes);
     x86_64.zero_extend_eax(code);
     x86_64.mov_ri(code, x86_64.rcx, 4294967295);
     x86_64.cmp_rr(code, x86_64.rax, x86_64.rcx);
     x86_64.jcc(code, x86_64.cc_e, "rt.syscall.error");
-    x86_64.mov_ri(code, x86_64.rcx, scratch_path());
+    emit_path_buf_load(code, x86_64.rcx, 0);
     x86_64.mov_ri(code, x86_64.rdx, 16384);
-    x86_64.mov_ri(code, x86_64.r8, scratch_path() + 32768);
+    emit_path_buf_load(code, x86_64.r8, 32768);
     x86_64.mov_ri(code, x86_64.r9, 0);
     import_call(code, ctx, import_full_path);
     x86_64.zero_extend_eax(code);
@@ -778,7 +942,7 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.label(code, "rt.syscall.fullpath.utf8");
     x86_64.mov_ri(code, x86_64.rcx, 65001);
     x86_64.mov_ri(code, x86_64.rdx, 0);
-    x86_64.mov_ri(code, x86_64.r8, scratch_path() + 32768);
+    emit_path_buf_load(code, x86_64.r8, 32768);
     x86_64.mov_ri(code, x86_64.r9, -1);
     x86_64.mov_load(code, x86_64.rax, x86_64.rsp, 72);
     x86_64.mov_store(code, x86_64.rsp, 32, x86_64.rax);
@@ -869,6 +1033,15 @@ waza emit_win_syscall(code: x86_64.Assembler, ctx: WinContext) -> unit {
     x86_64.label(code, "rt.syscall.einval");
     x86_64.mov_ri(code, x86_64.rax, -22);
     x86_64.label(code, "rt.syscall.out");
+    moshi (lowerlinux.windows_threads(code)) {
+        x86_64.mov_load(code, x86_64.rcx, x86_64.rsp, 144);
+        x86_64.test_rr(code, x86_64.rcx, x86_64.rcx);
+        x86_64.jcc(code, x86_64.cc_e, "rt.syscall.unlocked");
+        x86_64.mov_store(code, x86_64.rsp, 144, x86_64.rax);
+        x86_64.call(code, "rt.mut_lock_release");
+        x86_64.mov_load(code, x86_64.rax, x86_64.rsp, 144);
+        x86_64.label(code, "rt.syscall.unlocked");
+    }
     x86_64.mov_load(code, x86_64.rdi, x86_64.rsp, 64);
     x86_64.mov_load(code, x86_64.rsi, x86_64.rsp, 72);
     x86_64.mov_load(code, x86_64.rdx, x86_64.rsp, 80);
@@ -1172,6 +1345,7 @@ waza emit_win_runtime(code: x86_64.Assembler, ctx: WinContext) -> unit {
     emit_win_syscall(code, ctx);
     emit_win_exit(code, ctx);
     emit_win_write(code, ctx);
+    emit_win_console_write(code, ctx);
     emit_win_virtual_alloc(code, ctx);
     emit_win_commit(code, ctx);
     emit_win_init(code, ctx);

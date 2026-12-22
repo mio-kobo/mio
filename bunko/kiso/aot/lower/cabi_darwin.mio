@@ -32,35 +32,63 @@ waza c_store_stack(code: arm64.Assembler, size: int64, offset: int64) -> unit {
     moshi (size == 8) { emit(code, arm64.str_x(9, 31, offset)); }
 }
 
+waza c_load_buffer_ptr(code: arm64.Assembler, reg: int64) -> unit {
+    // []uint8 为 Mio 数组对象：nil 检查后取出 backing buffer（+40）的首字节地址（+32）。
+    arm64.assembler_cbz_x(code, reg, "runtime_error");
+    emit(code, arm64.ldr_x(reg, reg, 40));
+    emit(code, arm64.add_imm_x(reg, reg, 32, iie));
+}
+
 waza emit_c_body(code: arm64.Assembler, patches: []macho.AddressPatch, signature: cabi.Signature,
     id: int64, data_base: int64) -> unit {
     // Mio 的入口已经把参数保存在 x21 的机器字槽中。两组 C 参数寄存器
-    // 独立耗尽；溢出参数按原型顺序、自然对齐紧凑放在 Darwin 栈上。
+    // 独立耗尽；Darwin 溢出参数按自然对齐紧凑排布，Linux AAPCS64 每槽固定 8 字节。
+    kaku is_linux = arm64.assembler_label_word(code, "linux_abi") >= 0;
     kaku workers = worker_roots_enabled(code);
     moshi (workers) { wr_poll(code, patches, data_base, "gc_block_enter"); }
-    kaku layout = cabi.darwin_layout(signature.parameters);
+    kaku skip = 0;
+    kaku kinds = signature.parameters;
+    moshi (is_linux && signature.indirect) {
+        skip = 1;
+        kinds = [];
+        kaku ki = 1;
+        aida (ki < len(signature.parameters)) { array.push(kinds, signature.parameters[ki]); ki = ki + 1; }
+    }
+    kaku layout = cabi.darwin_layout(kinds);
+    moshi (is_linux) { layout = cabi.aapcs64_layout(kinds); }
     kaku frame = layout.stack_bytes;
     moshi (frame > 0) { emit(code, arm64.sub_imm_x(31, 31, frame, iie)); }
     kaku at = 0;
-    aida (at < len(signature.parameters)) {
-        kaku kind = signature.parameters[at];
+    aida (at < len(kinds)) {
+        kaku kind = kinds[at];
         kaku argument = layout.arguments[at];
+        kaku slot_offset = (at + skip) * 8;
         moshi (argument.bank == cabi.darwin_fp) {
-            emit(code, arm64.ldr_x(9, 21, at * 8));
+            emit(code, arm64.ldr_x(9, 21, slot_offset));
             kaku bits = 505872384; moshi (kind == 106) { bits = 2657550336; }
             emit(code, arm64.Instruction { word: uint32(bits + 9 * 32 + argument.offset), error: mu });
         } sore { moshi (argument.bank == cabi.darwin_gp) {
-            emit(code, arm64.ldr_x(argument.offset, 21, at * 8));
-            c_normalize(code, kind, argument.offset, iie);
+            emit(code, arm64.ldr_x(argument.offset, 21, slot_offset));
+            moshi (kind == 109) { c_load_buffer_ptr(code, argument.offset); }
+            sore { c_normalize(code, kind, argument.offset, iie); }
         } sore {
-            emit(code, arm64.ldr_x(9, 21, at * 8));
+            emit(code, arm64.ldr_x(9, 21, slot_offset));
+            moshi (kind == 109) { c_load_buffer_ptr(code, 9); }
+            sore { moshi (is_linux) { c_normalize(code, kind, 9, iie); } }
             c_store_stack(code, argument.size, argument.offset);
         } }
         at = at + 1;
     }
-    arm64.assembler_label(code, c_call_label(id));
-    // Mach-O 的 ARM64_RELOC_BRANCH26 由系统汇编器从此槽产生。
-    emit(code, arm64.bl(0));
+    moshi (skip == 1) {
+        // 间接调用目标指针在参数装填完毕后再载入 x16（IP0），避免被暂存寄存器覆盖。
+        emit(code, arm64.ldr_x(16, 21, 0));
+        arm64.assembler_cbz_x(code, 16, "runtime_error");
+        emit(code, arm64.blr_x(16));
+    } sore {
+        arm64.assembler_label(code, c_call_label(id));
+        // Mach-O 的 ARM64_RELOC_BRANCH26 或 ELF 的 R_AARCH64_CALL26 由系统汇编器从此槽产生。
+        emit(code, arm64.bl(0));
+    }
     moshi (frame > 0) { emit(code, arm64.add_imm_x(31, 31, frame, iie)); }
     moshi (signature.result == 105) { emit(code, arm64.Instruction { word: uint32(505806848), error: mu }); }
     moshi (signature.result == 106) { emit(code, arm64.Instruction { word: uint32(2657484800), error: mu }); }

@@ -204,3 +204,39 @@ waza test_windows_reuseaddr_becomes_exclusiveaddruse() -> unit {
     }
     testing.expect(found, "x2 = 0xFFFFFFFB (SO_EXCLUSIVEADDRUSE) is loaded when the option is SO_REUSEADDR");
 }
+
+// 验证 Windows ARM64 原生线程模式：windows_thread_imports 分组正确，emit_windows_threads
+// 在独立汇编器上可完整编码所有 25 个 wnt_* 例程且全程不写 x18。
+waza test_windows_threads_emit_adapter_imports_and_preserve_x18() -> unit {
+    kaku imports = windows_thread_imports();
+    testing.expect(len(imports) == 116, "58 grouped (library, symbol) import pairs");
+    testing.expect(imports[110] == "api-ms-win-core-synch-l1-2-0.dll" && imports[111] == "WaitOnAddress", "WaitOnAddress import is grouped at end");
+    testing.expect(imports[112] == "api-ms-win-core-synch-l1-2-0.dll" && imports[113] == "WakeByAddressSingle", "WakeByAddressSingle import");
+    testing.expect(imports[114] == "api-ms-win-core-synch-l1-2-0.dll" && imports[115] == "WakeByAddressAll", "WakeByAddressAll import");
+    testing.expect(windows_thread_runtime_words == 28 + worker_root_words + wnt_tcb_words, "runtime words layout matches worker bridge");
+
+    kaku code = arm64.assembler();
+    arm64.assembler_label(code, "windows_abi");
+    arm64.assembler_label(code, "windows_thread_abi");
+    arm64.assembler_label(code, "windows_syscall");
+    kaku patches: []macho.AddressPatch = [];
+    kaku err = emit_windows_threads(code, patches, 0);
+    testing.expect(err == "", "emit_windows_threads succeeds");
+    kaku assembled = arm64.assembler_assemble(code);
+    testing.expect(assembled.error == mu, "windows thread routines assemble cleanly");
+    testing.expect(win_label(code.labels, "wnt_init") >= 0 && win_label(code.labels, "wnt_create") >= 0 && win_label(code.labels, "wnt_join") >= 0, "wnt_init/create/join exist");
+    kaku syms = wnt_symbols();
+    testing.expect(len(syms) == 25, "25 worker bridge symbols exported");
+    kaku at = 0;
+    kaku bad = 0;
+    aida (at < len(assembled.words)) {
+        kaku w = int64(assembled.words[at]);
+        kaku rd = w - (w / 32) * 32;
+        kaku top = w / 16777216;
+        moshi (rd == 18 && (top == 145 || top == 209 || top == 210 || top == 242 || top == 249 || top == 56 || top == 57 || top == 184 || top == 185 || top == 170)) {
+            bad = bad + 1;
+        }
+        at = at + 1;
+    }
+    testing.expect(bad == 0, "no instruction in winthreads writes x18");
+}

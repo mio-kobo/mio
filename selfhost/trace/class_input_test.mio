@@ -5,7 +5,7 @@ yobu "kiso/io";
 yobu "kiso/testing";
 
 waza smallest_v2_file() -> []uint8 {
-    kaku cfg = mttd.V2Config { producers: 1, budget: 960, capacities: [1, 1, 1, 1],
+    kaku cfg = mttd.V2Config { producers: 1, budget: 1136, capacities: [1, 1, 1, 1, 1],
         flags: 0, tick_hz: 1, runtime: "mio", build: "test", sealed: iie };
     kaku header = mttd.encode_v2_header(cfg);
     kaku data = array.make[uint8](cfg.budget, uint8(0));
@@ -34,28 +34,28 @@ waza read_fragmented(data: []uint8, stop: int64, fail_at_end: bool, closed: []in
 waza test_class_file_reader_distinguishes_bounds_from_transport_errors() -> unit {
     kaku data = smallest_v2_file();
     kaku closed = [0];
-    kaku at = [127, 128, 305, 319, 320, 321, 959];
+    kaku at = [127, 128, 337, 351, 352, 353, 1135];
     kaku i = 0;
     aida (i < len(at)) {
         kaku short = read_fragmented(data, at[i], iie, closed);
         kaku key = "trace.truncated_header";
-        moshi (at[i] >= 320) { key = "trace.read_records"; }
+        moshi (at[i] >= mttd.v2_header_bytes) { key = "trace.read_records"; }
         testing.expect(short.diagnostic.key == key && short.diagnostic.status == "status=incomplete",
             "physical truncation reports incomplete");
         testing.expect(short.v2 == mu && short.header == mu && len(short.data) == 0, "no partial image");
         kaku failed = read_fragmented(data, at[i], hai, closed);
         key = "trace.read_header";
-        moshi (at[i] >= 320) { key = "trace.read_records"; }
+        moshi (at[i] >= mttd.v2_header_bytes) { key = "trace.read_records"; }
         testing.expect(failed.diagnostic.key == key && failed.diagnostic.status == "", "input failed");
         i = i + 1;
     }
-    kaku good = read_fragmented(data, 960, iie, closed);
+    kaku good = read_fragmented(data, 1136, iie, closed);
     testing.expect(good.diagnostic.key == "" && good.header == mu && good.v2 != mu &&
         good.size == len(data) && bytes.equal(good.data, data), "versioned input owns the whole image");
-    kaku failed_probe = read_fragmented(data, 960, hai, closed);
+    kaku failed_probe = read_fragmented(data, 1136, hai, closed);
     testing.expect(failed_probe.diagnostic.key == "trace.read_end", "end probe can fail");
     array.push(data, uint8(0));
-    kaku trailing = read_fragmented(data, 961, iie, closed);
+    kaku trailing = read_fragmented(data, 1137, iie, closed);
     testing.expect(trailing.diagnostic.key == "trace.trailing_bytes" &&
         trailing.diagnostic.status == "status=corrupt" && trailing.v2 == mu, "one extra byte is corrupt");
     testing.expect(closed[0] == len(at) * 2 + 3, "close once per stream");
@@ -66,7 +66,7 @@ waza test_legacy_file_entry_retains_its_schema() -> unit {
     kaku v1_only = read_input(io.reader_from_bytes(data), iie);
     testing.expect(v1_only.diagnostic.key == "trace.invalid_magic" && v1_only.v2 == mu, "V1 reader contract");
     kaku v2 = read_input(io.reader_from_bytes(data), hai);
-    testing.expect(v2.header == mu && v2.v2 != mu && v2.size == 960, "V2 magic dispatch");
+    testing.expect(v2.header == mu && v2.v2 != mu && v2.size == 1136, "V2 magic dispatch");
 }
 
 waza test_class_reader_checks_public_input_before_indexing() -> unit {
@@ -90,5 +90,5 @@ waza test_class_reader_checks_public_input_before_indexing() -> unit {
         "a caller can shorten the decoded descriptor array");
     kaku original = mttd.decode_v2_header(input.data, input.size).header;
     moshi (original == mu) { testing.fail("original file bytes"); kaesu; }
-    testing.expect(len(original.capacities) == 4, "changing the public header leaves the file intact");
+    testing.expect(len(original.capacities) == mttd.v2_class_count, "changing the public header leaves the file intact");
 }

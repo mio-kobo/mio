@@ -162,7 +162,7 @@ waza bins_base() -> int64 { kaesu elf.data_base + 4096; }
 // rt.alloc: rax = byte size (multiple of 8, at least 16) -> rax = zeroed block. Clobbers rcx, rdx, r8 only.
 // Small requests pop an exact-size bin, or split the first non-empty bin of size >= need + 24; everything else
 // (and every request above 512 bytes) takes the first fitting block of the large list, then falls back to bump allocation.
-waza emit_gc_alloc(code: x86_64.Assembler) -> unit {
+koukai waza emit_gc_alloc(code: x86_64.Assembler) -> unit {
     // In mutator mode the caller holds the heap lock and r8 returns the bytes
     // to zero after unlock (0 for fresh heap pages).
     kaku threaded = mutators_enabled(code);
@@ -171,7 +171,7 @@ waza emit_gc_alloc(code: x86_64.Assembler) -> unit {
     x86_64.label(code, entry);
     x86_64.push_r(code, x86_64.r9);
     x86_64.push_r(code, x86_64.r10);
-    x86_64.mov_data(code, x86_64.rcx, gc_state());
+    emit_heap_address(code, x86_64.rcx, gc_state());
     x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, 8);
     x86_64.add_rr(code, x86_64.rdx, x86_64.rax);
     x86_64.mov_store(code, x86_64.rcx, 8, x86_64.rdx);
@@ -186,7 +186,7 @@ waza emit_gc_alloc(code: x86_64.Assembler) -> unit {
     }
     x86_64.cmp_ri(code, x86_64.rax, 512);
     x86_64.jcc(code, x86_64.cc_a, "rt.alloc.large");
-    x86_64.mov_data(code, x86_64.r8, bins_base());
+    emit_heap_address(code, x86_64.r8, bins_base());
     x86_64.add_rr(code, x86_64.r8, x86_64.rax);
     x86_64.mov_load(code, x86_64.rdx, x86_64.r8, 0);
     x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
@@ -200,7 +200,7 @@ waza emit_gc_alloc(code: x86_64.Assembler) -> unit {
     x86_64.label(code, "rt.alloc.bigger_scan");
     x86_64.cmp_ri(code, x86_64.r10, 512);
     x86_64.jcc(code, x86_64.cc_a, "rt.alloc.large");
-    x86_64.mov_data(code, x86_64.r8, bins_base());
+    emit_heap_address(code, x86_64.r8, bins_base());
     x86_64.add_rr(code, x86_64.r8, x86_64.r10);
     x86_64.mov_load(code, x86_64.rdx, x86_64.r8, 0);
     x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
@@ -214,19 +214,45 @@ waza emit_gc_alloc(code: x86_64.Assembler) -> unit {
     x86_64.jmp(code, "rt.alloc.remainder");
     // large list: first block with size == need or size >= need + 24, unlinked; remainder re-inserted
     x86_64.label(code, "rt.alloc.large");
-    x86_64.mov_data(code, x86_64.rcx, gc_state());
+    emit_heap_address(code, x86_64.rcx, gc_state());
+    kaku exhausted = "rt.alloc.bump";
+    moshi (threaded) {
+        // 已计费且持有堆锁。无符号比较仅命中正下界，负值取反后只匹配原请求。
+        exhausted = "rt.alloc.large_miss";
+        x86_64.mov_load(code, x86_64.r9, x86_64.rcx, large_fail_min);
+        x86_64.test_rr(code, x86_64.r9, x86_64.r9);
+        x86_64.jcc(code, x86_64.cc_e, "rt.alloc.large_probe");
+        x86_64.cmp_rr(code, x86_64.rax, x86_64.r9);
+        x86_64.jcc(code, x86_64.cc_ae, "rt.alloc.bump");
+        x86_64.neg_r(code, x86_64.r9);
+        x86_64.cmp_rr(code, x86_64.rax, x86_64.r9);
+        x86_64.jcc(code, x86_64.cc_e, "rt.alloc.bump");
+        x86_64.label(code, "rt.alloc.large_probe");
+        x86_64.mov_rr(code, x86_64.r9, x86_64.rax);
+    }
     x86_64.mov_rr(code, x86_64.r8, x86_64.rcx);
     x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, 0);
     x86_64.label(code, "rt.alloc.large_scan");
     x86_64.test_rr(code, x86_64.rdx, x86_64.rdx);
-    x86_64.jcc(code, x86_64.cc_e, "rt.alloc.bump");
+    x86_64.jcc(code, x86_64.cc_e, exhausted);
     x86_64.mov_load(code, x86_64.r10, x86_64.rdx, 0);
     x86_64.shr_ri(code, x86_64.r10, 8);
     x86_64.sub_rr(code, x86_64.r10, x86_64.rax);
     x86_64.jcc(code, x86_64.cc_b, "rt.alloc.large_next");
     x86_64.jcc(code, x86_64.cc_e, "rt.alloc.large_take");
     x86_64.cmp_ri(code, x86_64.r10, 24);
-    x86_64.jcc(code, x86_64.cc_b, "rt.alloc.large_next");
+    moshi (threaded) {
+        // 余量仅 8 或 16 字节时不能分裂，但更大请求可能恰好匹配，不能降低缓存下界。
+        x86_64.jcc(code, x86_64.cc_ae, "rt.alloc.large_take");
+        x86_64.mov_rr(code, x86_64.r9, x86_64.rax);
+        x86_64.neg_r(code, x86_64.r9);
+        x86_64.jmp(code, "rt.alloc.large_next");
+        x86_64.label(code, "rt.alloc.large_miss");
+        x86_64.mov_store(code, x86_64.rcx, large_fail_min, x86_64.r9);
+        x86_64.jmp(code, "rt.alloc.bump");
+    } sore {
+        x86_64.jcc(code, x86_64.cc_b, "rt.alloc.large_next");
+    }
     x86_64.label(code, "rt.alloc.large_take");
     x86_64.mov_load(code, x86_64.r9, x86_64.rdx, 16);
     x86_64.cmp_rr(code, x86_64.r8, x86_64.rcx);
@@ -253,11 +279,17 @@ waza emit_gc_alloc(code: x86_64.Assembler) -> unit {
     x86_64.mov_store(code, x86_64.r9, 8, x86_64.rcx);
     x86_64.cmp_ri(code, x86_64.r10, 512);
     x86_64.jcc(code, x86_64.cc_a, "rt.alloc.remainder_large");
-    x86_64.mov_data(code, x86_64.r8, bins_base());
+    emit_heap_address(code, x86_64.r8, bins_base());
     x86_64.add_rr(code, x86_64.r8, x86_64.r10);
     x86_64.jmp(code, "rt.alloc.remainder_push");
     x86_64.label(code, "rt.alloc.remainder_large");
-    x86_64.mov_data(code, x86_64.r8, gc_state());
+    emit_heap_address(code, x86_64.r8, gc_state());
+    moshi (threaded) {
+        // rcx 仍为零。有符号比较使负值在大块入链时总是失效。
+        x86_64.cmp_load(code, x86_64.r10, x86_64.r8, large_fail_min);
+        x86_64.jcc(code, x86_64.cc_l, "rt.alloc.remainder_push");
+        x86_64.mov_store(code, x86_64.r8, large_fail_min, x86_64.rcx);
+    }
     x86_64.label(code, "rt.alloc.remainder_push");
     x86_64.mov_load(code, x86_64.rcx, x86_64.r8, 0);
     x86_64.mov_store(code, x86_64.r9, 16, x86_64.rcx);
@@ -282,12 +314,17 @@ waza emit_gc_alloc(code: x86_64.Assembler) -> unit {
     x86_64.ret(code);
     // bump allocation from untouched (already zero) memory
     x86_64.label(code, "rt.alloc.bump");
-    x86_64.mov_data(code, x86_64.rcx, elf.data_base);
+    emit_heap_address(code, x86_64.rcx, elf.data_base);
     x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, 0);
     x86_64.add_rr(code, x86_64.rax, x86_64.rdx);
+    moshi (windows_threads(code)) { x86_64.label(code, "rt.alloc.bump_check"); }
     x86_64.mov_load(code, x86_64.r8, x86_64.rcx, 8);
     x86_64.cmp_rr(code, x86_64.rax, x86_64.r8);
-    x86_64.jcc(code, x86_64.cc_a, "rt.trap.memory");
+    moshi (windows_threads(code)) {
+        x86_64.jcc(code, x86_64.cc_a, "rt.alloc.grow");
+    } sore {
+        x86_64.jcc(code, x86_64.cc_a, "rt.trap.memory");
+    }
     x86_64.mov_store(code, x86_64.rcx, 0, x86_64.rax);
     x86_64.mov_rr(code, x86_64.rax, x86_64.rdx);
     moshi (threaded) { x86_64.xor_rr(code, x86_64.r8, x86_64.r8); }
@@ -500,10 +537,14 @@ waza emit_gc_collect(code: x86_64.Assembler) -> unit {
 
 // Sweep: walk the heap, clear marks, coalesce dead runs into free blocks and rebuild the free list.
 waza emit_gc_sweep(code: x86_64.Assembler) -> unit {
-    x86_64.mov_data(code, x86_64.rcx, gc_state());
+    emit_heap_address(code, x86_64.rcx, gc_state());
     x86_64.mov_ri(code, x86_64.rax, 0);
     x86_64.mov_store(code, x86_64.rcx, 0, x86_64.rax);
-    x86_64.mov_data(code, x86_64.rdx, bins_base());
+    moshi (mutators_enabled(code)) {
+        // TLAB 尾部在本次清扫才入链，重建前统一失效。
+        x86_64.mov_store(code, x86_64.rcx, large_fail_min, x86_64.rax);
+    }
+    emit_heap_address(code, x86_64.rdx, bins_base());
     x86_64.mov_ri(code, x86_64.r8, 66);
     x86_64.label(code, "rt.gc.clear_bins");
     x86_64.mov_store(code, x86_64.rdx, 0, x86_64.rax);
@@ -511,7 +552,7 @@ waza emit_gc_sweep(code: x86_64.Assembler) -> unit {
     x86_64.sub_ri(code, x86_64.r8, 1);
     x86_64.jcc(code, x86_64.cc_ne, "rt.gc.clear_bins");
     x86_64.mov_load(code, x86_64.r8, x86_64.rcx, 24);
-    x86_64.mov_data(code, x86_64.rdx, elf.data_base);
+    emit_heap_address(code, x86_64.rdx, elf.data_base);
     x86_64.mov_load(code, x86_64.r9, x86_64.rdx, 0);
     x86_64.mov_ri(code, x86_64.r11, 0);
     x86_64.mov_ri(code, x86_64.rsi, 0);
@@ -541,7 +582,7 @@ waza emit_gc_sweep(code: x86_64.Assembler) -> unit {
     x86_64.label(code, "rt.gc.sweep_end");
     // a dead run reaching the end of the heap becomes a free block like any other (its memory is not zero)
     x86_64.call(code, "rt.gc.close_run");
-    x86_64.mov_data(code, x86_64.rcx, gc_state());
+    emit_heap_address(code, x86_64.rcx, gc_state());
     x86_64.mov_ri(code, x86_64.rax, 0);
     x86_64.mov_store(code, x86_64.rcx, 8, x86_64.rax);
     x86_64.mov_load(code, x86_64.rax, x86_64.rcx, 56);
@@ -570,11 +611,11 @@ waza emit_gc_sweep(code: x86_64.Assembler) -> unit {
     x86_64.jcc(code, x86_64.cc_b, "rt.gc.close_reset");
     x86_64.cmp_ri(code, x86_64.rax, 512);
     x86_64.jcc(code, x86_64.cc_a, "rt.gc.close_large");
-    x86_64.mov_data(code, x86_64.rdx, bins_base());
+    emit_heap_address(code, x86_64.rdx, bins_base());
     x86_64.add_rr(code, x86_64.rdx, x86_64.rax);
     x86_64.jmp(code, "rt.gc.close_push");
     x86_64.label(code, "rt.gc.close_large");
-    x86_64.mov_data(code, x86_64.rdx, gc_state());
+    emit_heap_address(code, x86_64.rdx, gc_state());
     x86_64.label(code, "rt.gc.close_push");
     x86_64.mov_load(code, x86_64.rax, x86_64.rdx, 0);
     x86_64.mov_store(code, x86_64.r11, 16, x86_64.rax);
@@ -592,7 +633,7 @@ waza emit_gc_runtime(code: x86_64.Assembler, gc_threshold: int64) -> unit {
     emit_gc_mark(code);
     emit_gc_drain(code);
     moshi (mutators_enabled(code)) {
-        emit_collect_mutators(code);
+        emit_collect_mutators(code, globals_base());
         emit_mutator_support(code, gc_threshold);
     } sore {
         emit_gc_collect(code);

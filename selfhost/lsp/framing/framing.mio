@@ -1,0 +1,142 @@
+yobu "kiso/string";
+yobu "kiso/utf8";
+yobu "kiso/array";
+yobu "kiso/convert";
+
+koukai kata Frame {
+    bytes: []uint8;
+    eof: bool;
+    error: string;
+}
+waza space(value: int64) -> bool {
+    kaesu (value >= 9 && value <= 13) || value == 32 || value == 133 || value == 160 || value == 5760 || (value >= 8192 && value <= 8202) || value == 8232 || value == 8233 || value == 8239 || value == 8287 || value == 12288;
+}
+koukai waza ascii_text(bytes: []uint8, first: int64, end: int64, lower: bool) -> string {
+    kaku low = first;
+    kaku high = end;
+    aida (low<high) {
+        kaku decoded = utf8.decode_one(bytes, low);
+        moshi (!decoded.valid || low + decoded.width>high) {
+            nukeru;
+        }
+        moshi (!space(int64(decoded.value))) {
+            nukeru;
+        }
+        low = low + decoded.width;
+    }
+    aida (high>low) {
+        kaku start = high - 1;
+        aida (start>low && bytes[start] >= uint8(128) && bytes[start]<uint8(192)) {
+            start = start - 1;
+        }
+        kaku decoded = utf8.decode_one(bytes, start);
+        moshi (!decoded.valid || start + decoded.width != high) {
+            nukeru;
+        }
+        moshi (!space(int64(decoded.value))) {
+            nukeru;
+        }
+        high = start;
+    }
+    kaku data: []uint8 = [];
+    aida (low<high) {
+        kaku byte = bytes[low];
+        moshi (lower && byte >= uint8(65) && byte <= uint8(90)) {
+            byte = byte + uint8(32);
+        }
+        array.push(data, byte);
+        low = low + 1;
+    }
+    kaku text = string.from_utf8(data);
+    moshi (text == mu) {
+        kaesu "";
+    }
+    kaesu text;
+}
+// Incremental framing separates incomplete input from EOF or malformed input.
+// The server can poll without blocking on a fragmented header or payload.
+koukai kata FrameBuffer {
+    bytes: []uint8;
+    cursor: []int64;
+    ended: []bool;
+}
+koukai waza frame_buffer() -> FrameBuffer { kaesu FrameBuffer { bytes: [], cursor: [0], ended: [iie] }; }
+koukai waza feed_frames(buffer: FrameBuffer, bytes: []uint8, offset: int64, length: int64) -> bool {
+    moshi (buffer.ended[0] || offset<0 || length<0 || offset>len(bytes) || length>len(bytes) - offset) { kaesu iie; }
+    moshi (buffer.cursor[0]>0) {
+        kaku remaining = len(buffer.bytes) - buffer.cursor[0];
+        kaku at = 0;
+        aida (at<remaining) {
+            buffer.bytes[at] = buffer.bytes[buffer.cursor[0] + at];
+            at = at + 1;
+        }
+        array.truncate(buffer.bytes, remaining);
+        buffer.cursor[0] = 0;
+    }
+    kaku at = 0;
+    aida (at<length) {
+        array.push(buffer.bytes, bytes[offset + at]);
+        at = at + 1;
+    }
+    kaesu hai;
+}
+koukai waza finish_frames(buffer: FrameBuffer) -> unit { buffer.ended[0] = hai; }
+waza incomplete_frame(buffer: FrameBuffer, header: bool) -> Frame? {
+    moshi (!buffer.ended[0]) { kaesu mu; }
+    kaku error = "lsp: incomplete message or input error";
+    moshi (header) {
+        error = "lsp: incomplete header or input error";
+    }
+    kaesu Frame { bytes: [], eof: iie, error: error };
+}
+koukai waza next_buffered_frame(buffer: FrameBuffer) -> Frame? {
+    kaku first = buffer.cursor[0];
+    kaku at = first;
+    kaku length = -1;
+    kaku body = -1;
+    moshi (first >= len(buffer.bytes)) {
+        moshi (buffer.ended[0]) {
+            kaesu Frame {
+                bytes: [], eof: hai, error: "" };
+        }
+        kaesu mu;
+    }
+    aida (at<len(buffer.bytes)) {
+        kaku line = at;
+        aida (at<len(buffer.bytes) && buffer.bytes[at] != uint8(10)) { at = at + 1; }
+        moshi (at - first>65536) { kaesu Frame { bytes: [], eof: iie, error: "lsp: malformed header: section too large" }; }
+        moshi (at >= len(buffer.bytes)) { kaesu incomplete_frame(buffer, hai); }
+        kaku next = at + 1;
+        kaku end = at;
+        moshi (next - first>65536) { kaesu Frame { bytes: [], eof: iie, error: "lsp: malformed header: section too large" }; }
+        aida (end>line && buffer.bytes[end - 1] == uint8(13)) { end = end - 1; }
+        moshi (end == line) {
+            body = next;
+            nukeru;
+        }
+        kaku colon = line;
+        aida (colon<end && buffer.bytes[colon] != uint8(58)) {
+            colon = colon + 1;
+        }
+        moshi (colon == end) { kaesu Frame { bytes: [], eof: iie, error: "lsp: malformed header" }; }
+        moshi (ascii_text(buffer.bytes, line, colon, hai) == "content-length") {
+            kaku value = convert.parse_int(ascii_text(buffer.bytes, colon + 1, end, iie));
+            moshi (value == mu) { kaesu Frame { bytes: [], eof: iie, error: "lsp: malformed Content-Length" }; }
+            moshi (value<0) { kaesu Frame { bytes: [], eof: iie, error: "lsp: malformed Content-Length" }; }
+            length = value;
+        }
+        at = next;
+    }
+    moshi (body<0) { kaesu incomplete_frame(buffer, hai); }
+    moshi (length<0) { kaesu Frame { bytes: [], eof: iie, error: "lsp: missing Content-Length header" }; }
+    moshi (length>67108864) { kaesu Frame { bytes: [], eof: iie, error: "lsp: message exceeds size limit" }; }
+    moshi (length>len(buffer.bytes) - body) { kaesu incomplete_frame(buffer, iie); }
+    kaku bytes = array.with_capacity[uint8](length);
+    at = 0;
+    aida (at<length) {
+        array.push(bytes, buffer.bytes[body + at]);
+        at = at + 1;
+    }
+    buffer.cursor[0] = body + length;
+    kaesu Frame { bytes: bytes, eof: iie, error: "" };
+}

@@ -15,28 +15,30 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from checks.verify import capture
 from format.verify import checksum
-from geometry.verify import signed
+from geometry.verify import HEADER_BYTES, signed
 from harness import ROOT
 
 protocol = importlib.import_module('class-checks.verify')
 E = protocol.E
 MODES = ('inspect', 'stats', 'gc', 'scheduler', 'check')
-CLASSES = ('critical', 'alloc', 'lock', 'wait')
+CLASSES = ('critical', 'alloc', 'lock', 'wait', 'gpu')
 METRICS = ('capacity','events','dropped','filtered','missing','invalid','metadata_invalid','first_tick','last_tick')
 NAMES = ('', 'PROCESS_START', 'PROCESS_END', 'GC_START', 'GC_END', 'GC_MARK_START', 'GC_MARK_END',
          'GC_SWEEP_START', 'GC_SWEEP_END', 'SAFEPOINT_REQUEST', 'SAFEPOINT_ENTER', 'SAFEPOINT_EXIT',
          'ALLOC', 'ALLOC_FAILURE', 'ALLOCATOR_RECLAIM', 'EPOCH_ENTER', 'EPOCH_EXIT', 'THREAD_CREATE', 'THREAD_EXIT',
          'THREAD_PARK', 'THREAD_UNPARK', 'WAIT', 'WAKE', 'ALLOCATOR_EXPAND', 'LOCK_ACQUIRE', 'LOCK_RELEASE', 'OUT_OF_MEMORY')
+V2_NAMES = (*NAMES, 'GPU_KERNEL', 'GPU_COPY_H2D', 'GPU_COPY_D2H', 'GPU_COPY_D2D', 'GPU_COPY_PEER',
+            'GPU_EVENT_RECORD', 'GPU_EVENT_WAIT', 'GPU_CPU_SYNC')
 GC_LIST = {3,4,5,6,7,8,9,10,11,14,15,16,23,26}
 SCHED_LIST = {17,18,19,20,21,22,24,25}
 
 
-def detail_image(main, worker=(), *, seal=True, caps=(16,2,4,4)):
+def detail_image(main, worker=(), *, seal=True, caps=(16,2,4,4,2)):
     programs = [[E(x) if isinstance(x, int) else x for x in events] for events in (main, worker)]
     data, stats, events = protocol.stream(*programs, seal=seal, caps=caps)
     records = []
     for slot, program in enumerate(programs):
-        seq = [0] * 4
+        seq = [0] * len(caps)
         cycle = 0
         for p, e in enumerate(program, 1):
             if e.kind == 3:
@@ -44,9 +46,9 @@ def detail_image(main, worker=(), *, seal=True, caps=(16,2,4,4)):
             if e.filtered:
                 continue
             kind = e.kind
-            c = 1 if kind == 12 else 2 if kind in (24,25) else 3 if kind in (21,22) else 0
+            c = 1 if kind == 12 else 2 if kind in (24,25) else 3 if kind in (21,22) else 4 if 27 <= kind <= 34 else 0
             seq[c] += 1
-            start = 320 + slot*(320 + 80*sum(caps)) + 64 + c*64 + 80*sum(caps[:c])
+            start = HEADER_BYTES + slot*(64*(1 + len(caps)) + 80*sum(caps)) + 64 + c*64 + 80*sum(caps[:c])
             offset = start + 64 + ((seq[c]-1) % caps[c])*80
             tick = p*10 if e.tick < 0 else e.tick
             context = cycle if kind in protocol.PHASES and not e.context else e.context
@@ -69,7 +71,7 @@ def detail_image(main, worker=(), *, seal=True, caps=(16,2,4,4)):
 
 def listing(row, confirmed=False):
     slot, c, seq, p, tick, actor, kind, value, context, detail, site, _ = row
-    name = 'confirmed_transition' if confirmed else NAMES[kind]
+    name = 'confirmed_transition' if confirmed else V2_NAMES[kind]
     fields = f'{name} stream={slot} thread={actor} class={CLASSES[c]} class_seq={seq} producer_seq={p} ticks={tick}'
     if confirmed:
         fields += f' kind={kind}'
@@ -83,7 +85,7 @@ def text(lines):
 def v2_cases(locales):
     # Workers use an earlier tick interval, including equal ticks. Per-slot
     # listings still put the main stream first and retain producer order.
-    main = [1,E(9,1),E(15,1),3,5,6,7,8,4,E(16,1),21,12,2]
+    main = [1,E(9,1),E(15,1),3,5,6,7,8,4,E(16,1),21,12,27,2]
     worker = [17,E(10,1),E(11,1),21,22,24,25,18]
     main = [(E(x) if isinstance(x,int) else x)._replace(tick=1000+7*i) for i,x in enumerate(main)]
     worker = [(E(x) if isinstance(x,int) else x)._replace(tick=2+i//2) for i,x in enumerate(worker)]
@@ -102,8 +104,8 @@ def v2_cases(locales):
         dropped = sum(c[3] for c in stats)
         filtered = sum(c[4] for c in stats)
         fields = dict(status=status,format_version=2,runtime='2.2.0-dev',build='pure Mio Native AOT',platform='darwin-arm64',
-                      flags=3,gc_stress=1,gc_observe=1,rings=producers,ring_classes=4,record_bytes=80,
-                      producer_stride=(len(data)-320)//producers,file_bytes=len(data),budget_bytes=1<<24,tick_hz=24000000,
+                      flags=3,gc_stress=1,gc_observe=1,rings=producers,ring_classes=len(CLASSES),record_bytes=80,
+                      producer_stride=(len(data)-HEADER_BYTES)//producers,file_bytes=len(data),budget_bytes=1<<24,tick_hz=24000000,
                       events=len(records),dropped=dropped,filtered=filtered,history=history,missing_records=0,
                       invalid_records_or_metadata=bad,gc_ticks=ticks)
         for class_name, values in zip(CLASSES, stats):
@@ -116,7 +118,7 @@ def v2_cases(locales):
                     kinds = GC_LIST if verb == 'gc' else SCHED_LIST
                     lines = [listing(r) for r in records if r[6] in kinds]
                 if verb == 'stats':
-                    extra.update((NAMES[i], counts[i]) for i in range(1,len(NAMES)))
+                    extra.update((V2_NAMES[i], counts[i]) for i in range(1,len(V2_NAMES)))
                 if verb == 'check':
                     lines = [listing(r, True) for r in records if (r[0],r[3]) in violations]
                     lines.extend(f'invalid_safepoint_epoch={v}' for v in epochs)
@@ -146,9 +148,9 @@ def errors(locales):
     version = bytearray(good); struct.pack_into('<Q',version,8,3)
     mandatory = bytearray(good); struct.pack_into('<Q',mandatory,128,1)
     for case, data, key, status in [
-        ('header-short',good[:319],'trace.truncated_header','incomplete'), ('records-short',good[:-1],'trace.read_records','incomplete'),
-        ('extra',good+b'X','trace.trailing_bytes','corrupt'), ('major',signed(version[:320])+version[320:],'trace.unknown_version',''),
-        ('required',signed(mandatory[:320])+mandatory[320:],'trace.invalid_header','corrupt')]:
+        ('header-short',good[:HEADER_BYTES-1],'trace.truncated_header','incomplete'), ('records-short',good[:-1],'trace.read_records','incomplete'),
+        ('extra',good+b'X','trace.trailing_bytes','corrupt'), ('major',signed(version[:HEADER_BYTES])+version[HEADER_BYTES:],'trace.unknown_version',''),
+        ('required',signed(mandatory[:HEADER_BYTES])+mandatory[HEADER_BYTES:],'trace.invalid_header','corrupt')]:
         for lang,tr in locales.items():
             lines = [f'status={status}'] if status else []
             lines.append('E_TRACE '+tr[key]); yield case,lang,'inspect',data,1,text(lines)

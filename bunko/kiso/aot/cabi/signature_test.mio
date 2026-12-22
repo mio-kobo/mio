@@ -14,9 +14,23 @@ waza test_fixed_c_signature() -> unit {
 }
 
 waza test_c_target_capabilities() -> unit {
-    testing.expect(supports_target("darwin-arm64") && supports_target("linux-amd64"), "the two C ABI backends");
-    testing.expect(!supports_target("linux-arm64") && !supports_target("darwin-amd64"), "no C ABI backend on the other Unix targets");
+    testing.expect(supports_target("darwin-arm64") && supports_target("darwin-amd64") && supports_target("linux-amd64") && supports_target("linux-arm64"), "the four C ABI backends");
     testing.expect(!supports_target("windows-amd64") && !supports_target("windows-arm64") && !supports_target(""), "no C ABI backend on Windows");
+}
+
+waza test_aapcs64_stack_slot_layout() -> unit {
+    // 8 个 int64 占满 x0-x7，后续 int8/int16/int32 在 Linux AAPCS64 下各占固定 8 字节槽，
+    // 与 Darwin ARM64 的自然对齐紧凑排列严格隔离。
+    kaku params: []int64 = [103, 103, 103, 103, 103, 103, 103, 103, 97, 99, 101];
+    kaku darwin = darwin_layout(params);
+    kaku linux = aapcs64_layout(params);
+    testing.expect(darwin.arguments[8].bank == darwin_stack && darwin.arguments[8].offset == 0 && darwin.arguments[8].size == 1, "darwin int8 slot");
+    testing.expect(darwin.arguments[9].offset == 2 && darwin.arguments[9].size == 2, "darwin int16 natural alignment");
+    testing.expect(darwin.arguments[10].offset == 4 && darwin.arguments[10].size == 4, "darwin int32 natural alignment");
+    testing.expect(linux.arguments[8].bank == darwin_stack && linux.arguments[8].offset == 0 && linux.arguments[8].size == 8, "linux int8 8B slot");
+    testing.expect(linux.arguments[9].offset == 8 && linux.arguments[9].size == 8, "linux int16 8B slot");
+    testing.expect(linux.arguments[10].offset == 16 && linux.arguments[10].size == 8, "linux int32 8B slot");
+    testing.expect(linux.stack_bytes == 32 && linux.stack_used == 24, "linux stack aligned to 16B");
 }
 
 waza test_export_and_indirect_call_signatures() -> unit {
@@ -28,4 +42,15 @@ waza test_export_and_indirect_call_signatures() -> unit {
     testing.expect(exported.valid && !exported.indirect, "the same symbol is an ordinary scalar export");
     testing.expect(!export_signature("$export::mio_ffi_v1_state:gg", 1, hai).valid, "runtime export names are reserved");
     testing.expect(!export_signature("$export::mio_buffer:gm", 1, hai).valid, "exports only accept scalar parameters");
+}
+
+waza test_darwin_bytes_param_layout() -> unit {
+    testing.expect(param_code("[]", "uint8") == "m", "[]uint8 uses param code m");
+    testing.expect(param_code("[]", "int64") == "", "other slice types are rejected");
+    // 前 8 个参数占满 x0-x7 后，第 9 个 []uint8（109）溢出到 8 字节对齐栈槽。
+    kaku params: []int64 = [109, 103, 103, 103, 103, 103, 103, 103, 109];
+    kaku layout = darwin_layout(params);
+    testing.expect(layout.arguments[0].bank == darwin_gp && layout.arguments[0].offset == 0 && layout.arguments[0].size == 8, "first []uint8 in x0");
+    testing.expect(layout.arguments[8].bank == darwin_stack && layout.arguments[8].offset == 0 && layout.arguments[8].size == 8, "9th []uint8 spills to stack");
+    testing.expect(layout.stack_bytes == 16 && layout.stack_used == 8, "stack aligned to 16B");
 }

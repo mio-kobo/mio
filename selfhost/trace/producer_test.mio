@@ -7,15 +7,15 @@ yobu "kiso/testing";
 // A one-slot producer with one row per class. Ordinals and clock ticks can be
 // varied independently so a clock reversal cannot masquerade as event order.
 waza merged_fixture(ordinals: []int64, ticks: []int64, issued: int64, filters: int64) -> Input {
-    kaku config = mttd.V2Config { producers: 1, budget: 960, capacities: [1, 1, 1, 1],
+    kaku config = mttd.V2Config { producers: 1, budget: 1136, capacities: [1, 1, 1, 1, 1],
         flags: 0, tick_hz: 1, runtime: "mio", build: "merge", sealed: hai };
-    kaku data = array.make[uint8](960, uint8(0));
+    kaku data = array.make[uint8](1136, uint8(0));
     bytes.copy(data, mttd.encode_v2_header(config).data);
-    mttd.put_word(data, 320, issued);
+    mttd.put_word(data, 352, issued);
     kaku kinds = [mttd.process_start, mttd.alloc, mttd.lock_acquire, mttd.wait_event];
     kaku i = 0;
     aida (i < 4) {
-        kaku meta = 384 + i * 144;
+        kaku meta = 416 + i * 144;
         kaku row = meta + 64;
         mttd.put_word(data, meta, 1);
         mttd.put_word(data, meta + 24, ordinals[i]);
@@ -27,14 +27,14 @@ waza merged_fixture(ordinals: []int64, ticks: []int64, issued: int64, filters: i
         mttd.put_word(data, row + 72, mttd.checksum(data, row, 72));
         i = i + 1;
     }
-    mttd.put_word(data, 384 + 3 * 144 + 16, filters);
+    mttd.put_word(data, 416 + 3 * 144 + 16, filters);
     kaesu read_input(io.reader_from_bytes(data), hai);
 }
 
 waza test_producer_preserves_cross_class_order_and_site_identity() -> unit {
     kaku input = merged_fixture([1, 4, 5, 2], [4, 6, 9, 6], 5, 1);
     kaku producer = read_producer(input, 0);
-    testing.expect(producer.metadata_invalid == 0 && producer.issued == 5 && len(producer.classes) == 4,
+    testing.expect(producer.metadata_invalid == 0 && producer.issued == 5 && len(producer.classes) == mttd.v2_class_count,
         "filtered issue belongs to the same producer");
     testing.expect(len(producer.clock_regressions) == 0 && len(producer.duplicate_sequences) == 0,
         "equal ticks can occur at distinct ordinals");

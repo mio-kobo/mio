@@ -2,7 +2,7 @@ yobu "kiso/fs";
 yobu "kiso/array";
 yobu "kiso/string";
 yobu "kiso/convert";
-yobu "kiso/utf8";
+yobu "selfhost/lsp/framing";
 
 koukai kata Reader {
     file: fs.File;
@@ -38,51 +38,6 @@ waza next(reader: Reader) -> int64 {
     kaku byte = int64(reader.buffer[reader.cursor[0]]);
     reader.cursor[0] = reader.cursor[0] + 1;
     kaesu byte;
-}
-waza space(value: int64) -> bool {
-    kaesu (value >= 9 && value <= 13) || value == 32 || value == 133 || value == 160 || value == 5760 || (value >= 8192 && value <= 8202) || value == 8232 || value == 8233 || value == 8239 || value == 8287 || value == 12288;
-}
-waza ascii_text(bytes: []uint8, first: int64, end: int64, lower: bool) -> string {
-    kaku low = first;
-    kaku high = end;
-    aida (low<high) {
-        kaku decoded = utf8.decode_one(bytes, low);
-        moshi (!decoded.valid || low + decoded.width>high) {
-            nukeru;
-        }
-        moshi (!space(int64(decoded.value))) {
-            nukeru;
-        }
-        low = low + decoded.width;
-    }
-    aida (high>low) {
-        kaku start = high - 1;
-        aida (start>low && bytes[start] >= uint8(128) && bytes[start]<uint8(192)) {
-            start = start - 1;
-        }
-        kaku decoded = utf8.decode_one(bytes, start);
-        moshi (!decoded.valid || start + decoded.width != high) {
-            nukeru;
-        }
-        moshi (!space(int64(decoded.value))) {
-            nukeru;
-        }
-        high = start;
-    }
-    kaku data: []uint8 = [];
-    aida (low<high) {
-        kaku byte = bytes[low];
-        moshi (lower && byte >= uint8(65) && byte <= uint8(90)) {
-            byte = byte + uint8(32);
-        }
-        array.push(data, byte);
-        low = low + 1;
-    }
-    kaku text = string.from_utf8(data);
-    moshi (text == mu) {
-        kaesu "";
-    }
-    kaesu text;
 }
 koukai waza read_frame(reader: Reader) -> Frame {
     kaku length = -1;
@@ -124,8 +79,8 @@ koukai waza read_frame(reader: Reader) -> Frame {
             colon = colon + 1;
         }
         moshi (colon == len(line)) { kaesu Frame { bytes: [], eof: iie, error: "lsp: malformed header" }; }
-        moshi (ascii_text(line, 0, colon, hai) == "content-length") {
-            kaku value = convert.parse_int(ascii_text(line, colon + 1, len(line), iie));
+        moshi (framing.ascii_text(line, 0, colon, hai) == "content-length") {
+            kaku value = convert.parse_int(framing.ascii_text(line, colon + 1, len(line), iie));
             moshi (value == mu) { kaesu Frame { bytes: [], eof: iie, error: "lsp: malformed Content-Length" }; }
             moshi (value<0) {
                 kaesu Frame {

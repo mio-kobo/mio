@@ -108,12 +108,18 @@ waza build(words: []uint32, constants: []uint8, globals: int64, entry_word: int6
 }
 
 koukai waza image(spec: macho.ImageSpec, entry_word: int64, imports: []string) -> ImageResult {
+    kaesu image_with_runtime(spec, 0, entry_word, imports);
+}
+
+// runtime_words 为附加在 program globals 之后的线程/worker 运行时零初始化区域。
+koukai waza image_with_runtime(spec: macho.ImageSpec, runtime_words: int64, entry_word: int64, imports: []string) -> ImageResult {
     moshi (len(spec.words) == 0) { kaesu failed("EMPTY_TEXT"); }
     moshi (entry_word < 0 || entry_word >= len(spec.words)) { kaesu failed("INVALID_ENTRY"); }
-    moshi (spec.globals < 0 || spec.globals > 10244) { kaesu failed("TOO_MANY_GLOBALS"); }
+    moshi (spec.globals < 0 || spec.globals > 10244 || runtime_words < 0 || runtime_words > 1048576) { kaesu failed("TOO_MANY_GLOBALS"); }
     moshi (len(imports) == 0 || len(imports) - (len(imports) / 2) * 2 != 0) { kaesu failed("INVALID_IMPORTS"); }
+    kaku total_globals = spec.globals + runtime_words;
     // pass 1 fixes the section RVAs (they depend only on sizes); pass 2 carries the patched words
-    kaku first = build(spec.words, spec.constants, spec.globals, entry_word, imports);
+    kaku first = build(spec.words, spec.constants, total_globals, entry_word, imports);
     moshi (first.error != mu) { kaesu failed("PE_LAYOUT"); }
     kaku layout = first.layout;
     kaku base = pe.image_base;
@@ -137,7 +143,7 @@ koukai waza image(spec: macho.ImageSpec, entry_word: int64, imports: []string) -
             target = base + section_rva(layout, pe.rdata_section) + patch.target_offset;
         }
         moshi (patch.target.kind == 2) {
-            moshi (patch.target_offset >= spec.globals * 8 || section_rva(layout, pe.data_section) < 0) { kaesu failed("INVALID_PATCH"); }
+            moshi (patch.target_offset >= total_globals * 8 || section_rva(layout, pe.data_section) < 0) { kaesu failed("INVALID_PATCH"); }
             target = base + section_rva(layout, pe.data_section) + patch.target_offset;
         }
         moshi (patch.target.kind == 3) {
@@ -156,7 +162,7 @@ koukai waza image(spec: macho.ImageSpec, entry_word: int64, imports: []string) -
         }
         index = index + 1;
     }
-    kaku second = build(words, spec.constants, spec.globals, entry_word, imports);
+    kaku second = build(words, spec.constants, total_globals, entry_word, imports);
     moshi (second.error != mu) { kaesu failed("PE_LAYOUT"); }
     moshi (second.layout.image_size != layout.image_size || second.layout.iat_rva != layout.iat_rva) { kaesu failed("LAYOUT_CHANGED"); }
     kaesu ImageResult { bytes: second.bytes, error: "" };

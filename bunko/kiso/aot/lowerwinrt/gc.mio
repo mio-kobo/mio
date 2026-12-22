@@ -1,3 +1,4 @@
+yobu "kiso/aot/lowerlinux";
 yobu "kiso/aot/pe";
 yobu "kiso/aot/lower/types";
 yobu "kiso/aot/x86_64";
@@ -21,9 +22,9 @@ koukai teisu object_size_granule = 8;
 // from its return address alone. No collection happens inside runtime routines, so their temporaries need no roots.
 //
 // Data segment layout (offsets from data_base()):
-//   0 heap_next, 8 heap_end, 16..1552 unused, 1552.. directory table (64 x 32),
-//   3600.. collector and Win32 state (3704 Winsock started flag), 8192.. directory buffers (64 x 32 KiB), the scratch zone (131072),
-//   the NativeFS handle table (4096 x 24 = 98304), then the Mochi globals.
+//   0 heap_next，8 heap_end，16 Winsock 标志，24 进程缓存，32 TLS 索引，1088 堆锁。
+//   1552.. 目录表（64 x 32），3600.. GC 和 Mutator 状态，8192.. 目录缓冲（64 x 32 KiB）。
+//   其后是 131072 字节暂存区、NativeFS 句柄表（4096 x 24）和 Mochi 全局变量。
 waza gc_state() -> int64 { kaesu data_base() + 3600; }
 koukai waza directory_buffers() -> int64 { kaesu data_base() + 8192; }
 koukai waza globals_base() -> int64 { kaesu data_base() + 8192 + 2097152 + 131072 + 98304; }
@@ -444,11 +445,17 @@ waza emit_gc_sweep(code: x86_64.Assembler) -> unit {
     x86_64.label(code, "rt.gc.swept");
 }
 
-waza emit_gc_runtime(code: x86_64.Assembler) -> unit {
-    emit_gc_alloc(code);
+waza emit_gc_runtime(code: x86_64.Assembler, gc_threshold: int64) -> unit {
+    kaku threads = lowerlinux.windows_threads(code);
+    moshi (threads) { lowerlinux.emit_gc_alloc(code); } sore { emit_gc_alloc(code); }
     emit_gc_mark(code);
     emit_gc_drain(code);
-    emit_gc_collect(code);
+    moshi (threads) {
+        lowerlinux.emit_collect_mutators(code, globals_base());
+        lowerlinux.emit_mutator_support(code, gc_threshold);
+    } sore {
+        emit_gc_collect(code);
+    }
 }
 
 // ---- compile-time side: poll points and frame descriptors ----------------------------------------------------------
@@ -519,10 +526,21 @@ waza emit_poll(code: x86_64.Assembler, file: mochi.File, analysis: types.TypeAna
     offset: int64, parameters: int64) -> string {
     kaku skip = block_label("gc_poll_skip", len(code.bytes));
     x86_64.mov_ri(code, x86_64.rcx, gc_state());
-    x86_64.mov_load(code, x86_64.rax, x86_64.rcx, 8);
-    x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, 16);
-    x86_64.cmp_rr(code, x86_64.rax, x86_64.rdx);
-    x86_64.jcc(code, x86_64.cc_b, skip);
+    moshi (lowerlinux.windows_threads(code)) {
+        kaku collect = block_label("gc_poll_collect", len(code.bytes));
+        x86_64.mov_load(code, x86_64.rax, x86_64.rcx, lowerlinux.mut_stop);
+        x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+        x86_64.jcc(code, x86_64.cc_ne, collect);
+        x86_64.mov_load(code, x86_64.rax, x86_64.rcx, lowerlinux.mut_want);
+        x86_64.test_rr(code, x86_64.rax, x86_64.rax);
+        x86_64.jcc(code, x86_64.cc_e, skip);
+        x86_64.label(code, collect);
+    } sore {
+        x86_64.mov_load(code, x86_64.rax, x86_64.rcx, 8);
+        x86_64.mov_load(code, x86_64.rdx, x86_64.rcx, 16);
+        x86_64.cmp_rr(code, x86_64.rax, x86_64.rdx);
+        x86_64.jcc(code, x86_64.cc_b, skip);
+    }
     x86_64.call(code, "rt.gc");
     kaku problem = emit_frame_descriptor(code, file, analysis, function_id, offset, parameters);
     moshi (problem != "") { kaesu problem; }

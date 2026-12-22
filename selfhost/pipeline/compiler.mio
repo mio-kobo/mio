@@ -350,11 +350,8 @@ waza build_shio_with_identity(root: string, entry: string, bunko: string, target
         context = shio_build_context(root, entry, bunko, target, identity, gc_stress);
         directory = shio.cache_bucket(cache_root, context);
     }
-    kaku windows = string.has_prefix(host_target(), "windows-");
-    kaku quota = shio.compute_stage_quotas(jobs, windows);
     kaku build = frontend.ShioBuild {
-        workers: shio.workers_for_stage(quota, shio.STAGE_FRONTEND), temporary_root: temporary_root(),
-        cache_path: directory, context: context, stamp: [], source_paths: [],
+        parallel: iie, cache_path: directory, context: context, stamp: [], source_paths: [],
         manifest_allowed: [directory != "" && !frontend.source_is_alias(root, entry, bunko)], summaries: []
     };
     // 热命中快路径：先核对 .shio_sources 与原文件摘要，命中则跳过全量解析与 Mochi 解码。
@@ -365,7 +362,7 @@ waza build_shio_with_identity(root: string, entry: string, bunko: string, target
             kaesu NativeBuildResult { bytes: fast_hit, error: "" };
         }
     }
-    kaku allow_c = target == "darwin-arm64" || target == "linux-amd64";
+    kaku allow_c = target == "darwin-arm64" || target == "darwin-amd64" || target == "linux-amd64" || target == "linux-arm64";
     kaku checked = frontend.compile_source_shio(root, entry, bunko, allow_c, build);
     moshi (checked.error != "") { kaesu NativeBuildResult { bytes: [], error: checked.error }; }
     // 若已存在 native 产物且 stamp 匹配，直接命中而无需解码 frontend.mochi。
@@ -394,10 +391,10 @@ waza build_shio_with_identity(root: string, entry: string, bunko: string, target
     kaesu result;
 }
 
-waza emit_shio_native(data: []uint8, file: mochi.File, target: string, gc_stress: bool) -> NativeBuildResult {
+koukai waza emit_shio_native(data: []uint8, file: mochi.File, target: string, gc_stress: bool) -> NativeBuildResult {
     moshi (target == "windows-arm64") { kaesu build_windows_arm64_file(file, gc_stress); }
-    moshi (target == "darwin-amd64") { kaesu build_darwin_amd64_file(file, gc_stress); }
-    moshi (target == "linux-arm64") { kaesu build_linux_arm64_file(file, gc_stress); }
+    moshi (target == "darwin-amd64") { kaesu build_darwin_amd64_mochi_linked(data, gc_stress, []); }
+    moshi (target == "linux-arm64") { kaesu build_linux_arm64_mochi_linked(data, gc_stress, []); }
     moshi (target == "linux-amd64") { kaesu build_linux_mochi_linked(data, gc_stress, []); }
     moshi (target == "windows-amd64") { kaesu build_windows_mochi_with_options(data, gc_stress); }
     kaesu build_signed_file(file, gc_stress, iie, "", []);

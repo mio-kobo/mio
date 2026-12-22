@@ -1475,11 +1475,23 @@ koukai waza compile_with_c(file: mochi.File, gc_threshold: int64) -> CLowerResul
     kaesu CLowerResult { bytes: parts.code, error: parts.error, externals: parts.externals, bss_size: parts.bss_size };
 }
 
+// macOS x86-64 的 C ABI 降级：复用 System V 分类与桥接，同时启用 darwin_abi 系统调用适配层。
+koukai waza compile_darwin_amd64_with_c(file: mochi.File, gc_threshold: int64) -> CLowerResult {
+    kaku parts = compile_parts(file, gc_threshold, hai, hai);
+    kaesu CLowerResult { bytes: parts.code, error: parts.error, externals: parts.externals, bss_size: parts.bss_size };
+}
+
 waza compile_target(file: mochi.File, gc_threshold: int64, darwin: bool) -> LowerResult {
     kaku parts = compile_parts(file, gc_threshold, darwin, iie);
     moshi (parts.error != "") { kaesu failed(parts.error); }
     moshi (darwin) {
-        kaku macho_image = machox64.executable(machox64.ImageSpec { code: parts.code, entry_offset: 0, bss_size: parts.bss_size });
+        kaku spec = machox64.ImageSpec { code: parts.code, entry_offset: 0, bss_size: parts.bss_size };
+        moshi (mochi.has_thread_natives(file)) {
+            kaku linked = machox64.executable_linked(spec, darwin_thread_symbols(), darwin_import_offset());
+            moshi (linked.error != "") { kaesu failed(linked.error); }
+            kaesu LowerResult { bytes: linked.bytes, error: "" };
+        }
+        kaku macho_image = machox64.executable(spec);
         moshi (macho_image.error != "") { kaesu failed(macho_image.error); }
         kaesu LowerResult { bytes: macho_image.bytes, error: "" };
     }
@@ -1501,7 +1513,6 @@ waza compile_parts(file: mochi.File, gc_threshold: int64, darwin: bool, c_abi: b
     moshi (mochi.has_win64_c(file)) { kaesu failed_parts("E_FFI_TARGET Windows AMD64 C ABI requires windows-amd64"); }
     moshi (gc_threshold < 4096) { kaesu failed_parts("INVALID_GC_THRESHOLD"); }
     kaku threads = mochi.has_thread_natives(file);
-    moshi (threads && darwin) { kaesu failed_parts("UNSUPPORTED_THREADS_TARGET"); }
     // 线程运行时用裸 clone 和 FS 基址 TLS，会破坏 libc 的线程状态，所以 C 调用与 OS 线程不能同时使用。
     moshi (threads && c_abi) { kaesu failed_parts("E_CABI C calls cannot be combined with OS threads on linux-amd64"); }
     kaku analysis = types.analyze_types(file);
@@ -1514,11 +1525,10 @@ waza compile_parts(file: mochi.File, gc_threshold: int64, darwin: bool, c_abi: b
         x86_64.lea(code, x86_64.rsp, x86_64.rsi, -8);
     }
     moshi (threads) { x86_64.label(code, "mutators"); }
-    // dyld enters at LC_MAIN with main(argc, argv, envp): rsi = argv, and argc sits just below it, exactly where the Linux
-    // entry expects its stack pointer. The label darwin_abi makes every x86_64.syscall a call of darwin_syscall.
+    // 静态镜像的 LC_UNIXTHREAD 已提供初始栈。线程镜像的 LC_MAIN 按 C ABI 传入 argv。
     moshi (darwin) {
         x86_64.label(code, "darwin_abi");
-        x86_64.lea(code, x86_64.rsp, x86_64.rsi, -8);
+        moshi (threads) { x86_64.lea(code, x86_64.rsp, x86_64.rsi, -8); }
     }
     x86_64.mov_data(code, x86_64.rcx, initial_sp_cell());
     x86_64.mov_store(code, x86_64.rcx, 0, x86_64.rsp);

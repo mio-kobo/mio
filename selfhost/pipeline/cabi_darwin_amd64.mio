@@ -1,0 +1,105 @@
+yobu "kiso/aot/cabi";
+yobu "kiso/aot/lowerlinux";
+yobu "kiso/array";
+yobu "kiso/convert";
+yobu "kiso/encoding/mochi";
+yobu "kiso/fs";
+yobu "kiso/os";
+yobu "kiso/runtime/abi";
+yobu "kiso/string";
+yobu "selfhost/frontend";
+
+// macOS x86-64 的 C ABI 构建（System V AMD64 / Mach-O）。
+// 复用 lowerlinux.cabi_sysv 的分类与桥接代码，通过 darwin_abi 系统调用适配层访问内核，
+// 最后交给系统 clang/cc 生成 Mach-O 可执行文件（符号带前导下划线 _，数据段固定在 0x10000000）。
+
+koukai waza build_darwin_amd64_source_linked(root: string, entry: string, bunko_root: string, gc_stress: bool,
+    link_options: []string) -> NativeBuildResult {
+    kaku checked = frontend.compile_source_target(root, entry, bunko_root, hai);
+    moshi (checked.error != "") { kaesu NativeBuildResult { bytes: [], error: checked.error }; }
+    kaesu build_darwin_amd64_mochi_linked(checked.bytes, gc_stress, link_options);
+}
+
+koukai waza build_darwin_amd64_mochi_linked(data: []uint8, gc_stress: bool, link_options: []string) -> NativeBuildResult {
+    kaku decoded = mochi.decode(data);
+    kaku file = decoded.value;
+    moshi (decoded.error != mu) { kaesu NativeBuildResult { bytes: [], error: "E_IR frontend produced invalid Mochi" }; }
+    moshi (file == mu) { kaesu NativeBuildResult { bytes: [], error: "E_IR frontend returned no module" }; }
+    moshi (!has_c_declarations(file)) {
+        moshi (len(link_options) != 0) { kaesu c_link_error("E_CABI link options require a C ABI declaration"); }
+        kaesu build_darwin_amd64_file(file, gc_stress);
+    }
+    kaesu build_darwin_amd64_c_file(file, gc_stress, link_options);
+}
+
+waza build_darwin_amd64_c_file(file: mochi.File, gc_stress: bool, link_options: []string) -> NativeBuildResult {
+    moshi (mochi.has_win64_c(file)) { kaesu NativeBuildResult { bytes: [], error: "E_FFI_TARGET Windows AMD64 C ABI requires windows-amd64" }; }
+    moshi (host_target() != "darwin-amd64") { kaesu c_link_error(cabi.target_error); }
+    kaku invalid = duplicate_c_prototype(file);
+    moshi (invalid != "") { kaesu c_link_error(invalid); }
+    kaku threshold = 33554432;
+    moshi (gc_stress) { threshold = abi.gc_stress_threshold_bytes; }
+    kaku lowered = lowerlinux.compile_darwin_amd64_with_c(file, threshold);
+    moshi (lowered.error != "") { kaesu c_link_error(string.concat("E_CABI macOS x86-64 lowering failed ", lowered.error)); }
+    kaesu link_darwin_amd64_image(lowered, link_options);
+}
+
+// 生成 macOS x86-64 Mach-O 汇编：机器码经 .incbin 原样并入 __TEXT,__text，外部调用插入 call _<symbol>。
+// 全局数据与堆元数据使用固定绝对地址（0x10000000），放入 __DATA,__bss 并由链接器通过 -segaddr 固定。
+waza darwin_amd64_assembly(lowered: lowerlinux.CLowerResult, code_path: string) -> string {
+    kaku out = string.new_builder();
+    string.write_string(out, ".text\n.p2align 4\n.globl _main\n_main:\n");
+    kaku start = 0; kaku at = 0;
+    aida (at < len(lowered.externals)) {
+        kaku external = lowered.externals[at];
+        // external.at 指向 rel32，操作码 0xE8 在它前一字节。
+        assembly_include_bytes(out, code_path, start, external.at - 1 - start);
+        string.write_string(out, "call _");
+        string.write_string(out, external.symbol);
+        string.write_string(out, "\n");
+        start = external.at + 4;
+        at = at + 1;
+    }
+    assembly_include_bytes(out, code_path, start, len(lowered.bytes) - start);
+    string.write_string(out, ".zerofill __MIO_BSS,__bss,.mio_bss,");
+    string.write_string(out, convert.format_int(lowered.bss_size));
+    string.write_string(out, ",12\n");
+    kaesu string.builder_string(out);
+}
+
+waza link_darwin_amd64_image(lowered: lowerlinux.CLowerResult, options: []string) -> NativeBuildResult {
+    kaku driver = find_c_driver();
+    moshi (driver == "") { kaesu c_link_error("E_CABI_LINK no C compiler driver found: install cc, gcc or clang, or set MIO_CC"); }
+    kaku directory = string.concat(temporary_root(), string.concat("/mio-cabi-", convert.format_int(os.pid())));
+    kaku created = fs.create_dir(directory);
+    moshi (created.error != mu) { kaesu c_link_error("E_CABI cannot create a private link directory"); }
+    moshi (os.chmod(directory, 448) != 0) {
+        os.remove_dir(directory); kaesu c_link_error("E_CABI cannot protect the link directory");
+    }
+    kaku result = link_darwin_amd64_in_directory(lowered, options, driver, directory);
+    os.remove(string.concat(directory, "/code.bin"));
+    os.remove(string.concat(directory, "/program.s"));
+    os.remove(string.concat(directory, "/program"));
+    os.remove_dir(directory);
+    kaesu result;
+}
+
+waza link_darwin_amd64_in_directory(lowered: lowerlinux.CLowerResult, options: []string, driver: string, directory: string) -> NativeBuildResult {
+    kaku code = string.concat(directory, "/code.bin");
+    kaku assembly = string.concat(directory, "/program.s");
+    kaku image = string.concat(directory, "/program");
+    kaku a = fs.write_all(code, lowered.bytes);
+    kaku b = fs.write_all(assembly, string.to_bytes(darwin_amd64_assembly(lowered, code)));
+    moshi (a.error != mu || b.error != mu) { kaesu c_link_error("E_CABI cannot write linker inputs"); }
+    // -no_pie + -pagezero_size 0x400000 + 独立段 __MIO_BSS 固定在 0x10000000，避免 C __DATA 全局变量挤占偏移。
+    kaku arguments = [driver, "-Wl,-no_pie", "-Wl,-pagezero_size,0x400000",
+        "-Wl,-segaddr,__MIO_BSS,0x10000000", "-Wl,-segprot,__MIO_BSS,rw,rw", "-o", image, assembly];
+    array.append_all(arguments, options);
+    kaku status = os.spawn(driver, arguments);
+    moshi (status != 0) {
+        kaesu c_link_error(string.concat("E_CABI_LINK system C linker failed with status ", convert.format_int(status)));
+    }
+    kaku linked = fs.read_all(image);
+    moshi (linked.error != mu || len(linked.data) == 0) { kaesu c_link_error("E_CABI_LINK cannot read linked executable"); }
+    kaesu NativeBuildResult { bytes: linked.data, error: "" };
+}

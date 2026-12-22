@@ -1,0 +1,118 @@
+yobu "kiso/array";
+yobu "kiso/fs";
+yobu "kiso/thread";
+yobu "selfhost/parser";
+
+// Keep the thread runtime out of the bootstrap and test runner images.
+// Both queues have the same bound as the maximum outstanding work.
+kata Task { index: int64; path: string; }
+kata Result { index: int64; root: int64; nodes: []parser.Node; }
+koukai kata Pool {
+    tasks: thread.Channel<Task>;
+    done: thread.Channel<Result>;
+    handles: []int64;
+}
+
+waza make_lane(tasks: thread.Channel<Task>, done: thread.Channel<Result>) -> () -> int64 {
+    kaesu waza () -> int64 {
+        aida (hai) {
+            kaku next = thread.receive[Task](tasks);
+            moshi (next.closed) { nukeru; }
+            kaku source = fs.read_all(next.item.path);
+            kaku nodes: []parser.Node = [];
+            kaku root = -1;
+            moshi (source.error == mu) {
+                kaku parsed = parser.parse(source.data);
+                moshi (len(parsed.errors) == 0 && parsed.root >= 0) {
+                    // The imported parser result may escape (E0701). Rebuild
+                    // only mutable storage. Strings, kinds and spans are immutable.
+                    root = parsed.root;
+                    array.reserve(nodes, len(parsed.ast.nodes));
+                    kaku at = 0;
+                    aida (at < len(parsed.ast.nodes)) {
+                        kaku n = parsed.ast.nodes[at];
+                        kaku children: []int64 = [];
+                        array.reserve(children, len(n.children));
+                        kaku i = 0;
+                        aida (i < len(n.children)) { array.push(children, n.children[i]); i = i + 1; }
+                        array.push(nodes, parser.Node {
+                            kind: n.kind, text: n.text, extra: n.extra, integer: n.integer,
+                            flag: n.flag, operator: n.operator, children: children, span: n.span
+                        });
+                        at = at + 1;
+                    }
+                }
+            }
+            kaku result = Result { index: next.item.index, root: root, nodes: nodes };
+            moshi (!thread.send[Result](done, yuzuru result).sent) { nukeru; }
+        }
+        kaesu 0;
+    };
+}
+
+waza start(lanes: int64) -> Pool? {
+    kaku tasks = thread.channel_new_checked[Task](lanes, Task { index: -1, path: "" }).channel;
+    moshi (tasks == mu) { kaesu mu; }
+    kaku done = thread.channel_new_checked[Result](lanes, Result { index: -1, root: -1, nodes: [] }).channel;
+    moshi (done == mu) { thread.destroy[Task](tasks); kaesu mu; }
+    kaku handles: []int64 = [];
+    aida (len(handles) < lanes) {
+        kaku handle = thread.start(make_lane(tasks, done));
+        moshi (handle < 0) { nukeru; }
+        array.push(handles, handle);
+    }
+    kaesu Pool { tasks: tasks, done: done, handles: handles };
+}
+
+koukai waza close(pools: []Pool) -> unit {
+    moshi (len(pools) == 0) { kaesu; }
+    kaku pool = pools[0];
+    thread.close[Task](pool.tasks);
+    thread.close[Result](pool.done);
+    kaku at = 0;
+    aida (at < len(pool.handles)) {
+        thread.join_checked(pool.handles[at]);
+        at = at + 1;
+    }
+    thread.destroy[Task](pool.tasks);
+    thread.destroy[Result](pool.done);
+    array.truncate(pools, 0);
+}
+
+// One consumer per task, deterministic placement even on partial startup.
+// A missing result leaves a hole for the ordinary diagnostic path.
+koukai waza parse(pools: []Pool, lanes: int64, paths: []string, slots: []parser.ParseResult?) -> bool {
+    // 空批次作为解析阶段结束信号，立即回收 worker 池以免后续单线程阶段空转停泊。
+    moshi (len(paths) == 0 && len(slots) == 0) { close(pools); kaesu iie; }
+    moshi (lanes <= 1 || len(paths) < 2 || len(paths) != len(slots)) { kaesu iie; }
+    moshi (len(pools) == 0) {
+        kaku count = lanes;
+        moshi (count > len(paths)) { count = len(paths); }
+        kaku created = start(count);
+        moshi (created == mu) { kaesu iie; }
+        array.push(pools, created);
+    }
+    kaku pool = pools[0];
+    moshi (len(pool.handles) == 0) { kaesu iie; }
+    kaku sent = 0;
+    kaku received = 0;
+    kaku published = iie;
+    aida (received < len(paths)) {
+        aida (sent < len(paths) && sent - received < len(pool.handles)) {
+            moshi (!thread.send[Task](pool.tasks, Task { index: sent, path: paths[sent] }).sent) { nukeru; }
+            sent = sent + 1;
+        }
+        moshi (sent == received) { nukeru; }
+        kaku reply = thread.receive[Result](pool.done);
+        moshi (reply.closed) { nukeru; }
+        kaku item = reply.item;
+        moshi (item.root >= 0) {
+            published = hai;
+            slots[item.index] = parser.ParseResult {
+                ast: parser.AstArena { nodes: item.nodes }, root: item.root, tokens: [], errors: []
+            };
+        }
+        received = received + 1;
+    }
+    kaesu published;
+}

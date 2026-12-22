@@ -1,0 +1,491 @@
+// Windows ARM64 线程层，供协作式 worker bridge（worker_roots.mio）使用。
+// 通过 IAT 调用 Win32 API（kernel32.dll 与 api-ms-win-core-synch-l1-2-0.dll），实现与
+// darwin.worker_symbols 顺序一致的 25 个 pthread 风格例程。
+//
+//   wnt_create      VirtualAlloc 分配 TCB，CreateThread 创建真实 OS 线程与栈
+//   wnt_join        WaitForSingleObject 等待线程结束，CloseHandle + VirtualFree 释放资源
+//   keys / self     TlsAlloc 单槽保存当前线程 TCB 指针；keys 1..4 位于 TCB 偏移 24..55
+//   mutex / cond    基于 WaitOnAddress / WakeByAddressSingle / WakeByAddressAll 的 8 字节原子原语
+//
+// ABI 约束：
+//   - 全程严禁写入或破坏 X18（Windows ARM64 TEB 寄存器）。
+//   - Win32 调用可能破坏 X0-X17，跨 wx_call 存活的值必须保存在 16 字节对齐的栈帧中。
+//   - X19-X28、X29、X30 由被调用方保存；SP 在所有调用点保持 16 字节对齐。
+//   - 错误码对齐 Darwin bridge 约定：ETIMEDOUT=60, EBUSY=16, EAGAIN=35, EINVAL=22, ENOMEM=12, ENOSYS=78。
+//
+// TCB 布局（字节，共 16 个 64 位 word = 128 字节）：
+//   0   CreateThread HANDLE（主线程为 0）
+//   8   start 例程指针
+//   16  arg 参数
+//   24..55  key 1..4 槽位值
+//   56  tls_index（仅主线程 TCB 使用）
+//   64  qpc_freq（仅主线程 TCB 使用）
+//   72  key 计数器（仅主线程 TCB 使用）
+//   80  系统页大小 dwPageSize（仅主线程 TCB 使用）
+teisu wnt_tcb_words = 16;
+teisu wnt_tls_index_offset = 56;
+teisu wnt_qpc_freq_offset = 64;
+teisu wnt_key_count_offset = 72;
+teisu wnt_page_size_offset = 80;
+teisu wnt_infinite = 4294967295;        // 0xFFFFFFFF
+teisu wnt_error_timeout = 1460;         // ERROR_TIMEOUT
+teisu wnt_mem_commit_reserve = 12288;   // MEM_COMMIT | MEM_RESERVE (0x3000)
+teisu wnt_mem_release = 32768;          // MEM_RELEASE (0x8000)
+teisu wnt_page_readwrite = 4;           // PAGE_READWRITE
+
+koukai teisu windows_thread_runtime_words = 28 + worker_root_words + wnt_tcb_words;
+
+waza wnt_tcb(c: arm64.Assembler, p: []macho.AddressPatch, first: int64, r: int64) -> unit {
+    attached_data_address(c, p, first + worker_import_slots(c) + worker_root_words, r);
+}
+
+waza wnt_symbols() -> []string {
+    kaesu ["wnt_create", "wnt_join", "wnt_self", "wnt_key_create", "wnt_setspecific", "wnt_getspecific", "wnt_key_delete", "wnt_exit", "wnt_write",
+        "wnt_mutex_init", "wnt_mutex_lock", "wnt_mutex_unlock", "wnt_cond_init", "wnt_cond_timedwait", "wnt_cond_signal", "wnt_cond_destroy",
+        "wnt_mutex_destroy", "wnt_clock_gettime", "wnt_getpagesize", "wnt_mutex_trylock", "wnt_cond_broadcast", "wnt_attr_init",
+        "wnt_attr_setstacksize", "wnt_attr_destroy", "wnt_spawn"];
+}
+
+waza wnt_zero_return(c: arm64.Assembler) -> unit {
+    emit(c, arm64.movz_x(0, 0, 0));
+    emit(c, arm64.ret());
+}
+
+// 统一保存 X30 的 16 字节对齐栈帧入口与出口。
+waza wnt_enter(c: arm64.Assembler, size: int64) -> unit {
+    emit(c, arm64.sub_imm_x(31, 31, size, iie));
+    emit(c, arm64.str_x(30, 31, 0));
+}
+
+waza wnt_leave(c: arm64.Assembler, size: int64) -> unit {
+    emit(c, arm64.ldr_x(30, 31, 0));
+    emit(c, arm64.add_imm_x(31, 31, size, iie));
+    emit(c, arm64.ret());
+}
+
+waza emit_windows_threads(c: arm64.Assembler, p: []macho.AddressPatch, first: int64) -> string {
+    // ---- 进程、写入、时钟、页大小与属性
+    arm64.assembler_label(c, "wnt_exit");
+    wnt_enter(c, 16);
+    wx_call(c, p, "ExitProcess");
+    arm64.assembler_label(c, "wnt_exit_hang");
+    arm64.assembler_b(c, "wnt_exit_hang");
+
+    // write(fd, buf, len) -> 复用 windows_syscall 的 Darwin SYS_write (4) 分支；
+    // 失败时 carry 置位，按 C 调用约定返回 -1。
+    arm64.assembler_label(c, "wnt_write");
+    wnt_enter(c, 16);
+    emit(c, arm64.movz_x(16, 4, 0));
+    arm64.assembler_bl(c, "windows_syscall");
+    arm64.assembler_b_cond(c, 3, "wnt_write_ok"); // b.cc: carry clear = success
+    emit(c, arm64.movn_x(0, 0, 0));
+    arm64.assembler_label(c, "wnt_write_ok");
+    wnt_leave(c, 16);
+
+    // clock_gettime(clk_id, timespec*) -> SwitchToThread + QueryPerformanceCounter。
+    // 帧：0 x30, 8 timespec*, 16 counter (8B)。
+    arm64.assembler_label(c, "wnt_clock_gettime");
+    wnt_enter(c, 32);
+    emit(c, arm64.str_x(1, 31, 8));
+    wx_call(c, p, "SwitchToThread");
+    emit(c, arm64.add_imm_x(0, 31, 16, iie));
+    wx_call(c, p, "QueryPerformanceCounter");
+    emit(c, arm64.ldr_x(9, 31, 16));
+    wnt_tcb(c, p, first, 10);
+    emit(c, arm64.ldr_x(11, 10, wnt_qpc_freq_offset));
+    arm64.assembler_cbz_x(c, 11, "wnt_clock_zero");
+    emit(c, arm64.udiv_x(12, 9, 11));          // sec = counter / freq
+    emit(c, arm64.mul_x(13, 12, 11));
+    emit(c, arm64.sub_x(13, 9, 13));           // rem = counter % freq
+    wr_num(c, 14, 1000000000);
+    emit(c, arm64.mul_x(13, 13, 14));
+    emit(c, arm64.udiv_x(13, 13, 11));         // nsec = rem * 1e9 / freq
+    emit(c, arm64.ldr_x(1, 31, 8));
+    emit(c, arm64.str_x(12, 1, 0));
+    emit(c, arm64.str_x(13, 1, 8));
+    emit(c, arm64.movz_x(0, 0, 0));
+    wnt_leave(c, 32);
+    arm64.assembler_label(c, "wnt_clock_zero");
+    emit(c, arm64.ldr_x(1, 31, 8));
+    emit(c, arm64.str_x(31, 1, 0));
+    emit(c, arm64.str_x(31, 1, 8));
+    emit(c, arm64.movz_x(0, 0, 0));
+    wnt_leave(c, 32);
+
+    arm64.assembler_label(c, "wnt_getpagesize");
+    wnt_tcb(c, p, first, 9);
+    emit(c, arm64.ldr_x(0, 9, wnt_page_size_offset));
+    emit(c, arm64.ret());
+
+    arm64.assembler_label(c, "wnt_spawn");
+    wr_num(c, 0, 78);
+    emit(c, arm64.ret());
+
+    arm64.assembler_label(c, "wnt_attr_init");
+    emit(c, arm64.str_x(31, 0, 8));
+    wnt_zero_return(c);
+
+    arm64.assembler_label(c, "wnt_attr_setstacksize");
+    emit(c, arm64.str_x(1, 0, 8));
+    wnt_zero_return(c);
+
+    arm64.assembler_label(c, "wnt_attr_destroy");
+    wnt_zero_return(c);
+
+    // ---- 线程局部存储（TlsAlloc 单槽保存当前线程 TCB 指针，绝不触碰 X18）
+    arm64.assembler_label(c, "wnt_self");
+    wnt_enter(c, 16);
+    wnt_tcb(c, p, first, 9);
+    emit(c, arm64.ldr_x(0, 9, wnt_tls_index_offset));
+    wx_call(c, p, "TlsGetValue");
+    wnt_leave(c, 16);
+
+    arm64.assembler_label(c, "wnt_key_create");
+    wnt_tcb(c, p, first, 9);
+    emit(c, arm64.ldr_x(10, 9, wnt_key_count_offset));
+    emit(c, arm64.cmp_imm_x(10, 4, iie));
+    arm64.assembler_b_cond(c, 2, "wnt_key_full");
+    emit(c, arm64.add_imm_x(10, 10, 1, iie));
+    emit(c, arm64.str_x(10, 9, wnt_key_count_offset));
+    emit(c, arm64.str_x(10, 0, 0));
+    wnt_zero_return(c);
+    arm64.assembler_label(c, "wnt_key_full");
+    wr_num(c, 0, 35);
+    emit(c, arm64.ret());
+
+    arm64.assembler_label(c, "wnt_key_delete");
+    wnt_zero_return(c);
+
+    // setspecific(key, val)
+    arm64.assembler_label(c, "wnt_setspecific");
+    emit(c, arm64.sub_imm_x(10, 0, 1, iie));
+    emit(c, arm64.cmp_imm_x(10, 4, iie));
+    arm64.assembler_b_cond(c, 2, "wnt_key_bad");
+    wnt_enter(c, 32);
+    emit(c, arm64.str_x(10, 31, 8));
+    emit(c, arm64.str_x(1, 31, 16));
+    wnt_tcb(c, p, first, 9);
+    emit(c, arm64.ldr_x(0, 9, wnt_tls_index_offset));
+    wx_call(c, p, "TlsGetValue");
+    emit(c, arm64.ldr_x(10, 31, 8));
+    emit(c, arm64.ldr_x(1, 31, 16));
+    emit(c, arm64.lsl_x(10, 10, 3));
+    emit(c, arm64.add_x(0, 0, 10));
+    emit(c, arm64.str_x(1, 0, 24));
+    emit(c, arm64.movz_x(0, 0, 0));
+    wnt_leave(c, 32);
+    arm64.assembler_label(c, "wnt_key_bad");
+    wr_num(c, 0, 22);
+    emit(c, arm64.ret());
+
+    // getspecific(key)
+    arm64.assembler_label(c, "wnt_getspecific");
+    emit(c, arm64.sub_imm_x(10, 0, 1, iie));
+    emit(c, arm64.cmp_imm_x(10, 4, iie));
+    arm64.assembler_b_cond(c, 2, "wnt_get_none");
+    wnt_enter(c, 32);
+    emit(c, arm64.str_x(10, 31, 8));
+    wnt_tcb(c, p, first, 9);
+    emit(c, arm64.ldr_x(0, 9, wnt_tls_index_offset));
+    wx_call(c, p, "TlsGetValue");
+    emit(c, arm64.ldr_x(10, 31, 8));
+    emit(c, arm64.lsl_x(10, 10, 3));
+    emit(c, arm64.add_x(0, 0, 10));
+    emit(c, arm64.ldr_x(0, 0, 24));
+    wnt_leave(c, 32);
+    arm64.assembler_label(c, "wnt_get_none");
+    wnt_zero_return(c);
+
+    // ---- 互斥锁：0 空闲，1 已加锁，2 有等待者（8 字节 WaitOnAddress）
+    arm64.assembler_label(c, "wnt_mutex_init");
+    emit(c, arm64.str_x(31, 0, 0));
+    wnt_zero_return(c);
+
+    arm64.assembler_label(c, "wnt_mutex_destroy");
+    wnt_zero_return(c);
+
+    arm64.assembler_label(c, "wnt_mutex_trylock");
+    arm64.assembler_label(c, "wnt_trylock_retry");
+    emit(c, arm64.ldxr_x(9, 0, hai));
+    arm64.assembler_cbnz_x(c, 9, "wnt_busy");
+    emit(c, arm64.movz_x(10, 1, 0));
+    emit(c, arm64.stxr_x(11, 10, 0, hai));
+    arm64.assembler_cbnz_x(c, 11, "wnt_trylock_retry");
+    wnt_zero_return(c);
+    arm64.assembler_label(c, "wnt_busy");
+    wr_num(c, 0, 16);
+    emit(c, arm64.ret());
+
+    // mutex_lock(m)：帧 0 x30, 8 m*, 16 desired (1 或 2), 24 expected=2。
+    arm64.assembler_label(c, "wnt_mutex_lock");
+    wnt_enter(c, 32);
+    emit(c, arm64.str_x(0, 31, 8));
+    emit(c, arm64.movz_x(9, 1, 0));
+    emit(c, arm64.str_x(9, 31, 16));
+    emit(c, arm64.movz_x(9, 2, 0));
+    emit(c, arm64.str_x(9, 31, 24));
+    arm64.assembler_label(c, "wnt_lock_top");
+    emit(c, arm64.ldr_x(15, 31, 8));
+    emit(c, arm64.ldr_x(14, 31, 16));
+    emit(c, arm64.ldxr_x(9, 15, hai));
+    arm64.assembler_cbnz_x(c, 9, "wnt_lock_busy");
+    emit(c, arm64.stxr_x(11, 14, 15, hai));
+    arm64.assembler_cbnz_x(c, 11, "wnt_lock_top");
+    emit(c, arm64.movz_x(0, 0, 0));
+    wnt_leave(c, 32);
+    arm64.assembler_label(c, "wnt_lock_busy");
+    emit(c, arm64.cmp_imm_x(9, 2, iie));
+    arm64.assembler_b_cond(c, 0, "wnt_lock_wait");
+    emit(c, arm64.movz_x(10, 2, 0));
+    emit(c, arm64.stxr_x(11, 10, 15, hai));
+    arm64.assembler_cbnz_x(c, 11, "wnt_lock_top");
+    arm64.assembler_label(c, "wnt_lock_wait");
+    emit(c, arm64.movz_x(9, 2, 0));
+    emit(c, arm64.str_x(9, 31, 16));
+    emit(c, arm64.ldr_x(0, 31, 8));
+    emit(c, arm64.add_imm_x(1, 31, 24, iie));
+    emit(c, arm64.movz_x(2, 8, 0));
+    wr_num(c, 3, wnt_infinite);
+    wx_call(c, p, "WaitOnAddress");
+    arm64.assembler_b(c, "wnt_lock_top");
+
+    // mutex_unlock(m)
+    arm64.assembler_label(c, "wnt_mutex_unlock");
+    wnt_enter(c, 16);
+    emit(c, arm64.str_x(0, 31, 8));
+    arm64.assembler_label(c, "wnt_unlock_retry");
+    emit(c, arm64.ldr_x(15, 31, 8));
+    emit(c, arm64.ldxr_x(9, 15, hai));
+    emit(c, arm64.movz_x(10, 0, 0));
+    emit(c, arm64.stxr_x(11, 10, 15, hai));
+    arm64.assembler_cbnz_x(c, 11, "wnt_unlock_retry");
+    emit(c, arm64.cmp_imm_x(9, 2, iie));
+    arm64.assembler_b_cond(c, 1, "wnt_unlock_done");
+    emit(c, arm64.ldr_x(0, 31, 8));
+    wx_call(c, p, "WakeByAddressSingle");
+    arm64.assembler_label(c, "wnt_unlock_done");
+    emit(c, arm64.movz_x(0, 0, 0));
+    wnt_leave(c, 16);
+
+    // ---- 条件变量：word 0 为序列号
+    arm64.assembler_label(c, "wnt_cond_init");
+    emit(c, arm64.str_x(31, 0, 0));
+    wnt_zero_return(c);
+
+    arm64.assembler_label(c, "wnt_cond_destroy");
+    wnt_zero_return(c);
+
+    arm64.assembler_label(c, "wnt_cond_signal");
+    wnt_enter(c, 16);
+    emit(c, arm64.str_x(0, 31, 8));
+    arm64.assembler_label(c, "wnt_sig_bump");
+    emit(c, arm64.ldr_x(15, 31, 8));
+    emit(c, arm64.ldxr_x(9, 15, hai));
+    emit(c, arm64.add_imm_x(9, 9, 1, iie));
+    emit(c, arm64.stxr_x(11, 9, 15, hai));
+    arm64.assembler_cbnz_x(c, 11, "wnt_sig_bump");
+    emit(c, arm64.ldr_x(0, 31, 8));
+    wx_call(c, p, "WakeByAddressSingle");
+    wx_call(c, p, "SwitchToThread");
+    emit(c, arm64.movz_x(0, 0, 0));
+    wnt_leave(c, 16);
+
+    arm64.assembler_label(c, "wnt_cond_broadcast");
+    wnt_enter(c, 16);
+    emit(c, arm64.str_x(0, 31, 8));
+    arm64.assembler_label(c, "wnt_bcast_bump");
+    emit(c, arm64.ldr_x(15, 31, 8));
+    emit(c, arm64.ldxr_x(9, 15, hai));
+    emit(c, arm64.add_imm_x(9, 9, 1, iie));
+    emit(c, arm64.stxr_x(11, 9, 15, hai));
+    arm64.assembler_cbnz_x(c, 11, "wnt_bcast_bump");
+    emit(c, arm64.ldr_x(0, 31, 8));
+    wx_call(c, p, "WakeByAddressAll");
+    wx_call(c, p, "SwitchToThread");
+    emit(c, arm64.movz_x(0, 0, 0));
+    wnt_leave(c, 16);
+
+    // cond_timedwait(cond, mutex, rel_timespec*) -> 0（已唤醒/序列变化）或 60（ETIMEDOUT）。
+    // 帧：0 x30, 8 cond*, 16 mutex*, 24 seq, 32 timeout_ms, 40 timed_out_flag。
+    arm64.assembler_label(c, "wnt_cond_timedwait");
+    wnt_enter(c, 48);
+    emit(c, arm64.str_x(0, 31, 8));
+    emit(c, arm64.str_x(1, 31, 16));
+    emit(c, arm64.ldar_x(9, 0));
+    emit(c, arm64.str_x(9, 31, 24));
+    // 计算毫秒超时（向上取整，防止 0 毫秒忙等）。
+    wr_num(c, 9, wnt_infinite);
+    arm64.assembler_cbz_x(c, 2, "wnt_tw_save_ms");
+    emit(c, arm64.ldr_x(10, 2, 0));            // tv_sec
+    emit(c, arm64.ldr_x(11, 2, 8));            // tv_nsec
+    wr_num(c, 12, 1000);
+    emit(c, arm64.mul_x(9, 10, 12));
+    wr_num(c, 12, 999999);
+    emit(c, arm64.add_x(11, 11, 12));
+    wr_num(c, 12, 1000000);
+    emit(c, arm64.udiv_x(11, 11, 12));
+    emit(c, arm64.add_x(9, 9, 11));
+    arm64.assembler_label(c, "wnt_tw_save_ms");
+    emit(c, arm64.str_x(9, 31, 32));
+    move_x(c, 0, 1);
+    arm64.assembler_bl(c, "wnt_mutex_unlock");
+    emit(c, arm64.ldr_x(0, 31, 8));
+    emit(c, arm64.add_imm_x(1, 31, 24, iie));
+    emit(c, arm64.movz_x(2, 8, 0));
+    emit(c, arm64.ldr_x(3, 31, 32));
+    wx_call(c, p, "WaitOnAddress");
+    emit(c, arm64.str_x(31, 31, 40));
+    arm64.assembler_cbnz_x(c, 0, "wnt_tw_relock");
+    wx_call(c, p, "GetLastError");
+    wr_num(c, 9, wnt_error_timeout);
+    emit(c, arm64.cmp_x(0, 9));
+    arm64.assembler_b_cond(c, 1, "wnt_tw_relock");
+    emit(c, arm64.movz_x(9, 1, 0));
+    emit(c, arm64.str_x(9, 31, 40));
+    arm64.assembler_label(c, "wnt_tw_relock");
+    emit(c, arm64.ldr_x(0, 31, 16));
+    arm64.assembler_bl(c, "wnt_mutex_lock");
+    emit(c, arm64.ldr_x(9, 31, 40));
+    emit(c, arm64.movz_x(0, 0, 0));
+    arm64.assembler_cbz_x(c, 9, "wnt_tw_ret");
+    wr_num(c, 0, 60);
+    arm64.assembler_label(c, "wnt_tw_ret");
+    wnt_leave(c, 48);
+
+    // ---- 线程创建与回收
+    // wnt_create(handle*, attr*, start, arg)。
+    // 帧：0 x30, 8 handle*, 16 stack_size, 24 start, 32 arg, 40 tcb。
+    arm64.assembler_label(c, "wnt_create");
+    wnt_enter(c, 48);
+    emit(c, arm64.str_x(0, 31, 8));
+    emit(c, arm64.str_x(2, 31, 24));
+    emit(c, arm64.str_x(3, 31, 32));
+    emit(c, arm64.movz_x(9, 0, 0));
+    arm64.assembler_cbz_x(c, 1, "wnt_create_sz");
+    emit(c, arm64.ldr_x(9, 1, 8));
+    arm64.assembler_label(c, "wnt_create_sz");
+    emit(c, arm64.str_x(9, 31, 16));
+    emit(c, arm64.movz_x(0, 0, 0));
+    wr_num(c, 1, 4096);
+    wr_num(c, 2, wnt_mem_commit_reserve);
+    wr_num(c, 3, wnt_page_readwrite);
+    wx_call(c, p, "VirtualAlloc");
+    arm64.assembler_cbz_x(c, 0, "wnt_create_nomem");
+    emit(c, arm64.str_x(0, 31, 40));
+    emit(c, arm64.ldr_x(9, 31, 24));
+    emit(c, arm64.str_x(9, 0, 8));
+    emit(c, arm64.ldr_x(9, 31, 32));
+    emit(c, arm64.str_x(9, 0, 16));
+    // CreateThread(NULL, stack_size, wnt_child, tcb, 0, NULL)
+    emit(c, arm64.movz_x(0, 0, 0));
+    emit(c, arm64.ldr_x(1, 31, 16));
+    kaku child_adr = len(c.words);
+    emit(c, arm64.movz_x(2, 0, 0));
+    emit(c, arm64.ldr_x(3, 31, 40));
+    emit(c, arm64.movz_x(4, 0, 0));
+    emit(c, arm64.movz_x(5, 0, 0));
+    wx_call(c, p, "CreateThread");
+    arm64.assembler_cbz_x(c, 0, "wnt_create_failed");
+    emit(c, arm64.ldr_x(9, 31, 40));
+    emit(c, arm64.str_x(0, 9, 0));
+    emit(c, arm64.ldr_x(10, 31, 8));
+    emit(c, arm64.str_x(9, 10, 0));
+    emit(c, arm64.movz_x(0, 0, 0));
+    wnt_leave(c, 48);
+
+    arm64.assembler_label(c, "wnt_create_failed");
+    emit(c, arm64.ldr_x(0, 31, 40));
+    emit(c, arm64.movz_x(1, 0, 0));
+    wr_num(c, 2, wnt_mem_release);
+    wx_call(c, p, "VirtualFree");
+    wr_num(c, 0, 35);
+    wnt_leave(c, 48);
+
+    arm64.assembler_label(c, "wnt_create_nomem");
+    wr_num(c, 0, 12);
+    wnt_leave(c, 48);
+
+    // 线程入口 wnt_child(lpParameter = tcb)：设置 TLS 后调用 start(arg)，再 ExitThread(0)。
+    arm64.assembler_label(c, "wnt_child");
+    kaku child_word = len(c.words);
+    emit(c, arm64.stp_pre_x(29, 30, 31, -32));
+    emit(c, arm64.movz_x(29, 0, 0));
+    emit(c, arm64.str_x(0, 31, 16));
+    wnt_tcb(c, p, first, 9);
+    emit(c, arm64.ldr_x(0, 9, wnt_tls_index_offset));
+    emit(c, arm64.ldr_x(1, 31, 16));
+    wx_call(c, p, "TlsSetValue");
+    emit(c, arm64.ldr_x(9, 31, 16));
+    emit(c, arm64.ldr_x(10, 9, 8));
+    emit(c, arm64.ldr_x(0, 9, 16));
+    emit(c, arm64.blr_x(10));
+    emit(c, arm64.movz_x(0, 0, 0));
+    wx_call(c, p, "ExitThread");
+    arm64.assembler_label(c, "wnt_child_hang");
+    arm64.assembler_b(c, "wnt_child_hang");
+
+    kaku child_ins = arm64.adr(2, (child_word - child_adr) * 4);
+    moshi (child_ins.error != mu) { kaesu "WNT_RANGE"; }
+    c.words[child_adr] = child_ins.word;
+
+    // wnt_join(tcb, retval*)
+    arm64.assembler_label(c, "wnt_join");
+    wnt_enter(c, 32);
+    emit(c, arm64.str_x(0, 31, 8));
+    emit(c, arm64.str_x(1, 31, 16));
+    emit(c, arm64.ldr_x(0, 0, 0));
+    wr_num(c, 1, wnt_infinite);
+    wx_call(c, p, "WaitForSingleObject");
+    emit(c, arm64.ldr_x(9, 31, 8));
+    emit(c, arm64.ldr_x(0, 9, 0));
+    wx_call(c, p, "CloseHandle");
+    emit(c, arm64.ldr_x(0, 31, 8));
+    emit(c, arm64.movz_x(1, 0, 0));
+    wr_num(c, 2, wnt_mem_release);
+    wx_call(c, p, "VirtualFree");
+    emit(c, arm64.ldr_x(1, 31, 16));
+    arm64.assembler_cbz_x(c, 1, "wnt_join_ret");
+    emit(c, arm64.str_x(31, 1, 0));
+    arm64.assembler_label(c, "wnt_join_ret");
+    emit(c, arm64.movz_x(0, 0, 0));
+    wnt_leave(c, 32);
+
+    // ---- 启动初始化：分配 TLS、读取 QPC 频率和页大小，然后填充 25 项导入表
+    // 帧：0 x30, 16..79 SYSTEM_INFO（64 字节缓冲）。
+    arm64.assembler_label(c, "wnt_init");
+    wnt_enter(c, 80);
+    wx_call(c, p, "TlsAlloc");
+    wnt_tcb(c, p, first, 9);
+    emit(c, arm64.str_x(0, 9, wnt_tls_index_offset));
+    move_x(c, 1, 9);
+    wx_call(c, p, "TlsSetValue");
+    wnt_tcb(c, p, first, 9);
+    emit(c, arm64.add_imm_x(0, 9, wnt_qpc_freq_offset, iie));
+    wx_call(c, p, "QueryPerformanceFrequency");
+    emit(c, arm64.add_imm_x(0, 31, 16, iie));
+    wx_call(c, p, "GetSystemInfo");
+    emit(c, arm64.ldr_w(10, 31, 20));          // SYSTEM_INFO.dwPageSize 位于偏移 4
+    wnt_tcb(c, p, first, 9);
+    emit(c, arm64.str_x(10, 9, wnt_page_size_offset));
+    wr_imports(c, p, first);
+    kaku names = wnt_symbols();
+    kaku relocations: []int64 = [];
+    kaku i = 0;
+    aida (i < len(names)) {
+        array.push(relocations, len(c.words));
+        emit(c, arm64.movz_x(9, 0, 0));
+        emit(c, arm64.str_x(9, 7, i * 8));
+        i = i + 1;
+    }
+    wnt_leave(c, 80);
+    i = 0;
+    aida (i < len(names)) {
+        kaku target = arm64.assembler_label_word(c, names[i]);
+        moshi (target < 0) { kaesu "WNT_LABEL"; }
+        kaku ins = arm64.adr(9, (target - relocations[i]) * 4);
+        moshi (ins.error != mu) { kaesu "WNT_RANGE"; }
+        c.words[relocations[i]] = ins.word;
+        i = i + 1;
+    }
+    kaesu "";
+}

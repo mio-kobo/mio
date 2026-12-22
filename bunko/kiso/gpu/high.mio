@@ -1,0 +1,62 @@
+// Layer 1 可选薄封装（纯 Mio 辅助工具，不侵入 gpu.mio 的零开销 ABI）
+
+yobu "kiso/string";
+
+koukai waza is_ok(code: int32) -> bool {
+    kaesu code == int32(GPU_OK);
+}
+
+koukai waza error_name(code: int32) -> string {
+    moshi (code == int32(GPU_OK)) { kaesu "GPU_OK"; }
+    moshi (code == int32(GPU_ERR_NODEV)) { kaesu "GPU_ERR_NODEV"; }
+    moshi (code == int32(GPU_ERR_COMPILE)) { kaesu "GPU_ERR_COMPILE"; }
+    moshi (code == int32(GPU_ERR_OOM)) { kaesu "GPU_ERR_OOM"; }
+    moshi (code == int32(GPU_ERR_ARG)) { kaesu "GPU_ERR_ARG"; }
+    moshi (code == int32(GPU_ERR_RUNTIME)) { kaesu "GPU_ERR_RUNTIME"; }
+    moshi (code == int32(GPU_ERR_UNSUPPORTED)) { kaesu "GPU_ERR_UNSUPPORTED"; }
+    kaesu "GPU_ERR_UNKNOWN";
+}
+
+koukai waza backend_name(backend: int32) -> string {
+    moshi (backend == int32(GPU_BACKEND_METAL)) { kaesu "metal"; }
+    moshi (backend == int32(GPU_BACKEND_CUDA)) { kaesu "cuda"; }
+    kaesu "none";
+}
+
+koukai waza grid_dim(total: int64, block_size: int64) -> uint32 {
+    moshi (total <= 0 || block_size <= 0) { kaesu uint32(0); }
+    kaesu uint32((total + block_size - 1) / block_size);
+}
+
+waza low_byte(v: int64) -> uint8 {
+    kaesu uint8(v - (v / 256) * 256);
+}
+
+// 小端 uint32 打包为 4 字节 []uint8，用于 mio_gpu_arg_bytes。
+koukai waza pack_u32_le(v: int64) -> []uint8 {
+    kaesu [low_byte(v), low_byte(v / 256), low_byte(v / 65536), low_byte(v / 16777216)];
+}
+
+// 打包 GEMM 参数 struct { uint32 M; uint32 N; uint32 K; }（12 字节）。
+koukai waza pack_gemm_params(m: int64, n: int64, k: int64) -> []uint8 {
+    kaesu [
+        low_byte(m), low_byte(m / 256), low_byte(m / 65536), low_byte(m / 16777216),
+        low_byte(n), low_byte(n / 256), low_byte(n / 65536), low_byte(n / 16777216),
+        low_byte(k), low_byte(k / 256), low_byte(k / 65536), low_byte(k / 16777216)
+    ];
+}
+
+// 仅在传入有效设备指针（已链接原生后端）时调用；空指针直接安全返回。
+koukai waza load_module_source(dev: cptr, source: string) -> cptr {
+    moshi (dev == cptr(0)) { kaesu cptr(0); }
+    kaku bytes = string.to_bytes(source);
+    moshi (len(bytes) == 0) { kaesu cptr(0); }
+    kaesu mio_gpu_module_load(dev, bytes, len(bytes), iie);
+}
+
+koukai waza get_kernel(mod: cptr, entry: string) -> cptr {
+    moshi (mod == cptr(0)) { kaesu cptr(0); }
+    kaku bytes = string.to_bytes(entry);
+    moshi (len(bytes) == 0) { kaesu cptr(0); }
+    kaesu mio_gpu_kernel_get(mod, bytes, len(bytes));
+}

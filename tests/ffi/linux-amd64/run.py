@@ -283,7 +283,8 @@ def negatives(report, mio, build, reference):
     build("system", report.output / "missing-object", ["--link", report.output / "missing.o"], "error", b"does not exist", base=CASES)
     wrong = report.output / "wrong.txt"
     wrong.write_text("not a linkable file")
-    build("system", report.output / "wrong-extension", ["--link", wrong], "error", b"requires an existing .o, .a or .so", base=CASES)
+    build("system", report.output / "wrong-extension", ["--link", wrong], status=2,
+          diagnostic=b"E_CABI --link requires an existing file of one of these types: .o, .a, .so")
     garbage = report.output / "garbage.o"
     garbage.write_text("this is not an ELF object")
     build("system", report.output / "garbage-object", ["--link", garbage], "error", b"E_CABI_LINK", base=CASES)

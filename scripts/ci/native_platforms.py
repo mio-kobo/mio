@@ -24,6 +24,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -37,7 +38,7 @@ import examples_native
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/windows-amd64"))
-from verify_pe import verify_winsock
+from verify_pe import verify_thread_imports, verify_winsock
 
 sys.path.insert(0, str(ROOT / "scripts/distribution"))
 from seed_evidence import NATIVE_V21, seed_identity
@@ -69,9 +70,15 @@ TCP_PACKAGE = "bunko/kiso/net/tcp"
 # Packages whose native primitives exist only on some targets (the other targets reject the program at build time or
 # report the operation unsupported). On every other target the package is reported NOT_RUN -- never PASS -- and is not a
 # required check; it becomes required there only when that target's backend lands (see docs/async-networking.md).
-TARGET_ONLY_PACKAGES = {"bunko/kiso/thread": ("linux-amd64", "darwin-arm64"), "bunko/kiso/net/tcp_async": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-amd64", "windows-arm64"), "bunko/kiso/reactor": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/reactor/threaded": ("linux-amd64", "darwin-arm64"), "bunko/kiso/ffi/linux": ("linux-amd64",)}
+TARGET_ONLY_PACKAGES = {"bunko/kiso/thread": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-amd64", "windows-arm64"), "bunko/kiso/net/tcp_async": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64", "windows-amd64", "windows-arm64"), "bunko/kiso/reactor": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/reactor/threaded": ("linux-amd64", "darwin-arm64", "linux-arm64", "darwin-amd64"), "bunko/kiso/ffi/linux": ("linux-amd64",)}
 ECHO_SERVER = "examples/tcp_echo_server.mio"
 ECHO_CLIENT = "examples/tcp_echo_client.mio"
+
+# The parser pool test imports thread primitives even when the CLI parses inline.
+TARGET_ONLY_PACKAGES["selfhost/shio/parallel"] = ("linux-amd64", "darwin-arm64")
+
+# 即使只运行纯 Mio 测试，GPU 包也要通过 C ABI 声明检查。
+TARGET_ONLY_PACKAGES["bunko/kiso/gpu"] = ("darwin-arm64", "linux-amd64", "linux-arm64")
 
 
 def sha256(path):
@@ -329,6 +336,8 @@ def cli_checks(report, cli, target, work):
         return report.check("cli-i18n-" + name, "PASS" if not problems else "FAIL", "native",
                             "" if not problems else brief(", ".join(problems)), detail=brief(text))
     check("japanese", ["--lang", "ja-JP", "help"], contains=("使用方法", "コマンド"), absent=(ansi,), env={"NO_COLOR": None, "CI": None})
+    check("chinese-build", ["--lang", "zh-CN", "--color=never", "help", "build"],
+          contains=("从 Mio 源码构建原生可执行文件", "mio build <source>"), absent=(ansi,))
     check("region-fallback", ["--lang", "fr-CA", "help", "build"], contains=("Construire", "mio build <source>"), absent=(ansi,))
     check("explicit-color", ["--color=always", "--theme=dark", "help"], contains=(ansi,), env={"NO_COLOR": "1", "TERM": "xterm-256color"})
     check("no-color", ["--color=never", "help"], absent=(ansi,), env={"NO_COLOR": None, "CI": None})
@@ -613,9 +622,12 @@ def windows_ffi_checks(report, cli):
     report.check("windows-dynamic-ffi", status, "native", detail)
 
 
-def windows_tcp_pe(report, image, label):
+def windows_tcp_pe(report, image, label, threads=False):
     try:
-        symbols = verify_winsock(image.read_bytes())
+        data = image.read_bytes()
+        symbols = verify_winsock(data)
+        if threads:
+            symbols.extend(verify_thread_imports(data))
     except (OSError, ValueError, struct.error, StopIteration) as error:
         return report.check(label, "FAIL", "pe-static", str(error))
     return report.check(label, "PASS", "pe-static", imports=symbols, sha256=sha256(image))
@@ -644,6 +656,21 @@ def windows_tcp_wildcard(report, cli, work):
         return report.check(label, "FAIL", "native", "build " + reason)
     code, out, err, _ = run(report, label, [image], cwd=work, timeout=15)
     ok = code == 0 and out == "tcp wildcard: ok\n" and not err
+    return report.check(label, "PASS" if ok else "FAIL", "native",
+                        "" if ok else "exit %s: %s" % (code, brief(out + err)))
+
+
+def windows_thread_tcp(report, cli, work):
+    """验证线程镜像的 Winsock IAT 和阻塞时的 GC 协议。"""
+    image = work / "thread-tcp.exe"
+    label = "windows-amd64-thread-tcp"
+    ok, reason, _ = cli_build(report, label + "-build", cli, "tests/windows-amd64/thread_tcp.mio",
+                              report.target, image, extra=("--gc-stress",))
+    if not ok:
+        return report.check(label, "FAIL", "native", "build " + reason)
+    windows_tcp_pe(report, image, label + "-pe", threads=True)
+    code, out, err, _ = run(report, label, [image], cwd=work, timeout=30)
+    ok = code == 0 and out == "threaded tcp: ok\n" and not err
     return report.check(label, "PASS" if ok else "FAIL", "native",
                         "" if ok else "exit %s: %s" % (code, brief(out + err)))
 
@@ -950,7 +977,7 @@ def reactor_checks(report, cli, target, work):
 
 
 def thread_checks(report, cli, target, work):
-    """Check supported thread execution or the target's explicit compile-time rejection."""
+    """运行目标平台的原生线程套件。"""
     if target == "linux-amd64":
         code, out, err, seconds = run(report, "linux-thread-gc", [sys.executable, ROOT / "tests/threads/run.py", "--mio", str(cli)], timeout=3600)
         executed = "execution: NOT_RUN" not in out + err
@@ -962,22 +989,14 @@ def thread_checks(report, cli, target, work):
         report.check("linux-channel-wake-benchmark", "PASS" if code == 0 else "NOT_RUN" if code == 2 else "FAIL", "native",
                      brief(out + err), required=False, seconds=round(seconds, 1))
         return
-    # darwin-arm64 now implements every thread native (start, join, join_status, the word natives); its coverage is darwin-thread-core and
-    # darwin-thread-programs. Every other target must still reject any thread program.
-    if target == "darwin-arm64":
-        return report.check("thread-natives-fail-closed", "NOT_APPLICABLE", "native", "", required=False, note="darwin-arm64 implements the thread natives; see darwin-thread-programs")
-    label = "thread-natives-fail-closed"
-    image = Path(work) / ("thread-program" + EXE.get(target, ""))
-    Path(work).mkdir(parents=True, exist_ok=True)
-    code, out, err, _ = run(report, "thread-natives-build", [
-        cli, "build", ROOT / "tests/threads/basic.mio", "--target=" + target,
-        "-o", image, "--lang", "en-US", "--verbose",
-    ], timeout=CLI_BUILD_TIMEOUT)
-    if code == 1 and not image.exists() and "E_LOWER UNSUPPORTED_THREADS_TARGET" in err:
-        return report.check(label, "PASS", "native", "", note="rejected at compile time: " + brief(err, 120))
-    problem = ("thread compiler produced an unexpected image" if image.exists() else
-               "missing unsupported-thread diagnostic (exit %s): %s" % (code, brief(err or out)))
-    return report.check(label, "FAIL", "native", problem)
+    if target == "linux-arm64":
+        darwin_thread_core(report, cli, work / "core", target=target)
+        darwin_thread_programs(report, cli, work / "programs", target=target)
+        darwin_thread_faults(report, cli, work / "faults", target=target)
+        return
+    if target in ("darwin-amd64", "windows-amd64", "windows-arm64"):
+        darwin_thread_core(report, cli, work / "core", target=target)
+        darwin_thread_programs(report, cli, work / "programs", target=target)
 
 
 def darwin_worker_baseline(report, cli, work):
@@ -1017,34 +1036,37 @@ def darwin_worker_baseline(report, cli, work):
                  passed=passed, note="experimental internal worker bridge only (16 slots): evidence for the audit, not parity")
 
 
-def darwin_thread_core(report, cli, work):
-    """Public thread natives on darwin-arm64, first slice: `start` and `join` through the cooperative worker bridge (tests/threads/core_runtime.mio).
-
-    Built by the native CLI like any program (`mio build`, host target darwin-arm64), run on this host normally and with --gc-stress, repeated. Required
-    since darwin-arm64 cells I/J/K of the parity matrix are validated by it together with darwin-thread-programs and darwin-thread-faults.
-    """
+def darwin_thread_core(report, cli, work, target="darwin-arm64"):
+    """Run the public start/join witness."""
+    prefix = "darwin" if target == "darwin-arm64" else target
     expected = b"hai\n7\n500500\n2001000\n4501500\n1400\n"
     Path(work).mkdir(parents=True, exist_ok=True)
     failures, passed = [], []
     for label, extra in (("normal", ()), ("gc-stress", ("--gc-stress",))):
-        image = Path(work) / ("core-" + label)
-        ok, reason, _ = cli_build(report, "darwin-thread-core-build-" + label, cli, "tests/threads/core_runtime.mio", "darwin-arm64", image, extra=extra)
+        image = Path(work) / ("core-" + label + EXE.get(target, ""))
+        ok, reason, _ = cli_build(report, f"{prefix}-thread-core-build-{label}", cli, "tests/threads/core_runtime.mio", target, image, extra=extra)
         if not ok:
             failures.append("%s: build failed: %s" % (label, reason))
             continue
+        if target == "darwin-amd64" and label == "normal":
+            code, out, err, _ = run(report, f"{prefix}-thread-linkage", ["otool", "-L", image], timeout=30)
+            deps = [line.split()[0] for line in out.splitlines()[1:] if line.strip()]
+            linked = code == 0 and deps == ["/usr/lib/libSystem.B.dylib"]
+            report.check(f"{prefix}-thread-linkage", "PASS" if linked else "FAIL", "native", "" if linked else brief(err or out))
         for repeat in range(10):
-            code, out, err, _ = run(report, "darwin-thread-core-run-%s-%d" % (label, repeat), [image], timeout=60)
+            code, out, err, _ = run(report, f"{prefix}-thread-core-run-{label}-{repeat}", [image], timeout=60)
             if code != 0 or out.encode() != expected:
                 failures.append("%s run %d: exit %s stdout %r stderr %s" % (label, repeat, code, out[:160], brief(err, 160)))
                 break
         else:
             passed.append(label)
-    report.check("darwin-thread-core", "FAIL" if failures else "PASS", "native", "; ".join(failures)[:700], passed=passed,
-                 note="start and join of the thread build on darwin-arm64, normal and gc-stress (the larger suites are darwin-thread-programs and darwin-thread-faults)")
+    report.check(f"{prefix}-thread-core", "FAIL" if failures else "PASS", "native", "; ".join(failures)[:700], passed=passed,
+                 note="repeated start and join, normal and gc-stress")
 
 
-def darwin_thread_programs(report, cli, work):
-    """The Linux thread/channel programs of tests/threads, built by the native CLI for darwin-arm64 and run on this host (expected output shared with run.py)."""
+def darwin_thread_programs(report, cli, work, target="darwin-arm64"):
+    """Build and run thread and channel programs with shared output expectations."""
+    prefix = "darwin" if target == "darwin-arm64" else target
     import importlib.util
     spec = importlib.util.spec_from_file_location("threads_run", ROOT / "tests/threads/run.py")
     module = importlib.util.module_from_spec(spec)
@@ -1053,11 +1075,21 @@ def darwin_thread_programs(report, cli, work):
              "gc_stress", "gc_lifecycle", "channel_races", "channel_lifecycle", "invalid_handles", "concurrent_join", "creation_limit", "lifecycle_cycles",
              "shutdown_active", "epoch_retention", "heap_invariants", "alloc_lock", "alloc_lock_stress", "alloc_lock_wait"]
     stress = ["basic", "nested", "channel_basic", "channel_close", "channel_forward", "concurrent_join", "epoch_retention", "heap_invariants", "alloc_lock_stress"]
-    darwin_cases = {"channel_exhaustion": b"channel exhaustion: ok\n",
-                    "array_bulk_safepoint": b"1230159\n200010000\n"}
-    names.extend(("channel_exhaustion", "channel_concurrent_alloc", "array_bulk_safepoint"))
+    aarch64_cases = {
+        "channel_exhaustion": b"channel exhaustion: ok\n",
+        "array_bulk_safepoint": b"1230159\n200010000\n",
+    }
+    if target not in ("darwin-amd64", "windows-amd64"):
+        # The exhaustion fixture assumes the AArch64 runtime's fixed control-block pool.
+        names.append("channel_exhaustion")
+    names.extend(("channel_concurrent_alloc", "array_bulk_safepoint"))
     stress.extend(("channel_concurrent_alloc", "array_bulk_safepoint"))
-    expected = {**module.PROGRAMS, **darwin_cases}
+    if target in ("darwin-amd64", "windows-amd64"):
+        names.extend(("stack_reuse", "control_word_limits"))
+        stress.extend(("many", "channel_mpmc", "lifecycle_cycles", "stack_reuse"))
+    if target == "windows-amd64":
+        stress.append("alloc_lock")
+    expected = {**module.PROGRAMS, **aarch64_cases}
     Path(work).mkdir(parents=True, exist_ok=True)
     failures, passed = [], []
     jobs = []
@@ -1065,15 +1097,15 @@ def darwin_thread_programs(report, cli, work):
         for label, extra in (("normal", ()), ("gc-stress", ("--gc-stress",))):
             if label == "gc-stress" and name not in stress:
                 continue
-            jobs.append((name, label, extra, Path(work) / ("%s-%s" % (name, label))))
+            jobs.append((name, label, extra, Path(work) / ("%s-%s%s" % (name, label, EXE.get(target, "")))))
 
     def build_one(job):
         name, label, extra, image = job
-        ok, reason, _ = cli_build(report, "darwin-thread-programs-build-%s-%s" % (name, label), cli,
-                                  str(ROOT / "tests/threads" / (name + ".mio")), "darwin-arm64", image, extra=extra)
+        ok, reason, _ = cli_build(report, f"{prefix}-thread-programs-build-{name}-{label}", cli,
+                                  str(ROOT / "tests/threads" / (name + ".mio")), target, image, extra=extra)
         return name, label, image, ok, reason
 
-    # 38 次 mio build 互不依赖，编译阶段可并行；运行阶段串行以免 creation_limit 等时序用例误报。
+    # 各次 mio build 互不依赖，编译阶段可并行；运行阶段串行以免 creation_limit 等时序用例误报。
     for name, label, image, ok, reason in parallel_map(build_one, jobs):
         if not ok:
             failures.append("%s/%s: build failed: %s" % (name, label, brief(reason, 160)))
@@ -1083,7 +1115,16 @@ def darwin_thread_programs(report, cli, work):
             repeats = 5   # every run is recorded: a timing-dependent failure shows as a rate instead of the first failure
         bad = []
         for repeat in range(repeats):
-            code, out, err, seconds = run_sampled(report, "darwin-thread-programs-run-%s-%s-%d" % (name, label, repeat), [image], timeout=180, sample_after=20)
+            run_label = f"{prefix}-thread-programs-run-{name}-{label}-{repeat}"
+            run_timeout = 180
+            if target == "windows-amd64":
+                run_timeout = 60
+            if target == "windows-arm64" and label == "gc-stress":
+                run_timeout = 300
+            if target == "darwin-arm64":
+                code, out, err, seconds = run_sampled(report, run_label, [image], timeout=run_timeout, sample_after=20)
+            else:
+                code, out, err, seconds = run(report, run_label, [image], timeout=run_timeout)
             if code != 0 or out.encode() != expected[name]:
                 bad.append("run %d: exit %s after %.1fs stdout %r stderr %s" % (repeat, code, seconds or 0, out[:80], brief(err, 80)))
                 if name != "creation_limit":
@@ -1092,7 +1133,7 @@ def darwin_thread_programs(report, cli, work):
             failures.append("%s/%s: %d of %d runs failed (%s)" % (name, label, len(bad), repeats, "; ".join(bad)[:400]))
         else:
             passed.append("%s/%s" % (name, label))
-    report.check("darwin-thread-programs", "FAIL" if failures else "PASS", "native", "; ".join(failures)[:900], passed=passed)
+    report.check(f"{prefix}-thread-programs", "FAIL" if failures else "PASS", "native", "; ".join(failures)[:900], passed=passed)
 
 
 def darwin_thread_epochs(report, cli, work):
@@ -1542,6 +1583,34 @@ def linux_dynamic_libraries(report, cli, work):
     report.check("linux-dynamic-libraries", "FAIL" if problems else "PASS", "native", ("; ".join(problems) + " | " if problems else "") + "%d PASS, %d FAIL" % (len(passed), len(failed)))
 
 
+def gpu_c_abi(report, cli, work):
+    work.mkdir(parents=True, exist_ok=True)
+    native = ROOT / "bunko/kiso/gpu/native"
+    obj = work / "gpu.o"
+    image = work / "gpu-guards"
+    if report.target == "darwin-arm64":
+        compile_args = ["xcrun", "--sdk", "macosx", "clang", "-arch", "arm64", "-fobjc-arc",
+                        "-O2", "-Wall", "-Wextra", "-I", native / "include", "-c", native / "metal/mio_gpu_metal.m", "-o", obj]
+        linker_args = ["-framework", "Metal", "-framework", "Foundation"]
+    else:
+        compile_args = ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC",
+                        "-I", native / "include", "-c", native / "cuda/mio_gpu_cuda.c", "-o", obj]
+        linker_args = ["-ldl"]
+
+    code, out, err, _ = run(report, "gpu-c-abi-object", compile_args)
+    if code != 0:
+        report.check("gpu-c-abi-guards", "FAIL", "native", brief(err or out))
+        return
+    ok, reason, _ = cli_build(report, "gpu-c-abi-build", cli, ROOT / "tests/ffi/gpu/guards.mio",
+                              report.target, image, extra=("--link", obj, *linker_args))
+    if not ok:
+        report.check("gpu-c-abi-guards", "FAIL", "native", reason)
+        return
+    code, out, err, _ = run(report, "gpu-c-abi-run", [image])
+    ok = code == 0 and out == "gpu C ABI guards: ok\n"
+    report.check("gpu-c-abi-guards", "PASS" if ok else "FAIL", "native", "" if ok else brief(err or out))
+
+
 def linux_c_abi(report, cli, work):
     """Linux x86-64 (System V AMD64) C ABI acceptance (docs/linux-amd64-c-ffi.md), non-required until it has a CI history. tests/ffi/linux-amd64/run.py
     compiles real C fixtures with the host GCC (and Clang when installed) into objects, a static archive and a shared library, links them into Mio
@@ -1693,13 +1762,9 @@ def darwin_thread_alloc_wait(report, cli, work):
                  ("; ".join(problems) if problems else "%d case runs passed (%s)" % (len(passed), ", ".join(cases)))[:900] + " | " + brief(out + err, 300), required=False)
 
 
-def darwin_thread_faults(report, cli, work):
-    """reclaim (heavy allocation across threads), the thread-stack overflow fault and the compile-time ownership rejections, for darwin-arm64.
-
-    The fault must stop the process right after the expected output. Linux dies by SIGSEGV at the guard page; on darwin-arm64 the compiled stack
-    check ends the process with the runtime's controlled error (exit 1) before the guard page is reached. Exit 1, SIGSEGV or SIGBUS are accepted
-    (a documented platform difference, no memory is corrupted either way) and the one seen is recorded. Ownership errors are frontend diagnostics and must be identical here.
-    """
+def darwin_thread_faults(report, cli, work, target="darwin-arm64"):
+    """Check heap reclamation, stack overflow and compile-time ownership rejections on AArch64."""
+    prefix = "darwin" if target == "darwin-arm64" else target
     import importlib.util
     spec = importlib.util.spec_from_file_location("threads_run", ROOT / "tests/threads/run.py")
     module = importlib.util.module_from_spec(spec)
@@ -1707,12 +1772,12 @@ def darwin_thread_faults(report, cli, work):
     Path(work).mkdir(parents=True, exist_ok=True)
     failures, passed = [], []
     image = Path(work) / "reclaim"
-    ok, reason, _ = cli_build(report, "darwin-thread-faults-build-reclaim", cli, str(ROOT / "tests/threads/reclaim.mio"), "darwin-arm64", image)
+    ok, reason, _ = cli_build(report, f"{prefix}-thread-faults-build-reclaim", cli, str(ROOT / "tests/threads/reclaim.mio"), target, image)
     if not ok:
         failures.append("reclaim: build failed: %s" % brief(reason, 200))
     else:
         for repeat in range(3):
-            code, out, err, seconds = run(report, "darwin-thread-faults-run-reclaim-%d" % repeat, [image], timeout=300)
+            code, out, err, seconds = run(report, f"{prefix}-thread-faults-run-reclaim-{repeat}", [image], timeout=300)
             if code != 0 or out.encode() != module.PROGRAMS["reclaim"]:
                 failures.append("reclaim run %d: exit %s after %.1fs stdout %r stderr %s" % (repeat, code, seconds or 0, out[:80], brief(err, 80)))
                 break
@@ -1720,27 +1785,27 @@ def darwin_thread_faults(report, cli, work):
             passed.append("reclaim")
     for name, (before, _signal) in module.FAULTS.items():
         image = Path(work) / name
-        ok, reason, _ = cli_build(report, "darwin-thread-faults-build-" + name, cli, str(ROOT / "tests/threads" / (name + ".mio")), "darwin-arm64", image)
+        ok, reason, _ = cli_build(report, f"{prefix}-thread-faults-build-{name}", cli, str(ROOT / "tests/threads" / (name + ".mio")), target, image)
         if not ok:
             failures.append("%s: build failed: %s" % (name, brief(reason, 200)))
             continue
         seen = []
         for repeat in range(3):
-            code, out, err, seconds = run(report, "darwin-thread-faults-run-%s-%d" % (name, repeat), [image], timeout=120)
+            code, out, err, seconds = run(report, f"{prefix}-thread-faults-run-{name}-{repeat}", [image], timeout=120)
             seen.append(code)
-            if code not in (1, -11, -10) or out.encode() != before:
+            if code not in (1, -signal.SIGSEGV, -signal.SIGBUS) or out.encode() != before:
                 failures.append("%s run %d: exit %s stdout %r, want a controlled runtime error (exit 1) or death by SIGSEGV or SIGBUS after %r" % (name, repeat, code, out[:80], before))
                 break
         else:
             passed.append("%s (exit %s)" % (name, ",".join(str(c) for c in seen)))
     for name, code_text in module.NEGATIVE.items():
-        code, out, err, _ = run(report, "darwin-thread-faults-negative-" + name,
-                                [cli, "build", str(ROOT / "tests/threads" / (name + ".mio")), "--target=darwin-arm64", "-o", Path(work) / name], timeout=CLI_BUILD_TIMEOUT)
+        code, out, err, _ = run(report, f"{prefix}-thread-faults-negative-{name}",
+                                [cli, "build", str(ROOT / "tests/threads" / (name + ".mio")), "--target=" + target, "-o", Path(work) / name], timeout=CLI_BUILD_TIMEOUT)
         if code == 0 or code_text not in (out + err):
             failures.append("%s: expected compile error %s, got exit %s: %s" % (name, code_text, code, brief(err or out, 160)))
         else:
             passed.append("%s rejected with %s" % (name, code_text))
-    report.check("darwin-thread-faults", "FAIL" if failures else "PASS", "native", "; ".join(failures)[:900], passed=passed)
+    report.check(f"{prefix}-thread-faults", "FAIL" if failures else "PASS", "native", "; ".join(failures)[:900], passed=passed)
 
 
 def contract(report, cli, target, reference="", suite="contract"):
@@ -1983,6 +2048,7 @@ def linux(args, target="linux-amd64"):
     os_process_protocol(report, cli, work)
     mio_test_protocol(report, cli, work)
     native_mio_test(report, cli, skips_allowed=True, target=target)
+    gpu_c_abi(report, cli, work / "gpu-c-abi")
     contract(report, cli, target, reference=str(refvm))
     contract(report, cli, target, reference=str(refvm), suite="differential")
     if target == "linux-amd64":
@@ -2196,6 +2262,7 @@ def follower(args, target):
             else:
                 skipped_darwin_thread_stress(report)
             darwin_c_abi(report, cli, work / "c-abi")
+            gpu_c_abi(report, cli, work / "gpu-c-abi")
             darwin_dylib(report, cli)
             if core is not None:
                 darwin_dylib(report, core, full=False)
@@ -2209,6 +2276,7 @@ def follower(args, target):
         reactor_checks(report, cli, target, work)
         if target == "windows-amd64":
             windows_tcp_wildcard(report, cli, work)
+            windows_thread_tcp(report, cli, work)
             windows_ffi_checks(report, cli)
         contract(report, cli, target)
         contract(report, cli, target, suite="differential")
