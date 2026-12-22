@@ -1,0 +1,81 @@
+yobu "kiso/testing";
+
+waza test_event_constants_and_encoding() -> unit {
+    testing.expect(EV_NONE == 0 && EV_CLOSE == 1 && EV_RESIZE == 2, "lifecycle event ids");
+    testing.expect(EV_KEY_DOWN == 3 && EV_KEY_UP == 4, "key event ids");
+    testing.expect(EV_MOUSE_MOVE == 5 && EV_MOUSE_DOWN == 6 && EV_MOUSE_UP == 7 && EV_SCROLL == 8, "mouse event ids");
+    testing.expect(EV_FOCUS == 9, "focus event id");
+
+    testing.expect(WIN_OK == 0 && WIN_ERR_CREATE == -1 && WIN_ERR_ARG == -2, "error codes ok/create/arg");
+    testing.expect(WIN_ERR_NO_GPU == -3 && WIN_ERR_UNSUPPORTED == -4, "error codes nogpu/unsupported");
+
+    testing.expect(event_name(EV_CLOSE) == "close", "close event name");
+    testing.expect(event_name(EV_SCROLL) == "scroll", "scroll event name");
+    testing.expect(event_name(99) == "unknown", "unknown event name");
+
+    testing.expect(is_key_event(EV_KEY_DOWN) && !is_key_event(EV_MOUSE_MOVE), "is_key_event");
+    testing.expect(is_mouse_event(EV_MOUSE_DOWN) && is_mouse_event(EV_SCROLL) && !is_mouse_event(EV_CLOSE), "is_mouse_event");
+
+    kaku code = encode_event_code(EV_KEY_DOWN, 49, MOD_SHIFT + MOD_SUPER);
+    testing.expect(code == 3 * 65536 + 9 * 256 + 49, "compact event encoding");
+
+    kaku ev = event_none();
+    testing.expect(ev.kind == EV_NONE && ev.key == 0 && ev.button == 0, "event_none defaults");
+}
+
+waza test_fb_clear_and_set_pixel() -> unit {
+    kaku fb = fb_create(8, 6);
+    testing.expect(fb_is_valid(fb), "valid framebuffer");
+    testing.expect(fb.stride == 32 && len(fb.pixels) == 192, "framebuffer dimensions");
+
+    fb_clear(fb, 10, 20, 30, 255);
+    testing.expect(fb_pixel_channel(fb, 0, 0, 0) == 10, "clear R");
+    testing.expect(fb_pixel_channel(fb, 7, 5, 1) == 20, "clear G");
+    testing.expect(fb_pixel_channel(fb, 4, 3, 2) == 30, "clear B");
+    testing.expect(fb_pixel_channel(fb, 4, 3, 3) == 255, "clear A");
+
+    fb_set_pixel(fb, 2, 3, 300, -5, 128, 200);
+    testing.expect(fb_pixel_channel(fb, 2, 3, 0) == 255, "clamp high R");
+    testing.expect(fb_pixel_channel(fb, 2, 3, 1) == 0, "clamp low G");
+    testing.expect(fb_pixel_channel(fb, 2, 3, 2) == 128, "normal B");
+    testing.expect(fb_pixel_channel(fb, 2, 3, 3) == 200, "normal A");
+}
+
+waza test_fb_bounds_guards() -> unit {
+    kaku bad = fb_create(0, 10);
+    testing.expect(!fb_is_valid(bad), "zero width invalid");
+    kaku bad2 = fb_create(-4, -4);
+    testing.expect(!fb_is_valid(bad2), "negative dims invalid");
+
+    kaku fb = fb_create(4, 4);
+    fb_clear(fb, 1, 2, 3, 255);
+    fb_set_pixel(fb, -1, 0, 255, 255, 255, 255);
+    fb_set_pixel(fb, 4, 0, 255, 255, 255, 255);
+    fb_set_pixel(fb, 0, -1, 255, 255, 255, 255);
+    fb_set_pixel(fb, 0, 4, 255, 255, 255, 255);
+    fb_fill_rect(fb, -10, -10, 5, 5, 255, 0, 0, 255);
+    testing.expect(fb_pixel_channel(fb, 0, 0, 0) == 1, "out-of-bounds guards preserved pixel");
+    testing.expect(fb_pixel_channel(fb, 4, 0, 0) == -1, "out-of-bounds read returns -1");
+}
+
+waza test_fb_rect_line_and_blend() -> unit {
+    kaku fb = fb_create(10, 10);
+    fb_clear(fb, 0, 0, 0, 255);
+
+    // 不透明填充矩形并裁剪越界部分
+    fb_fill_rect(fb, 8, 8, 5, 5, 200, 100, 50, 255);
+    testing.expect(fb_pixel_channel(fb, 9, 9, 0) == 200, "rect clipped fill inside");
+    testing.expect(fb_pixel_channel(fb, 7, 7, 0) == 0, "rect outside unchanged");
+
+    // 半透明混色：128/255 白色叠加黑色约 128
+    fb_fill_rect(fb, 1, 1, 2, 2, 255, 0, 0, 128);
+    kaku br = fb_pixel_channel(fb, 1, 1, 0);
+    testing.expect(br >= 127 && br <= 129, "alpha blend red ~128");
+    testing.expect(fb_pixel_channel(fb, 1, 1, 3) == 255, "alpha blend keeps opaque dst");
+
+    // 画线覆盖起点、中点、终点
+    fb_draw_line(fb, 0, 0, 5, 5, 0, 255, 0, 255);
+    testing.expect(fb_pixel_channel(fb, 0, 0, 1) == 255, "line start");
+    testing.expect(fb_pixel_channel(fb, 3, 3, 1) == 255, "line mid");
+    testing.expect(fb_pixel_channel(fb, 5, 5, 1) == 255, "line end");
+}

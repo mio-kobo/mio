@@ -1,0 +1,271 @@
+// 纯 Mio GUI 最小上层：事件编码、主循环辅助与软件 RGBA8 帧缓冲绘制工具。
+// 零系统 GUI 依赖、零 extern 符号，可独立进行纯 Mio 单元测试。
+
+yobu "kiso/array";
+
+// 事件类型（与 kiso/window/include/mio_window.h 严格一致）
+koukai teisu EV_NONE       = 0;
+koukai teisu EV_CLOSE      = 1;
+koukai teisu EV_RESIZE     = 2;
+koukai teisu EV_KEY_DOWN   = 3;
+koukai teisu EV_KEY_UP     = 4;
+koukai teisu EV_MOUSE_MOVE = 5;
+koukai teisu EV_MOUSE_DOWN = 6;
+koukai teisu EV_MOUSE_UP   = 7;
+koukai teisu EV_SCROLL     = 8;
+koukai teisu EV_FOCUS      = 9;
+
+// 修饰键位掩码
+koukai teisu MOD_SHIFT = 1;
+koukai teisu MOD_CTRL  = 2;
+koukai teisu MOD_ALT   = 4;
+koukai teisu MOD_SUPER = 8;
+
+// 错误码
+koukai teisu WIN_OK              = 0;
+koukai teisu WIN_ERR_CREATE      = -1;
+koukai teisu WIN_ERR_ARG         = -2;
+koukai teisu WIN_ERR_NO_GPU      = -3;
+koukai teisu WIN_ERR_UNSUPPORTED = -4;
+
+koukai kata Event {
+    kind: int64;
+    key: int64;
+    x: float64;
+    y: float64;
+    dx: float64;
+    dy: float64;
+    button: int64;
+    mods: int64;
+    w: int64;
+    h: int64;
+}
+
+koukai waza event_none() -> Event {
+    kaesu Event {
+        kind: EV_NONE,
+        key: 0,
+        x: 0.0,
+        y: 0.0,
+        dx: 0.0,
+        dy: 0.0,
+        button: 0,
+        mods: 0,
+        w: 0,
+        h: 0
+    };
+}
+
+koukai waza event_name(kind: int64) -> string {
+    moshi (kind == EV_NONE) { kaesu "none"; }
+    moshi (kind == EV_CLOSE) { kaesu "close"; }
+    moshi (kind == EV_RESIZE) { kaesu "resize"; }
+    moshi (kind == EV_KEY_DOWN) { kaesu "key_down"; }
+    moshi (kind == EV_KEY_UP) { kaesu "key_up"; }
+    moshi (kind == EV_MOUSE_MOVE) { kaesu "mouse_move"; }
+    moshi (kind == EV_MOUSE_DOWN) { kaesu "mouse_down"; }
+    moshi (kind == EV_MOUSE_UP) { kaesu "mouse_up"; }
+    moshi (kind == EV_SCROLL) { kaesu "scroll"; }
+    moshi (kind == EV_FOCUS) { kaesu "focus"; }
+    kaesu "unknown";
+}
+
+koukai waza is_key_event(kind: int64) -> bool {
+    kaesu kind == EV_KEY_DOWN || kind == EV_KEY_UP;
+}
+
+koukai waza is_mouse_event(kind: int64) -> bool {
+    kaesu kind == EV_MOUSE_MOVE || kind == EV_MOUSE_DOWN || kind == EV_MOUSE_UP || kind == EV_SCROLL;
+}
+
+waza mod_256(v: int64) -> int64 {
+    kaku x = v;
+    moshi (x < 0) { x = -x; }
+    kaesu x - (x / 256) * 256;
+}
+
+// 紧凑事件键编码（用于日志/测试断言/去重）
+koukai waza encode_event_code(kind: int64, key_or_btn: int64, mods: int64) -> int64 {
+    kaku k = kind;
+    moshi (k < 0) { k = 0; }
+    kaku m = mods;
+    moshi (m < 0) { m = 0; }
+    kaesu (k * 65536) + (mod_256(m) * 256) + mod_256(key_or_btn);
+}
+
+// CPU RGBA8 软件帧缓冲
+koukai kata Framebuffer {
+    width: int64;
+    height: int64;
+    stride: int64;
+    pixels: []uint8;
+}
+
+waza clamp_u8(v: int64) -> uint8 {
+    moshi (v < 0) { kaesu uint8(0); }
+    moshi (v > 255) { kaesu uint8(255); }
+    kaesu uint8(v);
+}
+
+koukai waza fb_create(w: int64, h: int64) -> Framebuffer {
+    moshi (w <= 0 || h <= 0) {
+        kaesu Framebuffer { width: 0, height: 0, stride: 0, pixels: [] };
+    }
+    kaku stride = w * 4;
+    kaku total = stride * h;
+    kaku buf = array.with_capacity[uint8](total);
+    kaku i = 0;
+    aida (i < total) {
+        array.push(buf, uint8(0));
+        i = i + 1;
+    }
+    kaesu Framebuffer { width: w, height: h, stride: stride, pixels: buf };
+}
+
+koukai waza fb_is_valid(fb: Framebuffer) -> bool {
+    moshi (fb.width <= 0 || fb.height <= 0) { kaesu iie; }
+    moshi (fb.stride < fb.width * 4) { kaesu iie; }
+    kaesu len(fb.pixels) >= fb.stride * fb.height;
+}
+
+koukai waza fb_clear(fb: Framebuffer, r: int64, g: int64, b: int64, a: int64) -> unit {
+    moshi (!fb_is_valid(fb)) { kaesu; }
+    kaku cr = clamp_u8(r);
+    kaku cg = clamp_u8(g);
+    kaku cb = clamp_u8(b);
+    kaku ca = clamp_u8(a);
+    kaku total = fb.width * fb.height * 4;
+    kaku i = 0;
+    aida (i < total) {
+        fb.pixels[i] = cr;
+        fb.pixels[i + 1] = cg;
+        fb.pixels[i + 2] = cb;
+        fb.pixels[i + 3] = ca;
+        i = i + 4;
+    }
+}
+
+koukai waza fb_set_pixel(fb: Framebuffer, x: int64, y: int64, r: int64, g: int64, b: int64, a: int64) -> unit {
+    moshi (!fb_is_valid(fb)) { kaesu; }
+    moshi (x < 0 || y < 0 || x >= fb.width || y >= fb.height) { kaesu; }
+    kaku off = y * fb.stride + x * 4;
+    fb.pixels[off] = clamp_u8(r);
+    fb.pixels[off + 1] = clamp_u8(g);
+    fb.pixels[off + 2] = clamp_u8(b);
+    fb.pixels[off + 3] = clamp_u8(a);
+}
+
+// RGBA source-over 混色（适用于预乘或直通背景上的半透明叠加）
+koukai waza fb_blend_pixel(fb: Framebuffer, x: int64, y: int64, r: int64, g: int64, b: int64, a: int64) -> unit {
+    moshi (!fb_is_valid(fb)) { kaesu; }
+    moshi (x < 0 || y < 0 || x >= fb.width || y >= fb.height) { kaesu; }
+    moshi (a <= 0) { kaesu; }
+    moshi (a >= 255) {
+        fb_set_pixel(fb, x, y, r, g, b, 255);
+        kaesu;
+    }
+    kaku off = y * fb.stride + x * 4;
+    kaku sr = int64(clamp_u8(r));
+    kaku sg = int64(clamp_u8(g));
+    kaku sb = int64(clamp_u8(b));
+    kaku sa = a;
+    kaku inv = 255 - sa;
+    kaku dr = int64(fb.pixels[off]);
+    kaku dg = int64(fb.pixels[off + 1]);
+    kaku db = int64(fb.pixels[off + 2]);
+    kaku da = int64(fb.pixels[off + 3]);
+
+    fb.pixels[off] = clamp_u8((sr * sa + dr * inv) / 255);
+    fb.pixels[off + 1] = clamp_u8((sg * sa + dg * inv) / 255);
+    fb.pixels[off + 2] = clamp_u8((sb * sa + db * inv) / 255);
+    fb.pixels[off + 3] = clamp_u8(sa + (da * inv) / 255);
+}
+
+koukai waza fb_fill_rect(fb: Framebuffer, x: int64, y: int64, w: int64, h: int64, r: int64, g: int64, b: int64, a: int64) -> unit {
+    moshi (!fb_is_valid(fb) || w <= 0 || h <= 0 || a <= 0) { kaesu; }
+    kaku x0 = x;
+    kaku y0 = y;
+    kaku x1 = x + w;
+    kaku y1 = y + h;
+    moshi (x0 < 0) { x0 = 0; }
+    moshi (y0 < 0) { y0 = 0; }
+    moshi (x1 > fb.width) { x1 = fb.width; }
+    moshi (y1 > fb.height) { y1 = fb.height; }
+    moshi (x0 >= x1 || y0 >= y1) { kaesu; }
+
+    kaku py = y0;
+    aida (py < y1) {
+        kaku px = x0;
+        aida (px < x1) {
+            moshi (a >= 255) {
+                fb_set_pixel(fb, px, py, r, g, b, 255);
+            } sore {
+                fb_blend_pixel(fb, px, py, r, g, b, a);
+            }
+            px = px + 1;
+        }
+        py = py + 1;
+    }
+}
+
+waza abs_i64(v: int64) -> int64 {
+    moshi (v < 0) { kaesu -v; }
+    kaesu v;
+}
+
+// Bresenham 整数画线
+koukai waza fb_draw_line(fb: Framebuffer, x0_in: int64, y0_in: int64, x1: int64, y1: int64, r: int64, g: int64, b: int64, a: int64) -> unit {
+    moshi (!fb_is_valid(fb) || a <= 0) { kaesu; }
+    kaku x0 = x0_in;
+    kaku y0 = y0_in;
+    kaku dx = abs_i64(x1 - x0);
+    kaku dy = -abs_i64(y1 - y0);
+    kaku sx = -1;
+    moshi (x0 < x1) { sx = 1; }
+    kaku sy = -1;
+    moshi (y0 < y1) { sy = 1; }
+    kaku err = dx + dy;
+
+    aida (hai) {
+        fb_blend_pixel(fb, x0, y0, r, g, b, a);
+        moshi (x0 == x1 && y0 == y1) {
+            kaesu;
+        }
+        kaku e2 = err * 2;
+        moshi (e2 >= dy) {
+            err = err + dy;
+            x0 = x0 + sx;
+        }
+        moshi (e2 <= dx) {
+            err = err + dx;
+            y0 = y0 + sy;
+        }
+    }
+}
+
+// 简单双色对角线渐变背景
+koukai waza fb_gradient_bg(fb: Framebuffer, r0: int64, g0: int64, b0: int64, r1: int64, g1: int64, b1: int64) -> unit {
+    moshi (!fb_is_valid(fb)) { kaesu; }
+    kaku denom = fb.width + fb.height;
+    moshi (denom <= 0) { kaesu; }
+    kaku y = 0;
+    aida (y < fb.height) {
+        kaku x = 0;
+        aida (x < fb.width) {
+            kaku t = x + y;
+            kaku r = r0 + ((r1 - r0) * t) / denom;
+            kaku g = g0 + ((g1 - g0) * t) / denom;
+            kaku b = b0 + ((b1 - b0) * t) / denom;
+            fb_set_pixel(fb, x, y, r, g, b, 255);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+}
+
+koukai waza fb_pixel_channel(fb: Framebuffer, x: int64, y: int64, ch: int64) -> int64 {
+    moshi (!fb_is_valid(fb) || x < 0 || y < 0 || x >= fb.width || y >= fb.height || ch < 0 || ch > 3) {
+        kaesu -1;
+    }
+    kaesu int64(fb.pixels[y * fb.stride + x * 4 + ch]);
+}
