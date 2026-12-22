@@ -1143,3 +1143,185 @@ int64_t mio_app_set_menu(void *menu) {
     }
     return MIO_WIN_OK;
 }
+
+/* ---------------------------------------------------------------------------
+ * 7. 系统状态栏托盘图标（NSStatusItem / Tray）
+ * --------------------------------------------------------------------------- */
+
+typedef struct MioTrayState {
+    __strong NSStatusItem *item;
+    __strong NSMenu *menu;
+} MioTrayState;
+
+void *mio_tray_create(void) {
+    @autoreleasepool {
+        mio_ensure_app_initialized();
+        MioTrayState *ts = (MioTrayState *)calloc(1, sizeof(MioTrayState));
+        if (!ts) {
+            return NULL;
+        }
+        NSStatusItem *item =
+            [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+        if (!item) {
+            free(ts);
+            return NULL;
+        }
+        ts->item = item;
+        ts->menu = nil;
+        return (void *)ts;
+    }
+}
+
+void mio_tray_destroy(void *tray) {
+    if (!tray) {
+        return;
+    }
+    @autoreleasepool {
+        MioTrayState *ts = (MioTrayState *)tray;
+        if (ts->item) {
+            [ts->item setMenu:nil];
+            [[NSStatusBar systemStatusBar] removeStatusItem:ts->item];
+        }
+        ts->menu = nil;
+        ts->item = nil;
+        free(ts);
+    }
+}
+
+int64_t mio_tray_set_title(void *tray, const uint8_t *title_utf8, int64_t title_len) {
+    if (!tray || title_len < 0 || (title_len > 0 && !title_utf8)) {
+        return MIO_WIN_ERR_ARG;
+    }
+    @autoreleasepool {
+        MioTrayState *ts = (MioTrayState *)tray;
+        if (!ts->item || !ts->item.button) {
+            return MIO_WIN_ERR_CREATE;
+        }
+        ts->item.button.title = mio_utf8_to_nsstring(title_utf8, title_len);
+    }
+    return MIO_WIN_OK;
+}
+
+int64_t mio_tray_set_tooltip(void *tray, const uint8_t *tip_utf8, int64_t tip_len) {
+    if (!tray || tip_len < 0 || (tip_len > 0 && !tip_utf8)) {
+        return MIO_WIN_ERR_ARG;
+    }
+    @autoreleasepool {
+        MioTrayState *ts = (MioTrayState *)tray;
+        if (!ts->item || !ts->item.button) {
+            return MIO_WIN_ERR_CREATE;
+        }
+        ts->item.button.toolTip = mio_utf8_to_nsstring(tip_utf8, tip_len);
+    }
+    return MIO_WIN_OK;
+}
+
+int64_t mio_tray_set_icon_rgba(
+    void *tray,
+    const uint8_t *pixels,
+    int64_t w,
+    int64_t h,
+    int64_t stride,
+    int64_t is_template
+) {
+    if (!tray || !pixels || w <= 0 || h <= 0) {
+        return MIO_WIN_ERR_ARG;
+    }
+    if (w > INT64_MAX / 4 || stride < w * 4 || h > INT64_MAX / stride) {
+        return MIO_WIN_ERR_ARG;
+    }
+
+    size_t total_bytes = (size_t)(stride * h);
+    uint8_t *copy = (uint8_t *)malloc(total_bytes);
+    if (!copy) {
+        return MIO_WIN_ERR_CREATE;
+    }
+    memcpy(copy, pixels, total_bytes);
+
+    @autoreleasepool {
+        MioTrayState *ts = (MioTrayState *)tray;
+        if (!ts->item || !ts->item.button) {
+            free(copy);
+            return MIO_WIN_ERR_CREATE;
+        }
+
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (!cs) {
+            free(copy);
+            return MIO_WIN_ERR_CREATE;
+        }
+
+        CGDataProviderRef provider = CGDataProviderCreateWithData(
+            NULL,
+            copy,
+            total_bytes,
+            mio_free_rgba_copy
+        );
+        if (!provider) {
+            CGColorSpaceRelease(cs);
+            free(copy);
+            return MIO_WIN_ERR_CREATE;
+        }
+
+        CGBitmapInfo bitmap_info =
+            kCGBitmapByteOrderDefault | (CGBitmapInfo)kCGImageAlphaPremultipliedLast;
+        CGImageRef img = CGImageCreate(
+            (size_t)w,
+            (size_t)h,
+            8,
+            32,
+            (size_t)stride,
+            cs,
+            bitmap_info,
+            provider,
+            NULL,
+            false,
+            kCGRenderingIntentDefault
+        );
+
+        CGDataProviderRelease(provider);
+        CGColorSpaceRelease(cs);
+
+        if (!img) {
+            return MIO_WIN_ERR_CREATE;
+        }
+
+        /* 系统状态栏标准图标高度为 18pt；小图保持原始逻辑尺寸 */
+        CGFloat pt_h = h <= 18 ? (CGFloat)h : 18.0;
+        CGFloat pt_w = (CGFloat)w * (pt_h / (CGFloat)h);
+        NSImage *ns_img = [[NSImage alloc] initWithCGImage:img size:NSMakeSize(pt_w, pt_h)];
+        CGImageRelease(img);
+        if (!ns_img) {
+            return MIO_WIN_ERR_CREATE;
+        }
+
+        [ns_img setTemplate:(is_template != 0)];
+        ts->item.button.image = ns_img;
+        ts->item.button.imagePosition = NSImageLeading;
+    }
+    return MIO_WIN_OK;
+}
+
+int64_t mio_tray_set_menu(void *tray, void *menu) {
+    if (!tray) {
+        return MIO_WIN_ERR_ARG;
+    }
+    @autoreleasepool {
+        MioTrayState *ts = (MioTrayState *)tray;
+        if (!ts->item) {
+            return MIO_WIN_ERR_CREATE;
+        }
+        if (!menu) {
+            [ts->item setMenu:nil];
+            ts->menu = nil;
+            return MIO_WIN_OK;
+        }
+        MioMenuState *ms = (MioMenuState *)menu;
+        if (!ms->menu) {
+            return MIO_WIN_ERR_ARG;
+        }
+        ts->menu = ms->menu;
+        [ts->item setMenu:ts->menu];
+    }
+    return MIO_WIN_OK;
+}

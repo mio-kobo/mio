@@ -122,6 +122,21 @@ int64_t mio_menu_set_item_enabled(void *menu, int64_t item_id, int64_t enabled);
 int64_t mio_menu_set_item_checked(void *menu, int64_t item_id, int64_t checked);
 int64_t mio_app_set_menu(void *menu);
 
+/* 7. 系统状态栏托盘图标（macOS NSStatusItem，复用 mio_menu_create 句柄与 MIO_EV_MENU_ITEM 事件） */
+void *mio_tray_create(void);
+void mio_tray_destroy(void *tray);
+int64_t mio_tray_set_title(void *tray, const uint8_t *title_utf8, int64_t title_len);
+int64_t mio_tray_set_tooltip(void *tray, const uint8_t *tip_utf8, int64_t tip_len);
+int64_t mio_tray_set_icon_rgba(
+    void *tray,
+    const uint8_t *pixels,
+    int64_t w,
+    int64_t h,
+    int64_t stride,
+    int64_t is_template
+);
+int64_t mio_tray_set_menu(void *tray, void *menu);
+
 #ifdef __cplusplus
 }
 #endif
