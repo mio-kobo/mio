@@ -563,8 +563,11 @@ def secondary_smoke(report, cli, target, work):
                  required=False)
     if check_executable_format(report, "cli-image-format", cli, target):
         smoke(report, cli, target, work, inspect_image=True)
-        native_mio_test(report, cli, skips_allowed=False, target=target,
-                        packages=("bunko/kiso/fs", TCP_PACKAGE))
+        packages = ("bunko/kiso/fs", TCP_PACKAGE)
+        if target == "darwin-amd64":
+            # lowerlinux 的分配器测试使用 reference VM 不支持的进程 API。
+            packages += ("bunko/kiso/aot/lowerlinux",)
+        native_mio_test(report, cli, skips_allowed=False, target=target, packages=packages)
         os_process_protocol(report, cli, work)
         thread_checks(report, cli, target, work / "threads")
     return finish(report)
