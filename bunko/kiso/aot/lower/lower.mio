@@ -1777,8 +1777,9 @@ waza emit_block_ex(code: arm64.Assembler, patches: []macho.AddressPatch, file: m
                 pop_register(code, 9); emit_unbox_register(code, type_result, node, 9); emit_float_predicate(code, kind, int64(target.instructions[4]));
             }
             sore {
-                kaku skip_call_guard = scalar_library || (target.id >= 0 && target.id < len(leaf_max_stack) && leaf_max_stack[target.id] >= 0);
-                moshi (!emit_call(code, patches, type_result, function_id, entries, target, skip_call_guard)) {
+                kaku scalar_leaf = target.id >= 0 && target.id < len(leaf_max_stack) && leaf_max_stack[target.id] >= 0;
+                kaku inlined = scalar_leaf && emit_inline_scalar_leaf(code, file, type_result, target, entries);
+                moshi (!inlined && !emit_call(code, patches, type_result, function_id, entries, target, scalar_library || scalar_leaf)) {
                     kaesu LowerError.UnsafeType((function_id + 1) * 1000000 + offset * 100 + opcode);
                 }
             } } }
@@ -2091,46 +2092,92 @@ waza scalar_leaf_mini_frame_bytes(function: mochi.Function, max_stack: int64) ->
     kaesu locals_bytes + stack_bytes;
 }
 
-// 尝试发射真正零栈帧（zero-frame, 0B stack）的纯标量叶子函数（仅使用 caller-saved 寄存器 x0..x15）。
-waza emit_zero_frame_leaf(code: arm64.Assembler, file: mochi.File, analysis: types.TypeAnalysis, function: mochi.Function) -> bool {
+// 仅匹配可用 cmp/csel 实现的两种单参数 i64 叶子函数。
+waza scalar_select_condition(file: mochi.File, analysis: types.TypeAnalysis, function: mochi.Function) -> int64 {
     kaku data = function.instructions;
     kaku id = function.id;
-    // 快速模式 1：clamp_nonneg — if x <cond> 0 { return 0 } return x -> cmp x0, #0; csel x0, xzr, x0, cond; ret
-    moshi (function.returns_value && function.parameter_count == 1 && function.local_count == 1 && len(data) == 18 &&
-        is_i64_scalar_node(analysis, analysis.locals[id][0]) && is_i64_scalar_node(analysis, analysis.returns[id])) {
-        kaku cmp_op = int64(data[6]);
-        moshi (int64(data[0]) == 24 && operand_u16(data, 0) == 0 &&
-            int64(data[3]) == 1 && is_int64_const_zero(file.constants, operand_u16(data, 3)) &&
-            cmp_op >= 13 && cmp_op <= 16 &&
-            int64(data[7]) == 18 && operand_u16(data, 7) == 14 &&
-            int64(data[10]) == 1 && is_int64_const_zero(file.constants, operand_u16(data, 10)) &&
-            int64(data[13]) == 27 &&
-            int64(data[14]) == 24 && operand_u16(data, 14) == 0 &&
-            int64(data[17]) == 27) {
-            emit(code, arm64.cmp_imm_x(0, 0, iie));
-            emit(code, arm64.csel_x(0, 31, 0, cmp_condition_code(cmp_op)));
-            emit(code, arm64.ret());
-            kaesu hai;
-        }
+    moshi (!function.returns_value || function.parameter_count != 1 || function.local_count != 1 ||
+        (len(data) != 18 && len(data) != 19) ||
+        !is_i64_scalar_node(analysis, analysis.locals[id][0]) || !is_i64_scalar_node(analysis, analysis.returns[id])) { kaesu -1; }
+    kaku cmp_op = int64(data[6]);
+    moshi (int64(data[0]) != 24 || operand_u16(data, 0) != 0 ||
+        int64(data[3]) != 1 || !is_int64_const_zero(file.constants, operand_u16(data, 3)) ||
+        int64(data[7]) != 18) { kaesu -1; }
+    moshi (len(data) == 18 && cmp_op >= 13 && cmp_op <= 16 &&
+        operand_u16(data, 7) == 14 &&
+        int64(data[10]) == 1 && is_int64_const_zero(file.constants, operand_u16(data, 10)) &&
+        int64(data[13]) == 27 &&
+        int64(data[14]) == 24 && operand_u16(data, 14) == 0 && int64(data[17]) == 27) {
+        kaesu cmp_condition_code(cmp_op);
     }
-    // 快速模式 2：abs_i64 — if x <cond> 0 { return -x } return x -> cmp x0, #0; neg x9, x0; csel x0, x9, x0, cond; ret
-    moshi (function.returns_value && function.parameter_count == 1 && function.local_count == 1 && len(data) == 19 &&
-        is_i64_scalar_node(analysis, analysis.locals[id][0]) && is_i64_scalar_node(analysis, analysis.returns[id])) {
-        kaku cmp_op = int64(data[6]);
-        moshi (int64(data[0]) == 24 && operand_u16(data, 0) == 0 &&
-            int64(data[3]) == 1 && is_int64_const_zero(file.constants, operand_u16(data, 3)) &&
-            (cmp_op == 13 || cmp_op == 14) &&
-            int64(data[7]) == 18 && operand_u16(data, 7) == 15 &&
-            int64(data[10]) == 24 && operand_u16(data, 10) == 0 &&
-            int64(data[13]) == 7 && int64(data[14]) == 27 &&
-            int64(data[15]) == 24 && operand_u16(data, 15) == 0 &&
-            int64(data[18]) == 27) {
-            emit(code, arm64.cmp_imm_x(0, 0, iie));
-            emit(code, arm64.sub_x(9, 31, 0));
-            emit(code, arm64.csel_x(0, 9, 0, cmp_condition_code(cmp_op)));
-            emit(code, arm64.ret());
-            kaesu hai;
-        }
+    moshi (len(data) == 19 && (cmp_op == 13 || cmp_op == 14) &&
+        operand_u16(data, 7) == 15 &&
+        int64(data[10]) == 24 && operand_u16(data, 10) == 0 &&
+        int64(data[13]) == 7 && int64(data[14]) == 27 &&
+        int64(data[15]) == 24 && operand_u16(data, 15) == 0 && int64(data[18]) == 27) {
+        kaesu cmp_condition_code(cmp_op);
+    }
+    kaesu -1;
+}
+
+waza emit_scalar_select(code: arm64.Assembler, dst: int64, src: int64, condition: int64, negate: bool, scratch: int64) -> unit {
+    emit(code, arm64.cmp_imm_x(src, 0, iie));
+    kaku true_reg = 31;
+    moshi (negate) {
+        true_reg = scratch;
+        emit(code, arm64.sub_x(true_reg, 31, src));
+    }
+    emit(code, arm64.csel_x(dst, true_reg, src, condition));
+}
+
+// 调用点只展开已通过叶子函数判定的零栈帧模式。
+waza emit_inline_scalar_leaf(code: arm64.Assembler, file: mochi.File, analysis: types.TypeAnalysis,
+    function: mochi.Function, entries: []int64) -> bool {
+    kaku condition = scalar_select_condition(file, analysis, function);
+    moshi (condition >= 0) {
+        pop_register(code, 9);
+        emit_scalar_select(code, 10, 9, condition, len(function.instructions) == 19, 10);
+        push_register(code, 10);
+        kaesu hai;
+    }
+
+    // 三参数 i64 加法只匹配 (arg0 + arg1) + arg2。
+    kaku data = function.instructions;
+    kaku id = function.id;
+    moshi (len(data) != 12 || !function.returns_value || function.parameter_count != 3 ||
+        function.local_count != 3 || len(entries) < 3 ||
+        !is_i64_scalar_node(analysis, analysis.locals[id][0]) ||
+        !is_i64_scalar_node(analysis, analysis.locals[id][1]) ||
+        !is_i64_scalar_node(analysis, analysis.locals[id][2]) ||
+        !is_i64_scalar_node(analysis, analysis.returns[id]) ||
+        int64(data[0]) != 24 || operand_u16(data, 0) != 0 ||
+        int64(data[3]) != 24 || operand_u16(data, 3) != 1 || int64(data[6]) != 2 ||
+        int64(data[7]) != 24 || operand_u16(data, 7) != 2 ||
+        int64(data[10]) != 2 || int64(data[11]) != 27) { kaesu iie; }
+    // 复用相邻 push/pop，避免中间结果写回后立刻再加载。
+    pop_register(code, 10);
+    kaku base = (len(entries) - 3) * 8;
+    moshi (base <= 504) {
+        emit(code, arm64.ldp_x(9, 11, 19, base));
+    } sore {
+        emit(code, arm64.ldr_x(9, 19, base));
+        emit(code, arm64.ldr_x(11, 19, base + 8));
+    }
+    emit(code, arm64.add_x(9, 9, 11));
+    emit(code, arm64.add_x(10, 9, 10));
+    emit(code, arm64.sub_imm_x(20, 20, 16, iie));
+    push_register(code, 10);
+    kaesu hai;
+}
+
+// 尝试发射零栈帧的纯标量叶子函数（仅使用 caller-saved 寄存器）。
+waza emit_zero_frame_leaf(code: arm64.Assembler, file: mochi.File, analysis: types.TypeAnalysis, function: mochi.Function) -> bool {
+    kaku data = function.instructions;
+    kaku condition = scalar_select_condition(file, analysis, function);
+    moshi (condition >= 0) {
+        emit_scalar_select(code, 0, 0, condition, len(data) == 19, 9);
+        emit(code, arm64.ret());
+        kaesu hai;
     }
     // 通用模式：无分支纯只读参数直行标量函数（x0..x3 为参数，x9..x15 为寄存器操作数栈，0B 栈帧）。
     moshi (!function.returns_value || function.parameter_count > 4 || function.local_count != function.parameter_count) { kaesu iie; }

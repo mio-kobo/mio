@@ -273,3 +273,35 @@ waza test_darwin_cabi_bytes_lowering() -> unit {
     kaku res_ind = compile_with_c(file_ind, 4096, iie, iie, -1, -1, hai);
     testing.expect(res_ind.error != mu, "darwin-arm64 still rejects indirect calls");
 }
+
+waza test_inline_scalar_leaf_matches_body_not_name() -> unit {
+    kaku constants: []mochi.Constant = [
+        mochi.Constant { tag: uint8(1), bits: binary.U64 { high: uint32(0), low: uint32(0) }, data: [] },
+        mochi.Constant { tag: uint8(1), bits: binary.U64 { high: uint32(0), low: uint32(1) }, data: [] }
+    ];
+    // 只替换比较阈值，验证同名函数回退到普通 BL。
+    kaku threshold = 0;
+    aida (threshold < 2) {
+        kaku functions: []mochi.Function = [mochi.Function {
+            id: 0, name: "clamp_nonneg", name_bytes: [], parameter_count: 1, local_count: 1,
+            returns_value: hai, captures: [],
+            instructions: [24, 0, 0, 1, 0, uint8(threshold), 13, 18, 0, 14, 1, 0, 0, 27, 24, 0, 0, 27]
+        }];
+        kaku result = compile(mochi.File { version: 16, constants: constants, global_count: 0,
+            instructions: [1, 0, 1, 25, 0, 0, 22], functions: functions });
+        moshi (result.error != mu) { testing.fail("scalar direct call must lower"); kaesu; }
+        kaku entry = result.function_words[0];
+        kaku saw_call = iie;
+        kaku saw_inline = iie;
+        kaku at = 0;
+        aida (at < entry) {
+            kaku word = result.words[at];
+            moshi (word == arm64.bl(entry - at).word) { saw_call = hai; }
+            moshi (word == arm64.csel_x(10, 31, 9, 11).word) { saw_inline = hai; }
+            at = at + 1;
+        }
+        testing.expect(saw_inline == (threshold == 0), "only zero threshold matches inline csel");
+        testing.expect(saw_call == (threshold != 0), "nonmatching body retains direct BL");
+        threshold = threshold + 1;
+    }
+}
