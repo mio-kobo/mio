@@ -3327,7 +3327,18 @@ koukai waza lower_darwin_function_chunk(prepared: PreparedFunctions, id: int64) 
 // 使用外部预计算的 FunctionChunk 数组完成 Darwin ARM64 确定性合并与汇编。
 koukai waza compile_darwin_with_chunks(input_file: mochi.File, capacity: int64, gc_stress: bool,
     prepared: PreparedFunctions, chunks: []FunctionChunk) -> LowerResult {
-    kaesu compile_worker_recording_ex(input_file, gc_stress, capacity, iie, iie, iie, [], iie, 32768, iie, iie, 0, hai, 0, iie, mu, prepared, hai, chunks);
+    kaku count = len(prepared.file.functions);
+    moshi (len(chunks) != count) { kaesu failed(LowerError.InvalidFunction()); }
+    kaku merge_chunks = waza (code: arm64.Assembler, patches: []macho.AddressPatch) -> LowerError? {
+        kaku id = 0;
+        aida (id < count) {
+            kaku problem = merge_function_chunk(code, patches, chunks[id]);
+            moshi (problem != mu) { kaesu problem; }
+            id = id + 1;
+        }
+        kaesu mu;
+    };
+    kaesu compile_worker_recording_ex(input_file, gc_stress, capacity, iie, iie, iie, [], iie, 32768, iie, iie, 0, hai, 0, iie, mu, prepared, merge_chunks);
 }
 
 waza merge_function_chunk(code: arm64.Assembler, patches: []macho.AddressPatch, chunk: FunctionChunk) -> LowerError? {
@@ -3398,19 +3409,25 @@ waza merge_function_chunk(code: arm64.Assembler, patches: []macho.AddressPatch, 
     kaesu mu;
 }
 
+// 普通 CLI 只传入空操作，自举时无需分析 worker 的 FunctionChunk。
+waza skip_darwin_chunks(code: arm64.Assembler, patches: []macho.AddressPatch) -> LowerError? {
+    kaesu mu;
+}
+
 waza compile_worker_recording(input_file: mochi.File, gc_stress: bool, capacity: int64,
     observation: bool, adaptive: bool, attached: bool, worker_bindings: []int64, old_proto: bool,
     queue_slots: int64, full_sweep: bool, release_fault: bool, abi: int64, retention: bool,
     lock_stress: int64, allow_c: bool, recording: RecordingImage?) -> LowerResult {
     kaesu compile_worker_recording_ex(input_file, gc_stress, capacity, observation, adaptive, attached,
-        worker_bindings, old_proto, queue_slots, full_sweep, release_fault, abi, retention, lock_stress, allow_c, recording, mu, iie, []);
+        worker_bindings, old_proto, queue_slots, full_sweep, release_fault, abi, retention, lock_stress, allow_c, recording, mu, skip_darwin_chunks);
 }
 
 waza compile_worker_recording_ex(input_file: mochi.File, gc_stress: bool, capacity: int64,
     observation: bool, adaptive: bool, attached: bool, worker_bindings: []int64, old_proto: bool,
     queue_slots: int64, full_sweep: bool, release_fault: bool, abi: int64, retention: bool,
     lock_stress: int64, allow_c: bool, recording: RecordingImage?,
-    external_prepared: PreparedFunctions?, use_external_chunks: bool, external_chunks: []FunctionChunk) -> LowerResult {
+    external_prepared: PreparedFunctions?,
+    merge_chunks: (arm64.Assembler, []macho.AddressPatch) -> LowerError?) -> LowerResult {
     moshi (recording != mu) {
         moshi (!recording_threads_valid(input_file, attached, worker_bindings)) {
             kaesu failed(LowerError.UnsupportedThreads());
@@ -3636,13 +3653,9 @@ waza compile_worker_recording_ex(input_file: mochi.File, gc_stress: bool, capaci
     moshi (abi == 2 || abi == 5) { emit_windows_abi_runtime(code, patches, adapter_base); emit_windows_init(code, patches, adapter_base); emit_windows_args(code, patches); emit_windows_start(code); }
 
     kaku id = 0;
-    moshi (use_external_chunks) {
-        moshi (len(external_chunks) != len(file.functions)) { kaesu failed(LowerError.InvalidFunction()); }
-        aida (id < len(file.functions)) {
-            kaku merge_err = merge_function_chunk(code, patches, external_chunks[id]);
-            moshi (merge_err != mu) { kaesu failed(merge_err); }
-            id = id + 1;
-        }
+    moshi (external_prepared != mu) {
+        kaku merge_err = merge_chunks(code, patches);
+        moshi (merge_err != mu) { kaesu failed(merge_err); }
     } sore {
     aida (id < len(file.functions)) {
         kaku function = file.functions[id];
