@@ -1,0 +1,167 @@
+yobu "kiso/gui";
+yobu "kiso/os";
+yobu "kiso/window";
+
+waza expect(ok: bool, message: string) -> unit {
+    moshi (!ok) {
+        chant(message);
+        os.exit(1);
+    }
+}
+
+waza check_window_abi() -> unit {
+    kaku nil = cptr(0);
+    kaku empty: []uint8 = [];
+    kaku arg = window.MIO_WIN_ERR_ARG;
+    expect(window.mio_window_create(empty, 0, 0, 1, 0) == nil, "reject zero width");
+    window.mio_window_destroy(nil);
+    expect(window.mio_window_should_close(nil) == arg, "null close query");
+    expect(window.mio_window_set_title(nil, empty, 0) == arg, "null title");
+    expect(window.mio_window_width(nil) == arg && window.mio_window_height(nil) == arg, "null size");
+    expect(window.mio_window_fb_width(nil) == arg && window.mio_window_fb_height(nil) == arg, "null backing size");
+    expect(window.mio_window_scale_factor(nil) == 0.0, "null backing scale");
+    expect(window.mio_window_set_always_on_top(nil, 1) == arg, "null topmost window");
+    expect(window.mio_window_set_pos(nil, 4, 5) == arg, "null position setter");
+    expect(window.mio_window_pos_x(nil) == arg && window.mio_window_pos_y(nil) == arg, "null position");
+    expect(window.mio_window_poll_event(nil) == arg, "null event poll");
+    expect(window.mio_event_key(nil) == 0 && window.mio_event_button(nil) == 0 && window.mio_event_mods(nil) == 0, "null key event");
+    expect(window.mio_event_x(nil) == 0.0 && window.mio_event_y(nil) == 0.0, "null pointer coordinates");
+    expect(window.mio_event_dx(nil) == 0.0 && window.mio_event_dy(nil) == 0.0, "null scroll delta");
+    expect(window.mio_event_w(nil) == 0 && window.mio_event_h(nil) == 0, "null resize event");
+    expect(window.mio_window_present_rgba(nil, empty, 1, 1, 4) == arg, "null presentation");
+    expect(window.mio_window_surface_handle(nil) == nil, "null surface");
+    expect(window.mio_window_raster_text_rgba(empty, 0, 14.0, 255, 255, 255, 255, empty, 0, 1, 0) == arg, "invalid raster dimensions");
+}
+
+waza check_metal_abi() -> unit {
+    kaku nil = cptr(0);
+    kaku empty: []uint8 = [];
+    kaku arg = window.MIO_GFX_ERR_ARG;
+    kaku available = window.mio_gfx_device_available();
+    expect(available == 0 || available == 1, "Metal device query returns a boolean");
+    expect(window.mio_gfx_create(nil) == nil, "null Metal surface");
+    window.mio_gfx_wait_idle(nil);
+    window.mio_gfx_destroy(nil);
+    expect(window.mio_gfx_buffer_create(nil, empty, 0, window.MIO_GFX_BUF_VERTEX) == nil, "null buffer context");
+    expect(window.mio_gfx_buffer_update(nil, empty, 0, 0) == arg, "null buffer update");
+    window.mio_gfx_buffer_destroy(nil);
+    expect(window.mio_gfx_pipeline_create(nil, empty, 0, empty, 0, empty, 0, 0, 0) == nil, "null pipeline context");
+    window.mio_gfx_pipeline_destroy(nil);
+    expect(window.mio_gfx_begin_frame(nil, 0.0, 0.0, 0.0, 1.0) == arg, "null frame begin");
+    expect(window.mio_gfx_set_pipeline(nil, nil) == arg, "null pipeline bind");
+    expect(window.mio_gfx_set_vertex_buffer(nil, nil, 0, 0) == arg, "null vertex buffer bind");
+    expect(window.mio_gfx_set_uniform_bytes(nil, empty, 0, 0) == arg, "null uniforms");
+    expect(window.mio_gfx_draw_indexed(nil, nil, 0, 0) == arg, "null indexed draw");
+    expect(window.mio_gfx_end_frame(nil) == arg, "null frame end");
+}
+
+waza check_menu_and_tray() -> unit {
+    // 使用真实 AppKit 对象验证菜单与托盘的生命周期。
+    kaku nil = cptr(0);
+    kaku empty: []uint8 = [];
+    kaku arg = window.MIO_WIN_ERR_ARG;
+    expect(window.mio_menu_add_submenu(nil, empty, 0) == nil, "null submenu parent");
+    expect(window.mio_menu_add_item(nil, 7, empty, 0, empty, 0, 0) == arg, "null menu item target");
+    expect(window.mio_menu_add_separator(nil) == arg, "null separator target");
+    expect(window.mio_menu_set_item_enabled(nil, 7, 1) == arg, "null enabled target");
+    expect(window.mio_menu_set_item_checked(nil, 7, 1) == arg, "null checked target");
+    expect(window.mio_tray_set_title(nil, empty, 0) == arg, "null tray title");
+    expect(window.mio_tray_set_tooltip(nil, empty, 0) == arg, "null tray tooltip");
+    expect(window.mio_tray_set_icon_rgba(nil, empty, 1, 1, 4, 0) == arg, "null tray icon");
+    expect(window.mio_tray_set_menu(nil, nil) == arg, "null tray menu");
+
+    kaku raw_menu = window.mio_menu_create();
+    expect(raw_menu != nil, "create raw menu");
+    expect(window.mio_app_set_menu(raw_menu) == 0, "install raw menu");
+    expect(window.mio_app_set_menu(nil) == 0, "clear raw menu");
+    window.mio_menu_destroy(raw_menu);
+    kaku raw_tray = window.mio_tray_create();
+    expect(raw_tray != nil, "create raw tray");
+    window.mio_tray_destroy(raw_tray);
+
+    kaku menu = gui.menu_create();
+    expect(gui.menu_is_valid(menu), "create menu");
+    kaku submenu = gui.menu_add_submenu(menu, "File");
+    expect(gui.menu_is_valid(submenu), "create submenu");
+    expect(gui.menu_add_item(submenu, 7, "Open", "o", 0) == 0, "add menu item");
+    expect(gui.menu_add_separator(submenu) == 0, "add separator");
+    expect(gui.menu_set_item_enabled(submenu, 7, iie) == 0, "disable menu item");
+    expect(gui.menu_set_item_checked(submenu, 7, hai) == 0, "check menu item");
+    expect(gui.app_set_menu(menu) == 0, "install menu");
+    expect(gui.app_clear_menu() == 0, "clear menu");
+
+    kaku tray = gui.tray_create();
+    expect(gui.tray_is_valid(tray), "create tray");
+    expect(gui.tray_set_title(tray, "Mio") == 0, "set tray title");
+    expect(gui.tray_set_tooltip(tray, "Mio CI") == 0, "set tray tooltip");
+    kaku pixel = [uint8(255), uint8(255), uint8(255), uint8(255)];
+    expect(gui.tray_set_icon_rgba(tray, pixel, 1, 1, 4, hai) == 0, "set tray icon");
+    expect(gui.tray_set_menu(tray, menu) == 0, "set tray menu");
+    expect(gui.tray_clear_menu(tray) == 0, "clear tray menu");
+    gui.tray_destroy(tray);
+    gui.menu_destroy(submenu);
+    gui.menu_destroy(menu);
+}
+
+waza check_canvas() -> unit {
+    kaku bad = gui.window_create("", 0, 1, 0);
+    expect(!gui.window_is_valid(bad), "reject invalid window size");
+    gui.window_destroy(bad);
+    expect(gui.window_should_close(bad), "invalid window is closed");
+    expect(gui.window_set_title(bad, "Mio") == gui.WIN_ERR_ARG, "reject invalid title target");
+    expect(gui.window_set_pos(bad, 5, 6) == gui.WIN_ERR_ARG, "reject invalid move target");
+    expect(gui.window_pos_x(bad) == 0 && gui.window_pos_y(bad) == 0, "invalid position");
+    expect(gui.window_width(bad) == 0 && gui.window_height(bad) == 0, "invalid window size");
+    expect(!gui.window_set_always_on_top(bad, hai).always_on_top, "invalid window stays off top");
+    expect(!gui.window_show(bad).visible && !gui.window_hide(bad).visible, "invalid window stays hidden");
+    gui.window_bring_to_front(bad);
+    expect(gui.window_refresh_metrics(bad).width == 0, "invalid window metrics");
+    expect(gui.window_poll_event(bad).kind == gui.EV_NONE, "invalid window has no events");
+    expect(gui.window_surface_handle(bad) == cptr(0), "invalid window has no surface");
+    expect(gui.surface3d_native_handle(gui.surface3d_from_window(bad)) == cptr(0), "invalid 3D surface");
+
+    kaku win = gui.Window { handle: cptr(0), width: 32, height: 24, fb_width: 64, fb_height: 48, scale: 2.0, visible: iie, always_on_top: iie };
+    kaku cv = gui.canvas_sync_window(gui.canvas_create(bad), win);
+    expect(cv.fb.width == 64 && cv.fb.height == 48, "HiDPI backing size");
+    cv = gui.canvas_ensure_scratch(cv, 64, 128);
+    expect(cv.text_scratch.height >= 256, "HiDPI text scratch");
+    gui.canvas_clear(cv, gui.color_rgba(0, 0, 0, 255));
+    kaku red = gui.color_rgba(255, 0, 0, 255);
+    gui.canvas_fill_rect(cv, 1, 1, 2, 2, red);
+    expect(gui.fb_pixel_channel(cv.fb, 5, 5, 0) == 255 && gui.fb_pixel_channel(cv.fb, 6, 6, 0) == 0, "scaled rectangle");
+    gui.canvas_stroke_rect(cv, 4, 4, 4, 4, red);
+    expect(gui.fb_pixel_channel(cv.fb, 8, 8, 0) == 255 && gui.fb_pixel_channel(cv.fb, 11, 11, 0) == 0, "scaled outline");
+    kaku style = gui.style_default();
+    gui.canvas_fill_panel(cv, 1, 10, 8, 8, style);
+    kaku pixel = [uint8(0), uint8(255), uint8(0), uint8(255)];
+    gui.canvas_blit(cv, pixel, 1, 1, 4, 2, 4);
+    expect(gui.fb_pixel_channel(cv.fb, 4, 8, 1) == 255, "scaled blit");
+    expect(gui.canvas_draw_text(cv, "Mio", 1, 1, 10.0, red) > 0, "CoreText raster and blit");
+    kaku step = gui.ui_button(gui.ui_context_new(), cv, gui.button_new(1, 1, 1, 20, 16), "OK", iie);
+    expect(!step.clicked, "idle button is not clicked");
+    gui.fb_gradient_bg(cv.fb, 0, 0, 0, 255, 0, 0);
+    expect(gui.fb_pixel_channel(cv.fb, 0, 0, 0) == 0, "gradient top");
+    gui.fb_blend_pixel(cv.fb, 0, 0, 0, 255, 0, 128);
+    expect(gui.fb_pixel_channel(cv.fb, 0, 0, 1) == 128, "pixel alpha blend");
+    expect(gui.canvas_present(cv, bad) == gui.WIN_ERR_ARG, "reject invalid presentation target");
+}
+
+waza check_software_window() -> unit {
+    kaku win = gui.window_create("Mio ABI smoke", 64, 48, 0);
+    expect(gui.window_is_valid(win), "create AppKit window");
+    expect(!gui.window_should_close(win), "new window is open");
+    expect(gui.window_set_title(win, "Mio CI") == 0, "set title");
+    win = gui.window_refresh_metrics(win);
+    expect(gui.window_width(win) == 64 && gui.window_height(win) == 48, "logical window size");
+    kaku cv = gui.canvas_create(win);
+    gui.canvas_clear(cv, gui.color_rgba(1, 2, 3, 255));
+    kaku result = gui.canvas_present(cv, win);
+    gui.window_destroy(win);
+    expect(result == 0, "present software framebuffer");
+}
+
+check_window_abi();
+check_metal_abi();
+check_menu_and_tray();
+check_canvas();
+check_software_window();

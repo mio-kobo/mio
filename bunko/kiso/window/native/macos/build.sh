@@ -2,7 +2,7 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-OUT="$DIR/build"
+OUT="${1:-$DIR/build}"
 mkdir -p "$OUT"
 
 CFLAGS=(

@@ -2261,6 +2261,10 @@ def follower(args, target):
                 darwin_thread_observe(report, cli, work / "thread-observe")
             else:
                 skipped_darwin_thread_stress(report)
+            code, out, err, seconds = run(report, "window-abi", ["bash", examples_native.GUI_SHIMS / "test.sh",
+                                                              cli, ROOT / "bunko", work / "window-abi"])
+            report.check("mio-test bunko/kiso/window/native/macos", "PASS" if code == 0 else "FAIL",
+                         "native", brief(err or out) if code else "", seconds=round(seconds, 1))
             darwin_c_abi(report, cli, work / "c-abi")
             gpu_c_abi(report, cli, work / "gpu-c-abi")
             darwin_dylib(report, cli)
@@ -2462,7 +2466,7 @@ def summary(args):
         if (args.run_examples or target in getattr(args, "expect_examples", ())) and expected_profile not in ("smoke", "package"):
             checks = {item["name"]: item for item in data["checks"]}
             excluded = examples_native.exclusions(target)
-            names = {"inventory", examples_native.PE_EXECUTION} | examples_native.PROGRAMS.keys() | examples_native.TESTS.keys()
+            names = {"inventory", examples_native.PE_EXECUTION} | examples_native.PROGRAMS.keys() | examples_native.TESTS.keys() | examples_native.GUI_PROGRAMS
             for name in sorted(names):
                 label = "example " + name
                 if label not in checks:
