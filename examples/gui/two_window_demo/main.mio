@@ -5,6 +5,11 @@ yobu "kiso/gui";
 yobu "kiso/string";
 yobu "kiso/window";
 
+// 菜单项 ID（主菜单与托盘菜单复用同一套事件 ID）
+teisu MENU_QUIT       = 1;
+teisu MENU_TOGGLE_TOP = 2;
+teisu MENU_SHOW_MAIN  = 3;
+
 waza digit_str(d: int64) -> string {
     moshi (d == 0) { kaesu "0"; }
     moshi (d == 1) { kaesu "1"; }
@@ -190,6 +195,60 @@ waza main() -> unit {
     kaku top_enabled = hai;
     kaku win2 = create_companion_window(win1, top_enabled);
 
+    // 顶部应用菜单栏（NSMenu / NSApp.mainMenu）
+    kaku main_menu = window.mio_menu_create();
+    kaku app_sub = cptr(0);
+    kaku view_sub = cptr(0);
+    kaku empty_key = string.to_bytes("");
+    moshi (main_menu != cptr(0)) {
+        kaku app_title = string.to_bytes("Mio Demo");
+        app_sub = window.mio_menu_add_submenu(main_menu, app_title, len(app_title));
+        moshi (app_sub != cptr(0)) {
+            kaku show_lbl = string.to_bytes("显示主窗口");
+            window.mio_menu_add_item(app_sub, MENU_SHOW_MAIN, show_lbl, len(show_lbl), empty_key, 0, 0);
+            window.mio_menu_add_separator(app_sub);
+            kaku quit_lbl = string.to_bytes("退出");
+            kaku quit_key = string.to_bytes("q");
+            window.mio_menu_add_item(app_sub, MENU_QUIT, quit_lbl, len(quit_lbl), quit_key, len(quit_key), window.MIO_MOD_SUPER);
+        }
+
+        kaku view_title = string.to_bytes("视图");
+        view_sub = window.mio_menu_add_submenu(main_menu, view_title, len(view_title));
+        moshi (view_sub != cptr(0)) {
+            kaku top_lbl = string.to_bytes("置顶第二窗口");
+            kaku top_key = string.to_bytes("t");
+            window.mio_menu_add_item(view_sub, MENU_TOGGLE_TOP, top_lbl, len(top_lbl), top_key, len(top_key), window.MIO_MOD_SUPER);
+            kaku init_chk = 0;
+            moshi (top_enabled) { init_chk = 1; }
+            window.mio_menu_set_item_checked(view_sub, MENU_TOGGLE_TOP, init_chk);
+        }
+        window.mio_app_set_menu(main_menu);
+    }
+
+    // 右上角系统状态栏托盘（NSStatusItem，复用菜单句柄与 MIO_EV_MENU_ITEM）
+    kaku tray = window.mio_tray_create();
+    kaku tray_menu = window.mio_menu_create();
+    moshi (tray != cptr(0) && tray_menu != cptr(0)) {
+        kaku tray_title = string.to_bytes("✦ Mio");
+        kaku tray_tip = string.to_bytes("Mio GUI Phase 2 双窗口控制台");
+        window.mio_tray_set_title(tray, tray_title, len(tray_title));
+        window.mio_tray_set_tooltip(tray, tray_tip, len(tray_tip));
+
+        kaku t_top = string.to_bytes("置顶第二窗口");
+        window.mio_menu_add_item(tray_menu, MENU_TOGGLE_TOP, t_top, len(t_top), empty_key, 0, 0);
+        kaku t_chk = 0;
+        moshi (top_enabled) { t_chk = 1; }
+        window.mio_menu_set_item_checked(tray_menu, MENU_TOGGLE_TOP, t_chk);
+
+        kaku t_show = string.to_bytes("显示主窗口");
+        window.mio_menu_add_item(tray_menu, MENU_SHOW_MAIN, t_show, len(t_show), empty_key, 0, 0);
+        window.mio_menu_add_separator(tray_menu);
+        kaku t_quit = string.to_bytes("退出");
+        window.mio_menu_add_item(tray_menu, MENU_QUIT, t_quit, len(t_quit), empty_key, 0, 0);
+
+        window.mio_tray_set_menu(tray, tray_menu);
+    }
+
     kaku fb1 = gui.fb_create(main_w, main_h);
     kaku fb2 = gui.fb_create(360, 190);
     kaku text_scratch = gui.fb_create(460, 32);
@@ -217,9 +276,30 @@ waza main() -> unit {
                 moshi (nw > 0 && nh > 0 && (nw != fb1.width || nh != fb1.height)) {
                     fb1 = gui.fb_create(nw, nh);
                 }
+            } sore { moshi (ev1 == window.MIO_EV_MENU_ITEM) {
+                kaku mid1 = window.mio_event_key(win1);
+                moshi (mid1 == MENU_QUIT) {
+                    running = iie;
+                } sore { moshi (mid1 == MENU_TOGGLE_TOP) {
+                    top_enabled = !top_enabled;
+                    kaku mflag1 = 0;
+                    moshi (top_enabled) { mflag1 = 1; }
+                    moshi (win2 != cptr(0)) {
+                        window.mio_window_set_always_on_top(win2, mflag1);
+                    }
+                    moshi (main_menu != cptr(0)) {
+                        window.mio_menu_set_item_checked(main_menu, MENU_TOGGLE_TOP, mflag1);
+                    }
+                    moshi (tray_menu != cptr(0)) {
+                        window.mio_menu_set_item_checked(tray_menu, MENU_TOGGLE_TOP, mflag1);
+                    }
+                } sore { moshi (mid1 == MENU_SHOW_MAIN) {
+                    window.mio_window_set_always_on_top(win1, 1);
+                    window.mio_window_set_always_on_top(win1, 0);
+                } } }
             } sore {
                 ui = gui.ui_handle_event(ui, poll_to_gui_event(win1, ev1));
-            } } }
+            } } } }
             ev1 = window.mio_window_poll_event(win1);
         }
 
@@ -241,9 +321,29 @@ waza main() -> unit {
                         fb2 = gui.fb_create(nw2, nh2);
                     }
                     ev2 = window.mio_window_poll_event(win2);
+                } sore { moshi (ev2 == window.MIO_EV_MENU_ITEM) {
+                    kaku mid2 = window.mio_event_key(win2);
+                    moshi (mid2 == MENU_QUIT) {
+                        running = iie;
+                    } sore { moshi (mid2 == MENU_TOGGLE_TOP) {
+                        top_enabled = !top_enabled;
+                        kaku mflag2 = 0;
+                        moshi (top_enabled) { mflag2 = 1; }
+                        window.mio_window_set_always_on_top(win2, mflag2);
+                        moshi (main_menu != cptr(0)) {
+                            window.mio_menu_set_item_checked(main_menu, MENU_TOGGLE_TOP, mflag2);
+                        }
+                        moshi (tray_menu != cptr(0)) {
+                            window.mio_menu_set_item_checked(tray_menu, MENU_TOGGLE_TOP, mflag2);
+                        }
+                    } sore { moshi (mid2 == MENU_SHOW_MAIN) {
+                        window.mio_window_set_always_on_top(win1, 1);
+                        window.mio_window_set_always_on_top(win1, 0);
+                    } } }
+                    ev2 = window.mio_window_poll_event(win2);
                 } sore {
                     ev2 = window.mio_window_poll_event(win2);
-                } } }
+                } } } }
             }
             moshi (win2 != cptr(0) && window.mio_window_should_close(win2) != 0) {
                 window.mio_window_destroy(win2);
@@ -258,10 +358,16 @@ waza main() -> unit {
         moshi (step_top.clicked) {
             click_count = click_count + 1;
             top_enabled = !top_enabled;
+            kaku flag = 0;
+            moshi (top_enabled) { flag = 1; }
             moshi (win2 != cptr(0)) {
-                kaku flag = 0;
-                moshi (top_enabled) { flag = 1; }
                 window.mio_window_set_always_on_top(win2, flag);
+            }
+            moshi (main_menu != cptr(0)) {
+                window.mio_menu_set_item_checked(main_menu, MENU_TOGGLE_TOP, flag);
+            }
+            moshi (tray_menu != cptr(0)) {
+                window.mio_menu_set_item_checked(tray_menu, MENU_TOGGLE_TOP, flag);
             }
         }
 
@@ -313,7 +419,7 @@ waza main() -> unit {
         }
         draw_button(fb1, text_scratch, btn_reset_win2, reset_btn_text, iie);
 
-        draw_text(fb1, text_scratch, "提示：拖动副窗口观察坐标变化，按 Esc 退出。", 12.0, 100, 116, 139, 32, 236);
+        draw_text(fb1, text_scratch, "提示：Cmd+T / 菜单 / 托盘 ✦ Mio 切换置顶，Cmd+Q 或 Esc 退出。", 12.0, 100, 116, 139, 32, 236);
         window.mio_window_present_rgba(win1, fb1.pixels, fb1.width, fb1.height, fb1.stride);
 
         // 渲染副窗口
@@ -346,6 +452,23 @@ waza main() -> unit {
         }
     }
 
+    moshi (tray != cptr(0)) {
+        window.mio_tray_set_menu(tray, cptr(0));
+        window.mio_tray_destroy(tray);
+    }
+    window.mio_app_set_menu(cptr(0));
+    moshi (tray_menu != cptr(0)) {
+        window.mio_menu_destroy(tray_menu);
+    }
+    moshi (view_sub != cptr(0)) {
+        window.mio_menu_destroy(view_sub);
+    }
+    moshi (app_sub != cptr(0)) {
+        window.mio_menu_destroy(app_sub);
+    }
+    moshi (main_menu != cptr(0)) {
+        window.mio_menu_destroy(main_menu);
+    }
     moshi (win2 != cptr(0)) {
         window.mio_window_destroy(win2);
     }
