@@ -51,3 +51,28 @@ waza test_runes_and_invalid_utf8() -> unit {
     testing.expect(error_kind_code(broken.errors[0].kind) == 0, "invalid UTF-8 kind");
     testing.expect(broken.errors[0].position.offset == 1, "invalid UTF-8 offset");
 }
+
+waza test_prefixed_integer_literals() -> unit {
+    kaku src = "0x3B82F6FF 0X3b82_f6ff 0xFF0000FF 0b1010_0101 0B1111 0o755 0O1_0 0x7FFF_FFFF_FFFF_FFFF";
+    kaku result = lex(string.to_bytes(src));
+    testing.expect(len(result.errors) == 0, "prefixed int errors");
+    testing.expect(token_kind_code(result.tokens[0].kind) == 3, "hex token kind");
+    testing.expect(result.tokens[0].literal == "998438655", "hex decimal value");
+    testing.expect(result.tokens[1].literal == "998438655", "hex underscore value");
+    testing.expect(result.tokens[2].literal == "4278190335", "hex exceeds i32");
+    testing.expect(result.tokens[3].literal == "165", "binary underscore value");
+    testing.expect(result.tokens[4].literal == "15", "binary uppercase prefix");
+    testing.expect(result.tokens[5].literal == "493", "octal value");
+    testing.expect(result.tokens[6].literal == "8", "octal underscore value");
+    testing.expect(result.tokens[7].literal == "9223372036854775807", "max int64 hex");
+
+    kaku bad_cases: []string = ["0x", "0b", "0o", "0x1G", "0b102", "0o89", "0x_1", "0x1_", "0x1__2", "0x8000000000000000"];
+    kaku i = 0;
+    aida (i < len(bad_cases)) {
+        kaku broken = lex(string.to_bytes(bad_cases[i]));
+        testing.expect(len(broken.errors) == 1, "bad prefixed int error");
+        testing.expect(error_kind_code(broken.errors[0].kind) == 1, "bad prefixed int kind");
+        testing.expect(token_kind_code(broken.tokens[0].kind) == 0, "bad prefixed int illegal");
+        i = i + 1;
+    }
+}

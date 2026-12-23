@@ -445,8 +445,98 @@ func (l *Lexer) readIdentifier() string {
 	return l.input[start:l.position]
 }
 
+func digitValueForBase(ch byte, base int64) int64 {
+	switch base {
+	case 16:
+		if '0' <= ch && ch <= '9' {
+			return int64(ch - '0')
+		}
+		if 'a' <= ch && ch <= 'f' {
+			return int64(ch-'a') + 10
+		}
+		if 'A' <= ch && ch <= 'F' {
+			return int64(ch-'A') + 10
+		}
+	case 8:
+		if '0' <= ch && ch <= '7' {
+			return int64(ch - '0')
+		}
+	case 2:
+		if ch == '0' || ch == '1' {
+			return int64(ch - '0')
+		}
+	}
+	return -1
+}
+
+func (l *Lexer) readPrefixedInt(start int, base int64) (string, token.Type, bool) {
+	// 跳过 0x/0X/0b/0B/0o/0O 前缀
+	l.readChar()
+	l.readChar()
+	limit := int64(576460752303423487)
+	maxLast := int64(15)
+	if base == 8 {
+		limit = 1152921504606846975
+		maxLast = 7
+	} else if base == 2 {
+		limit = 4611686018427387903
+		maxLast = 1
+	}
+	valid := true
+	overflow := false
+	digitCount := 0
+	prevUnderscore := false
+	var value int64
+	for !l.atEOF() {
+		if l.ch == '_' {
+			if digitCount == 0 || prevUnderscore {
+				valid = false
+			}
+			prevUnderscore = true
+			l.readChar()
+			continue
+		}
+		digit := digitValueForBase(l.ch, base)
+		if digit >= 0 {
+			prevUnderscore = false
+			digitCount++
+			if !overflow {
+				if value > limit || (value == limit && digit > maxLast) {
+					overflow = true
+				} else {
+					value = value*base + digit
+				}
+			}
+			l.readChar()
+			continue
+		}
+		break
+	}
+	if isLetter(l.ch) || isDigit(l.ch) || l.ch == '.' {
+		valid = false
+		for isLetter(l.ch) || isDigit(l.ch) || l.ch == '.' {
+			l.readChar()
+		}
+	}
+	raw := l.input[start:l.position]
+	if digitCount == 0 || prevUnderscore || overflow || !valid {
+		return raw, token.Illegal, false
+	}
+	return strconv.FormatInt(value, 10), token.Integer, true
+}
+
 func (l *Lexer) readNumber() (string, token.Type, bool) {
 	start := l.position
+	if l.ch == '0' {
+		switch l.peekChar() {
+		case 'x', 'X':
+			return l.readPrefixedInt(start, 16)
+		case 'b', 'B':
+			return l.readPrefixedInt(start, 2)
+		case 'o', 'O':
+			return l.readPrefixedInt(start, 8)
+		}
+	}
 	valid := true
 	tokenType := token.Integer
 
