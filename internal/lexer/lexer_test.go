@@ -411,7 +411,7 @@ func TestNumberValidation(t *testing.T) {
 		{"2.5e-4", token.Float, "2.5e-4"},
 		{"1.", token.Illegal, "1."},
 		{"1e", token.Illegal, "1e"},
-		{"0xFF", token.Illegal, "0xFF"},
+		{"0xFF", token.Integer, "255"},
 	}
 
 	for _, tt := range tests {

@@ -171,7 +171,117 @@ waza read_identifier(scanner: Scanner, start: Position, version: int64) -> Token
         kind: keyword_kind(literal, version), literal: literal, raw: copy_bytes(scanner.source, start.offset, scanner.offset[0]), start: start, end: position(scanner) };
 }
 
+waza digit_value_for_base(value: uint8, base: int64) -> int64 {
+    moshi (base == 16) {
+        moshi (is_hex(value)) { kaesu hex_value(value); }
+        kaesu -1;
+    }
+    moshi (base == 8) {
+        moshi (value >= uint8(48) && value <= uint8(55)) { kaesu int64(value - uint8(48)); }
+        kaesu -1;
+    }
+    moshi (value == uint8(48) || value == uint8(49)) { kaesu int64(value - uint8(48)); }
+    kaesu -1;
+}
+
+waza int64_to_decimal(value: int64) -> string {
+    moshi (value == 0) { kaesu "0"; }
+    kaku digits = array.with_capacity[uint8](20);
+    kaku n = value;
+    aida (n > 0) {
+        kaku next = n / 10;
+        kaku rem = n - next * 10;
+        array.push(digits, uint8(48 + rem));
+        n = next;
+    }
+    kaku out = array.with_capacity[uint8](len(digits));
+    kaku i = len(digits) - 1;
+    aida (i >= 0) {
+        array.push(out, digits[i]);
+        i = i - 1;
+    }
+    kaku text = string.from_utf8(out);
+    moshi (text != mu) { kaesu text; }
+    kaesu "";
+}
+
+waza read_prefixed_int(scanner: Scanner, start: Position, base: int64) -> Token {
+    // 跳过 0x/0X/0b/0B/0o/0O 前缀
+    advance(scanner);
+    advance(scanner);
+    kaku limit: int64 = 576460752303423487;
+    kaku max_last: int64 = 15;
+    moshi (base == 8) {
+        limit = 1152921504606846975;
+        max_last = 7;
+    }
+    moshi (base == 2) {
+        limit = 4611686018427387903;
+        max_last = 1;
+    }
+    kaku valid = hai;
+    kaku overflow = iie;
+    kaku digit_count: int64 = 0;
+    kaku prev_underscore = iie;
+    kaku value: int64 = 0;
+    aida (!at_eof(scanner)) {
+        kaku ch = current(scanner);
+        moshi (ch == uint8(95)) {
+            moshi (digit_count == 0 || prev_underscore) { valid = iie; }
+            prev_underscore = hai;
+            advance(scanner);
+            tsuzuku;
+        }
+        kaku digit = digit_value_for_base(ch, base);
+        moshi (digit >= 0) {
+            prev_underscore = iie;
+            digit_count = digit_count + 1;
+            moshi (!overflow) {
+                moshi (value > limit || (value == limit && digit > max_last)) {
+                    overflow = hai;
+                } sore {
+                    value = value * base + digit;
+                }
+            }
+            advance(scanner);
+            tsuzuku;
+        }
+        nukeru;
+    }
+    moshi (is_letter(current(scanner)) || is_digit(current(scanner)) || current(scanner) == uint8(46)) {
+        valid = iie;
+        aida (is_letter(current(scanner)) || is_digit(current(scanner)) || current(scanner) == uint8(46)) {
+            advance(scanner);
+        }
+    }
+    kaku raw = copy_bytes(scanner.source, start.offset, scanner.offset[0]);
+    moshi (digit_count == 0 || prev_underscore || overflow || !valid) {
+        add_error(scanner, ErrorKind.InvalidNumber(), start, start.offset, scanner.offset[0]);
+        kaesu Token {
+            kind: TokenKind.Illegal(),
+            literal: source_text(scanner.source, start.offset, scanner.offset[0]),
+            raw: raw,
+            start: start,
+            end: position(scanner)
+        };
+    }
+    // 词法阶段转为十进制字符串放入现有 Integer Token，下游阶段零改动
+    kaesu Token {
+        kind: TokenKind.Integer(),
+        literal: int64_to_decimal(value),
+        raw: raw,
+        start: start,
+        end: position(scanner)
+    };
+}
+
 waza read_number(scanner: Scanner, start: Position) -> Token {
+    moshi (current(scanner) == uint8(48)) {
+        kaku prefix = peek(scanner);
+        moshi (prefix == uint8(120) || prefix == uint8(88)) { kaesu read_prefixed_int(scanner, start, 16); }
+        moshi (prefix == uint8(98) || prefix == uint8(66)) { kaesu read_prefixed_int(scanner, start, 2); }
+        moshi (prefix == uint8(111) || prefix == uint8(79)) { kaesu read_prefixed_int(scanner, start, 8); }
+    }
     kaku valid = hai;
     kaku floating = iie;
     aida (is_digit(current(scanner))) { advance(scanner); }
