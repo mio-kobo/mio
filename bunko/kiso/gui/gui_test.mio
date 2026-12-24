@@ -1,0 +1,315 @@
+yobu "kiso/testing";
+
+waza test_event_constants_and_encoding() -> unit {
+    testing.expect(EV_NONE == 0 && EV_CLOSE == 1 && EV_RESIZE == 2, "lifecycle event ids");
+    testing.expect(EV_KEY_DOWN == 3 && EV_KEY_UP == 4, "key event ids");
+    testing.expect(EV_MOUSE_MOVE == 5 && EV_MOUSE_DOWN == 6 && EV_MOUSE_UP == 7 && EV_SCROLL == 8, "mouse event ids");
+    testing.expect(EV_FOCUS == 9, "focus event id");
+    testing.expect(EV_MENU_ITEM == 10, "menu_item event id");
+
+    testing.expect(WIN_OK == 0 && WIN_ERR_CREATE == -1 && WIN_ERR_ARG == -2, "error codes ok/create/arg");
+    testing.expect(WIN_ERR_NO_GPU == -3 && WIN_ERR_UNSUPPORTED == -4, "error codes nogpu/unsupported");
+
+    testing.expect(event_name(EV_CLOSE) == "close", "close event name");
+    testing.expect(event_name(EV_SCROLL) == "scroll", "scroll event name");
+    testing.expect(event_name(EV_MENU_ITEM) == "menu_item", "menu_item event name");
+    testing.expect(event_name(99) == "unknown", "unknown event name");
+
+    testing.expect(is_key_event(EV_KEY_DOWN) && !is_key_event(EV_MOUSE_MOVE), "is_key_event");
+    testing.expect(is_mouse_event(EV_MOUSE_DOWN) && is_mouse_event(EV_SCROLL) && !is_mouse_event(EV_CLOSE), "is_mouse_event");
+    testing.expect(!is_key_event(EV_MENU_ITEM) && !is_mouse_event(EV_MENU_ITEM), "menu_item is neither key nor mouse");
+
+    kaku code = encode_event_code(EV_KEY_DOWN, 49, MOD_SHIFT + MOD_SUPER);
+    testing.expect(code == 3 * 65536 + 9 * 256 + 49, "compact event encoding");
+    kaku menu_code = encode_event_code(EV_MENU_ITEM, 42, 0);
+    testing.expect(menu_code == 10 * 65536 + 42, "menu_item event encoding");
+
+    kaku ev = event_none();
+    testing.expect(ev.kind == EV_NONE && ev.key == 0 && ev.button == 0, "event_none defaults");
+}
+
+waza test_fb_clear_and_set_pixel() -> unit {
+    kaku fb = fb_create(8, 6);
+    testing.expect(fb_is_valid(fb), "valid framebuffer");
+    testing.expect(fb.stride == 32 && len(fb.pixels) == 192, "framebuffer dimensions");
+
+    fb_clear(fb, 10, 20, 30, 255);
+    testing.expect(fb_pixel_channel(fb, 0, 0, 0) == 10, "clear R");
+    testing.expect(fb_pixel_channel(fb, 7, 5, 1) == 20, "clear G");
+    testing.expect(fb_pixel_channel(fb, 4, 3, 2) == 30, "clear B");
+    testing.expect(fb_pixel_channel(fb, 4, 3, 3) == 255, "clear A");
+
+    fb_set_pixel(fb, 2, 3, 300, -5, 128, 200);
+    testing.expect(fb_pixel_channel(fb, 2, 3, 0) == 255, "clamp high R");
+    testing.expect(fb_pixel_channel(fb, 2, 3, 1) == 0, "clamp low G");
+    testing.expect(fb_pixel_channel(fb, 2, 3, 2) == 128, "normal B");
+    testing.expect(fb_pixel_channel(fb, 2, 3, 3) == 200, "normal A");
+}
+
+waza test_fb_bounds_guards() -> unit {
+    kaku bad = fb_create(0, 10);
+    testing.expect(!fb_is_valid(bad), "zero width invalid");
+    kaku bad2 = fb_create(-4, -4);
+    testing.expect(!fb_is_valid(bad2), "negative dims invalid");
+
+    kaku fb = fb_create(4, 4);
+    fb_clear(fb, 1, 2, 3, 255);
+    fb_set_pixel(fb, -1, 0, 255, 255, 255, 255);
+    fb_set_pixel(fb, 4, 0, 255, 255, 255, 255);
+    fb_set_pixel(fb, 0, -1, 255, 255, 255, 255);
+    fb_set_pixel(fb, 0, 4, 255, 255, 255, 255);
+    fb_fill_rect(fb, -10, -10, 5, 5, 255, 0, 0, 255);
+    testing.expect(fb_pixel_channel(fb, 0, 0, 0) == 1, "out-of-bounds guards preserved pixel");
+    testing.expect(fb_pixel_channel(fb, 4, 0, 0) == -1, "out-of-bounds read returns -1");
+}
+
+waza test_fb_rect_line_and_blend() -> unit {
+    kaku fb = fb_create(10, 10);
+    fb_clear(fb, 0, 0, 0, 255);
+
+    // 不透明填充矩形并裁剪越界部分
+    fb_fill_rect(fb, 8, 8, 5, 5, 200, 100, 50, 255);
+    testing.expect(fb_pixel_channel(fb, 9, 9, 0) == 200, "rect clipped fill inside");
+    testing.expect(fb_pixel_channel(fb, 7, 7, 0) == 0, "rect outside unchanged");
+
+    // 半透明混色：128/255 白色叠加黑色约 128
+    fb_fill_rect(fb, 1, 1, 2, 2, 255, 0, 0, 128);
+    kaku br = fb_pixel_channel(fb, 1, 1, 0);
+    testing.expect(br >= 127 && br <= 129, "alpha blend red ~128");
+    testing.expect(fb_pixel_channel(fb, 1, 1, 3) == 255, "alpha blend keeps opaque dst");
+
+    // 画线覆盖起点、中点、终点
+    fb_draw_line(fb, 0, 0, 5, 5, 0, 255, 0, 255);
+    testing.expect(fb_pixel_channel(fb, 0, 0, 1) == 255, "line start");
+    testing.expect(fb_pixel_channel(fb, 3, 3, 1) == 255, "line mid");
+    testing.expect(fb_pixel_channel(fb, 5, 5, 1) == 255, "line end");
+}
+
+waza test_fb_stroke_rect_and_panel() -> unit {
+    kaku fb = fb_create(8, 8);
+    fb_clear(fb, 255, 255, 255, 255);
+
+    // 1px 直角边框，半透明时四角不应被重复叠加
+    fb_stroke_rect(fb, 1, 1, 4, 4, 0, 0, 0, 128);
+    kaku corner_r = fb_pixel_channel(fb, 1, 1, 0);
+    kaku edge_r = fb_pixel_channel(fb, 2, 1, 0);
+    testing.expect(corner_r == edge_r, "stroke corners not double-blended");
+    testing.expect(fb_pixel_channel(fb, 2, 2, 0) == 255, "stroke interior untouched");
+    testing.expect(fb_pixel_channel(fb, 0, 0, 0) == 255, "stroke outside untouched");
+
+    // 1x1 边框与越界裁剪不崩溃
+    fb_stroke_rect(fb, 7, 7, 1, 1, 200, 100, 50, 255);
+    testing.expect(fb_pixel_channel(fb, 7, 7, 0) == 200, "1x1 stroke pixel");
+    fb_stroke_rect(fb, -2, -2, 3, 3, 10, 20, 30, 255);
+    testing.expect(fb_pixel_channel(fb, 0, 0, 0) == 10, "clipped stroke bottom-right corner");
+
+    // 0px 直角面板：背景 + 边框
+    fb_fill_panel(fb, 2, 2, 4, 4, 248, 250, 252, 255, 203, 213, 225, 255);
+    testing.expect(fb_pixel_channel(fb, 2, 2, 0) == 203, "panel border R");
+    testing.expect(fb_pixel_channel(fb, 3, 3, 0) == 248, "panel bg R");
+}
+
+waza test_fb_blit_premul_rgba() -> unit {
+    kaku dst = fb_create(6, 6);
+    fb_clear(dst, 100, 100, 100, 255);
+
+    kaku src = fb_create(2, 2);
+    // (0,0) 透明；(1,0) 不透明红；(0,1) 半透明预乘蓝 (0,0,128,128)
+    fb_set_pixel(src, 1, 0, 255, 0, 0, 255);
+    fb_set_pixel(src, 0, 1, 0, 0, 128, 128);
+
+    fb_blit_premul_rgba(dst, src.pixels, 2, 2, src.stride, 2, 2);
+    testing.expect(fb_pixel_channel(dst, 2, 2, 0) == 100, "transparent src preserved dst");
+    testing.expect(fb_pixel_channel(dst, 3, 2, 0) == 255, "opaque src replaced dst");
+    kaku blended_b = fb_pixel_channel(dst, 2, 3, 2);
+    testing.expect(blended_b >= 176 && blended_b <= 179, "premul alpha blend B ~177");
+}
+
+waza test_point_in_rect_bounds() -> unit {
+    kaku r = rect_new(10, 20, 100, 50);
+    testing.expect(point_in_rect(r, 10, 20), "top-left inside");
+    testing.expect(point_in_rect(r, 109, 69), "bottom-right inside");
+    testing.expect(!point_in_rect(r, 9, 20), "left outside");
+    testing.expect(!point_in_rect(r, 10, 19), "top outside");
+    testing.expect(!point_in_rect(r, 110, 69), "right edge exclusive");
+    testing.expect(!point_in_rect(r, 109, 70), "bottom edge exclusive");
+
+    kaku empty = rect_new(0, 0, 0, 10);
+    testing.expect(!point_in_rect(empty, 0, 0), "zero width rect always false");
+    kaku neg = rect_new(0, 0, 10, -5);
+    testing.expect(!point_in_rect(neg, 0, 0), "negative height rect always false");
+}
+
+waza test_button_state_machine() -> unit {
+    kaku b = button_new(1, 10, 10, 80, 30);
+    testing.expect(b.state == BTN_NORMAL, "initial normal");
+
+    // hover
+    b = button_update(b, 20, 20, iie, iie, iie);
+    testing.expect(b.state == BTN_HOVER, "hover inside");
+
+    // press
+    b = button_update(b, 20, 20, hai, hai, iie);
+    testing.expect(b.state == BTN_PRESSED && b.focused, "pressed and focused");
+
+    // release inside -> click
+    b = button_update(b, 20, 20, iie, iie, hai);
+    testing.expect(b.state == BTN_CLICKED, "clicked on release inside");
+
+    // press then leave -> canceled
+    b = button_update(b, 20, 20, hai, hai, iie);
+    testing.expect(b.state == BTN_PRESSED, "pressed again");
+    b = button_update(b, 200, 200, hai, iie, iie);
+    testing.expect(b.state == BTN_NORMAL, "canceled when leaving while pressed");
+    b = button_update(b, 200, 200, iie, iie, hai);
+    testing.expect(b.state == BTN_NORMAL, "release outside stays normal");
+}
+
+waza test_ui_context_multi_button_routing() -> unit {
+    kaku ctx = ui_context_new();
+    kaku b1 = button_new(1, 10, 10, 100, 40);
+    kaku b2 = button_new(2, 120, 10, 100, 40);
+
+    // 帧1：按下 b1
+    ctx = ui_begin_frame(ctx);
+    ctx = ui_handle_event(ctx, Event { kind: EV_MOUSE_DOWN, key: 0, x: 30.0, y: 20.0, dx: 0.0, dy: 0.0, button: 1, mods: 0, w: 0, h: 0 });
+    kaku s1 = ui_step_button(ctx, b1);
+    ctx = s1.ctx;
+    b1 = s1.btn;
+    kaku s2 = ui_step_button(ctx, b2);
+    ctx = s2.ctx;
+    b2 = s2.btn;
+    testing.expect(b1.state == BTN_PRESSED && ctx.active_id == 1 && ctx.focus_id == 1, "b1 active and focused");
+    testing.expect(b2.state == BTN_NORMAL && !s2.clicked, "b2 unaffected");
+
+    // 帧2：按住拖动到 b2 上抬起，不应触发 b1 或 b2 的 click
+    ctx = ui_begin_frame(ctx);
+    ctx = ui_handle_event(ctx, Event { kind: EV_MOUSE_UP, key: 0, x: 150.0, y: 20.0, dx: 0.0, dy: 0.0, button: 1, mods: 0, w: 0, h: 0 });
+    s1 = ui_step_button(ctx, b1);
+    ctx = s1.ctx;
+    b1 = s1.btn;
+    s2 = ui_step_button(ctx, b2);
+    ctx = s2.ctx;
+    b2 = s2.btn;
+    testing.expect(!s1.clicked && !s2.clicked && ctx.active_id == 0, "drag-out release cancels both");
+
+    // 帧3：在 b2 上完整按下并抬起，焦点切到 b2
+    ctx = ui_begin_frame(ctx);
+    ctx = ui_handle_event(ctx, Event { kind: EV_MOUSE_DOWN, key: 0, x: 150.0, y: 20.0, dx: 0.0, dy: 0.0, button: 1, mods: 0, w: 0, h: 0 });
+    s1 = ui_step_button(ctx, b1);
+    ctx = s1.ctx;
+    b1 = s1.btn;
+    s2 = ui_step_button(ctx, b2);
+    ctx = s2.ctx;
+    b2 = s2.btn;
+    testing.expect(b2.state == BTN_PRESSED && ctx.focus_id == 2 && b2.focused, "focus moved to b2");
+
+    ctx = ui_begin_frame(ctx);
+    ctx = ui_handle_event(ctx, Event { kind: EV_MOUSE_UP, key: 0, x: 150.0, y: 20.0, dx: 0.0, dy: 0.0, button: 1, mods: 0, w: 0, h: 0 });
+    s1 = ui_step_button(ctx, b1);
+    ctx = s1.ctx;
+    b1 = s1.btn;
+    s2 = ui_step_button(ctx, b2);
+    ctx = s2.ctx;
+    b2 = s2.btn;
+    testing.expect(!b1.focused, "b1 lost focus on next frame");
+    testing.expect(s2.clicked && b2.state == BTN_CLICKED && ctx.active_id == 0, "b2 clicked cleanly");
+}
+
+waza test_color_tokens_and_u32_decode() -> unit {
+    kaku bg = rgba_u32(COLOR_BG);
+    testing.expect(bg.r == 248 && bg.g == 250 && bg.b == 252 && bg.a == 255, "COLOR_BG decode");
+    testing.expect(color_to_u32(bg) == COLOR_BG, "COLOR_BG roundtrip");
+
+    kaku pri = color_from_token(COLOR_PRIMARY);
+    testing.expect(pri.r == 37 && pri.g == 99 && pri.b == 235 && pri.a == 255, "COLOR_PRIMARY decode");
+
+    kaku trans = rgba_u32(COLOR_TRANSPARENT);
+    testing.expect(trans.r == 0 && trans.g == 0 && trans.b == 0 && trans.a == 0, "COLOR_TRANSPARENT decode");
+
+    // rgb_u32: 0x2563EB = 2450411
+    kaku rgb = rgb_u32(2450411);
+    testing.expect(rgb.r == 37 && rgb.g == 99 && rgb.b == 235 && rgb.a == 255, "rgb_u32 decode");
+
+    kaku neg = rgba_u32(-10);
+    testing.expect(neg.r == 0 && neg.g == 0 && neg.b == 0 && neg.a == 0, "negative packed clamped to 0");
+
+    kaku clamped = color_rgba(300, -1, 128, 999);
+    testing.expect(clamped.r == 255 && clamped.g == 0 && clamped.b == 128 && clamped.a == 255, "color_rgba clamp");
+
+    kaku opaque = color_rgb(15, 23, 42);
+    testing.expect(opaque.r == 15 && opaque.g == 23 && opaque.b == 42 && opaque.a == 255, "color_rgb alpha 255");
+}
+
+waza test_style_presets_and_button_states() -> unit {
+    kaku panel = style_panel();
+    testing.expect(color_to_u32(panel.fill) == COLOR_PANEL, "panel fill token");
+    testing.expect(color_to_u32(panel.border) == COLOR_BORDER, "panel border token");
+    testing.expect(color_to_u32(panel.text) == COLOR_TEXT, "panel text token");
+    testing.expect(panel.border_width == BORDER_WIDTH_DEFAULT && panel.radius == RADIUS_NONE, "panel border/radius");
+    testing.expect(panel.font_size == FONT_SIZE_BODY, "panel font size");
+
+    kaku btn_acc = style_button(hai, BTN_NORMAL);
+    testing.expect(color_to_u32(btn_acc.fill) == COLOR_PRIMARY, "accent normal fill");
+    testing.expect(color_to_u32(btn_acc.text) == COLOR_TEXT_INVERSE, "accent normal text");
+
+    kaku btn_acc_h = style_button(hai, BTN_HOVER);
+    testing.expect(color_to_u32(btn_acc_h.fill) == COLOR_PRIMARY_HOVER, "accent hover fill");
+
+    kaku btn_acc_p = style_button(hai, BTN_PRESSED);
+    testing.expect(color_to_u32(btn_acc_p.fill) == COLOR_PRIMARY_PRESSED, "accent pressed fill");
+
+    kaku btn_sec_h = style_button(iie, BTN_HOVER);
+    testing.expect(color_to_u32(btn_sec_h.fill) == COLOR_SURFACE_HOVER, "secondary hover fill");
+    testing.expect(color_to_u32(btn_sec_h.border) == COLOR_BORDER_HOVER, "secondary hover border");
+
+    kaku btn_sec_p = style_button(iie, BTN_PRESSED);
+    testing.expect(color_to_u32(btn_sec_p.fill) == COLOR_SURFACE_PRESSED, "secondary pressed fill");
+    testing.expect(color_to_u32(btn_sec_p.border) == COLOR_BORDER_PRESSED, "secondary pressed border");
+}
+
+waza test_hidpi_scale_and_rect_helpers() -> unit {
+    testing.expect(normalize_scale(0.0) == 1.0, "zero scale falls back to 1.0");
+    testing.expect(normalize_scale(-2.0) == 1.0, "negative scale falls back to 1.0");
+    testing.expect(normalize_scale(2.0) == 2.0, "valid retina scale kept");
+
+    testing.expect(scale_px(10, 2.0) == 20, "scale_px 2x");
+    testing.expect(scale_px(10, 1.5) == 15, "scale_px 1.5x");
+    testing.expect(scale_px(10, 0.0) == 10, "scale_px fallback 1x");
+    testing.expect(scale_px(-10, 2.0) == -20, "scale_px negative");
+
+    testing.expect(scale_f64(14.0, 2.0) == 28.0, "scale_f64 2x");
+    testing.expect(scale_f64(14.0, -1.0) == 14.0, "scale_f64 fallback 1x");
+
+    testing.expect(resolve_fb_dim(1040, 520, 2.0) == 1040, "native fb dim preferred");
+    testing.expect(resolve_fb_dim(0, 520, 2.0) == 1040, "fallback scaled logical dim");
+    testing.expect(resolve_fb_dim(-1, 520, 0.0) == 520, "fallback 1x logical dim");
+
+    kaku r = rect_new(10, 20, 100, 40);
+    testing.expect(rect_contains(r, 10, 20) && !rect_contains(r, 110, 20), "rect_contains bounds");
+    kaku sr = rect_scale(r, 2.0);
+    testing.expect(sr.x == 20 && sr.y == 40 && sr.w == 200 && sr.h == 80, "rect_scale 2x");
+}
+
+waza test_event_helpers_and_null_handles() -> unit {
+    kaku none = event_none();
+    testing.expect(event_is_none(none) && !event_is_close(none), "event_is_none");
+
+    kaku ev_menu = Event { kind: EV_MENU_ITEM, key: 7, x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, button: 0, mods: 0, w: 0, h: 0 };
+    testing.expect(event_is_menu_item(ev_menu) && event_menu_id(ev_menu) == 7, "menu item id");
+    testing.expect(event_menu_id(none) == 0, "non-menu item id is 0");
+
+    kaku ev_key = Event { kind: EV_KEY_DOWN, key: KEY_ESC, x: 12.8, y: 34.2, dx: 0.0, dy: 0.0, button: 0, mods: 0, w: 640, h: 480 };
+    testing.expect(event_is_key_down(ev_key, KEY_ESC), "key down esc");
+    testing.expect(event_mouse_x(ev_key) == 12 && event_mouse_y(ev_key) == 34, "mouse int getters");
+    testing.expect(event_width(ev_key) == 640 && event_height(ev_key) == 480, "size getters");
+
+    kaku ev_resize = Event { kind: EV_RESIZE, key: 0, x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, button: 0, mods: 0, w: 800, h: 600 };
+    testing.expect(event_is_resize(ev_resize), "event_is_resize");
+
+    kaku w = window_none();
+    testing.expect(!window_is_valid(w) && window_scale(w) == 1.0, "window_none invalid with scale 1.0");
+    testing.expect(!menu_is_valid(Menu { handle: cptr(0) }), "empty menu invalid");
+    testing.expect(!tray_is_valid(Tray { handle: cptr(0) }), "empty tray invalid");
+    testing.expect(!surface3d_is_valid(Surface3D { window_handle: cptr(0), native_surface: cptr(0), width: 0, height: 0, scale: 1.0 }), "empty surface3d invalid");
+}

@@ -28,6 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PLATFORMS = ("darwin-arm64", "linux-amd64", "windows-amd64")
 COVERAGE_FILE = Path(__file__).with_name("bunko_matrix_coverage.json")
+WINDOW_ABI_UNIT = "mio-test bunko/kiso/window/native/macos"
 # Compiler/runtime implementation packages (code generators, object formats, collector, ABI) live under bunko/ but are
 # toolchain internals, not the user library; they are listed with their coverage but --check does not require it.
 INTERNAL_PREFIXES = ("kiso/aot/", "kiso/runtime/")
@@ -81,6 +82,9 @@ def test_units():
         for package in sorted({p.parent for p in (ROOT / top).rglob("*_test.mio")}):
             text = "\n".join(p.read_text(encoding="utf-8") for p in sorted(package.glob("*_test.mio")))
             units.append(("mio-test " + package.relative_to(ROOT).as_posix(), "package", package, text))
+    # 该测试由 native_platforms.py 显式链接 AppKit / Metal 后执行。
+    shim = ROOT / "bunko/kiso/window/native/macos/abi_smoke.mio"
+    units.append((WINDOW_ABI_UNIT, "case", shim, shim.read_text(encoding="utf-8")))
     for suite, folder in (("native-differential", "tests/native-differential/cases"), ("runtime-abi-contract", "tests/runtime-abi/cases")):
         for case in sorted((ROOT / folder).glob("*.mio")):
             units.append(("%s %s" % (suite, case.stem), "case", case, case.read_text(encoding="utf-8")))
@@ -106,12 +110,18 @@ def build_inventory():
         for name in info["functions"]:
             key = "%s.%s" % (module, name)
             units_for = sorted(set(covering[name]) | {"protocol " + p for p in protocols.get(key, [])})
+            target_limits = dict(unsupported.get(key, unsupported.get(module + ".*", {})))
+            if units_for == [WINDOW_ABI_UNIT]:
+                # 仍要求 Darwin ARM64 通过真实链接测试，其余平台无该后端。
+                for target in PLATFORMS:
+                    if target != "darwin-arm64":
+                        target_limits[target] = "AppKit / Metal 窗口后端仅支持 Darwin ARM64。"
             rows.append({
                 "module": module,
                 "function": name,
                 "library": not module.startswith(INTERNAL_PREFIXES),
                 "tests": units_for,
-                "unsupported": unsupported.get(key, unsupported.get(module + ".*", {})),
+                "unsupported": target_limits,
                 "not_testable": not_testable.get(key, ""),
             })
     return rows
