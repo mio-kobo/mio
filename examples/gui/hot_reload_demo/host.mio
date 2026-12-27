@@ -1,0 +1,524 @@
+// GUI 热重载最小原型 Host（L1 kiso/gui + kiso/ffi/darwin）
+// 架构：Host 持有窗口、L1 Canvas 与跨重载状态；UI 插件为无状态纯标量 .dylib。
+// 每次检测到 /tmp/mio_hot_ui.gen 更新后，拷贝 dylib 到新路径绕开 macOS dlopen 缓存，
+// 校验所有 mio_ 导出符号与 mio_module_abi_version 后再原子切换句柄。
+
+yobu "kiso/ffi/darwin";
+yobu "kiso/fs";
+yobu "kiso/gui";
+yobu "kiso/os";
+yobu "kiso/string";
+
+teisu PLUGIN_SOURCE_DYLIB = "/tmp/mio_hot_ui.dylib";
+teisu PLUGIN_GEN_FILE     = "/tmp/mio_hot_ui.gen";
+teisu PLUGIN_COPY_PREFIX  = "/tmp/mio_hot_ui_gen_";
+teisu PLUGIN_COPY_SUFFIX  = ".dylib";
+
+teisu WIN_W = 560;
+teisu WIN_H = 320;
+teisu POLL_INTERVAL_MS = 150;
+teisu SMOKE_TIMEOUT_MS = 10000;
+
+kata PluginHandle {
+    valid: bool;
+    gen: int64;
+    lib: darwin.Library?;
+    fn_version: darwin.Function?;
+    fn_bg_color: darwin.Function?;
+    fn_panel_color: darwin.Function?;
+    fn_accent_color: darwin.Function?;
+    fn_on_click: darwin.Function?;
+    fn_layout_value: darwin.Function?;
+    version: int64;
+    bg_color: int64;
+    panel_color: int64;
+    accent_color: int64;
+    btn_x: int64;
+    btn_y: int64;
+    btn_w: int64;
+    btn_h: int64;
+    font_size: int64;
+    padding: int64;
+    accent_h: int64;
+    radius: int64;
+    error: string;
+}
+
+waza plugin_invalid(err: string) -> PluginHandle {
+    kaesu PluginHandle {
+        valid: iie,
+        gen: 0,
+        lib: mu,
+        fn_version: mu,
+        fn_bg_color: mu,
+        fn_panel_color: mu,
+        fn_accent_color: mu,
+        fn_on_click: mu,
+        fn_layout_value: mu,
+        version: 0,
+        bg_color: gui.COLOR_BG,
+        panel_color: gui.COLOR_PANEL,
+        accent_color: gui.COLOR_PRIMARY,
+        btn_x: 32,
+        btn_y: 186,
+        btn_w: 216,
+        btn_h: 42,
+        font_size: 14,
+        padding: 16,
+        accent_h: 6,
+        radius: 0,
+        error: err
+    };
+}
+
+waza digit_str(d: int64) -> string {
+    moshi (d == 0) { kaesu "0"; }
+    moshi (d == 1) { kaesu "1"; }
+    moshi (d == 2) { kaesu "2"; }
+    moshi (d == 3) { kaesu "3"; }
+    moshi (d == 4) { kaesu "4"; }
+    moshi (d == 5) { kaesu "5"; }
+    moshi (d == 6) { kaesu "6"; }
+    moshi (d == 7) { kaesu "7"; }
+    moshi (d == 8) { kaesu "8"; }
+    kaesu "9";
+}
+
+waza int_to_string(v: int64) -> string {
+    moshi (v == 0) { kaesu "0"; }
+    kaku neg = iie;
+    kaku n = v;
+    moshi (n < 0) {
+        neg = hai;
+        n = -n;
+    }
+    kaku out = "";
+    aida (n > 0) {
+        kaku d = n - (n / 10) * 10;
+        out = string.concat(digit_str(d), out);
+        n = n / 10;
+    }
+    moshi (neg) {
+        out = string.concat("-", out);
+    }
+    kaesu out;
+}
+
+waza parse_gen_bytes(data: []uint8) -> int64 {
+    kaku value = 0;
+    kaku seen = iie;
+    kaku i = 0;
+    aida (i < len(data)) {
+        kaku b = int64(data[i]);
+        moshi (b >= 48 && b <= 57) {
+            value = value * 10 + (b - 48);
+            seen = hai;
+        } sore { moshi (b == 32 || b == 9 || b == 10 || b == 13) {
+            // 忽略空白字符
+            moshi (seen) { kaesu value; }
+        } sore {
+            kaesu -1;
+        } }
+        i = i + 1;
+    }
+    moshi (!seen) { kaesu -1; }
+    kaesu value;
+}
+
+waza read_gen_file(path: string) -> int64 {
+    kaku res = fs.read_all(path);
+    moshi (res.error != mu) { kaesu -1; }
+    kaesu parse_gen_bytes(res.data);
+}
+
+waza copy_path_for_gen(gen: int64) -> string {
+    kaesu string.concat(
+        string.concat(PLUGIN_COPY_PREFIX, int_to_string(gen)),
+        PLUGIN_COPY_SUFFIX
+    );
+}
+
+waza copy_file_atomic(src: string, dst: string) -> string {
+    kaku read_res = fs.read_all(src);
+    moshi (read_res.error != mu || len(read_res.data) == 0) {
+        kaesu "failed to read plugin dylib";
+    }
+    kaku write_res = fs.write_all(dst, read_res.data);
+    moshi (write_res.error != mu) {
+        kaesu "failed to write generation dylib copy";
+    }
+    kaesu "";
+}
+
+waza load_plugin(gen: int64, copy_seq: int64) -> PluginHandle {
+    kaku dst = copy_path_for_gen(copy_seq);
+    kaku copy_err = copy_file_atomic(PLUGIN_SOURCE_DYLIB, dst);
+    moshi (copy_err != "") {
+        kaesu plugin_invalid(copy_err);
+    }
+
+    kaku opened = darwin.open(dst);
+    kaku lib = opened.library;
+    moshi (lib == mu) {
+        kaesu plugin_invalid(string.concat("dlopen failed: ", opened.error));
+    }
+
+    // 绑定并校验全部必需符号（darwin.symbol 自动检查 mio_ 前缀、签名 marker 与 ABI 版本）
+    kaku r_ver = darwin.symbol(lib, "mio_ui_version", darwin.Prototype.Int64());
+    kaku r_bg  = darwin.symbol(lib, "mio_ui_bg_color", darwin.Prototype.Int64());
+    kaku r_pan = darwin.symbol(lib, "mio_ui_panel_color", darwin.Prototype.Int64());
+    kaku r_acc = darwin.symbol(lib, "mio_ui_accent_color", darwin.Prototype.Int64());
+    kaku r_clk = darwin.symbol(lib, "mio_ui_on_click", darwin.Prototype.Int64FromInt64());
+    kaku r_lay = darwin.symbol(lib, "mio_ui_layout_value", darwin.Prototype.Int64FromInt64());
+
+    kaku fn_ver = r_ver.function;
+    kaku fn_bg  = r_bg.function;
+    kaku fn_pan = r_pan.function;
+    kaku fn_acc = r_acc.function;
+    kaku fn_clk = r_clk.function;
+    kaku fn_lay = r_lay.function;
+
+    // 单独判空以触发类型收窄；新库未提交前失败可安全关闭新句柄
+    moshi (fn_ver == mu) { darwin.close(lib); kaesu plugin_invalid("missing or mismatched mio_ui_version"); }
+    moshi (fn_bg == mu)  { darwin.close(lib); kaesu plugin_invalid("missing or mismatched mio_ui_bg_color"); }
+    moshi (fn_pan == mu) { darwin.close(lib); kaesu plugin_invalid("missing or mismatched mio_ui_panel_color"); }
+    moshi (fn_acc == mu) { darwin.close(lib); kaesu plugin_invalid("missing or mismatched mio_ui_accent_color"); }
+    moshi (fn_clk == mu) { darwin.close(lib); kaesu plugin_invalid("missing or mismatched mio_ui_on_click"); }
+    moshi (fn_lay == mu) { darwin.close(lib); kaesu plugin_invalid("missing or mismatched mio_ui_layout_value"); }
+
+    kaku v_res = darwin.invoke_int64(fn_ver);
+    kaku bg_res = darwin.invoke_int64(fn_bg);
+    kaku pan_res = darwin.invoke_int64(fn_pan);
+    kaku acc_res = darwin.invoke_int64(fn_acc);
+    kaku bx = darwin.invoke_int64_1(fn_lay, 0);
+    kaku by = darwin.invoke_int64_1(fn_lay, 1);
+    kaku bw = darwin.invoke_int64_1(fn_lay, 2);
+    kaku bh = darwin.invoke_int64_1(fn_lay, 3);
+    kaku fs_res = darwin.invoke_int64_1(fn_lay, 4);
+    kaku pad_res = darwin.invoke_int64_1(fn_lay, 5);
+    kaku ah_res = darwin.invoke_int64_1(fn_lay, 6);
+    kaku rad_res = darwin.invoke_int64_1(fn_lay, 7);
+
+    moshi (v_res.error != "" || bg_res.error != "" || pan_res.error != "" || acc_res.error != "") {
+        darwin.close(lib);
+        kaesu plugin_invalid("failed to invoke plugin metadata");
+    }
+
+    kaesu PluginHandle {
+        valid: hai,
+        gen: gen,
+        lib: lib,
+        fn_version: fn_ver,
+        fn_bg_color: fn_bg,
+        fn_panel_color: fn_pan,
+        fn_accent_color: fn_acc,
+        fn_on_click: fn_clk,
+        fn_layout_value: fn_lay,
+        version: v_res.value,
+        bg_color: bg_res.value,
+        panel_color: pan_res.value,
+        accent_color: acc_res.value,
+        btn_x: bx.value,
+        btn_y: by.value,
+        btn_w: bw.value,
+        btn_h: bh.value,
+        font_size: fs_res.value,
+        padding: pad_res.value,
+        accent_h: ah_res.value,
+        radius: rad_res.value,
+        error: ""
+    };
+}
+
+waza invoke_on_click(plugin: PluginHandle, clicks: int64) -> int64 {
+    kaku fn_clk = plugin.fn_on_click;
+    moshi (!plugin.valid) { kaesu clicks + 1; }
+    moshi (fn_clk == mu) { kaesu clicks + 1; }
+    kaku res = darwin.invoke_int64_1(fn_clk, clicks);
+    moshi (res.error != "") {
+        kaesu clicks;
+    }
+    kaesu res.value;
+}
+
+waza format_title(gen: int64, ver: int64, clicks: int64, reloads: int64) -> string {
+    kaku s1 = string.concat("Mio Hot Reload · gen=", int_to_string(gen));
+    kaku s2 = string.concat(" v=", int_to_string(ver));
+    kaku s3 = string.concat(" clicks=", int_to_string(clicks));
+    kaku s4 = string.concat(" reloads=", int_to_string(reloads));
+    kaesu string.concat(string.concat(s1, s2), string.concat(s3, s4));
+}
+
+waza has_smoke_flag() -> bool {
+    kaku args = os.arguments();
+    kaku i = 1;
+    aida (i < len(args)) {
+        moshi (args[i] == "--smoke") {
+            kaesu hai;
+        }
+        i = i + 1;
+    }
+    kaesu iie;
+}
+
+waza run_smoke() -> unit {
+    kaku gen1 = read_gen_file(PLUGIN_GEN_FILE);
+    moshi (gen1 < 0) { gen1 = 1; }
+    kaku copy_seq = gen1;
+    kaku active = load_plugin(gen1, copy_seq);
+    moshi (!active.valid) {
+        chant(string.concat("SMOKE_FAIL initial load: ", active.error));
+        os.exit(1);
+    }
+
+    kaku v1 = active.version;
+    kaku clicks = invoke_on_click(active, 0);
+    kaku clicks1 = clicks;
+    kaku reloads = 0;
+
+    chant(string.concat(
+        string.concat("smoke: loaded v1=", int_to_string(v1)),
+        string.concat(string.concat(" gen=", int_to_string(gen1)), string.concat(" clicks=", int_to_string(clicks1)))
+    ));
+
+    // 轮询等待外部脚本原子更新 /tmp/mio_hot_ui.gen（最多 10 秒）
+    kaku start_ms = os.monotonic_ms();
+    kaku last_check = start_ms;
+    kaku last_gen = gen1;
+    aida (os.monotonic_ms() - start_ms < SMOKE_TIMEOUT_MS && reloads == 0) {
+        kaku now = os.monotonic_ms();
+        moshi (now - last_check >= 50) {
+            last_check = now;
+            kaku cur_gen = read_gen_file(PLUGIN_GEN_FILE);
+            moshi (cur_gen > last_gen) {
+                copy_seq = copy_seq + 1;
+                kaku candidate = load_plugin(cur_gen, copy_seq);
+                moshi (candidate.valid) {
+                    active = candidate;
+                    last_gen = cur_gen;
+                    reloads = reloads + 1;
+                } sore {
+                    chant(string.concat("smoke: reload rejected: ", candidate.error));
+                    last_gen = cur_gen;
+                }
+            }
+        }
+    }
+
+    moshi (reloads == 0) {
+        chant("SMOKE_FAIL timeout waiting for plugin reload");
+        os.exit(1);
+    }
+
+    // 确认状态 clicks 保留，且新插件业务逻辑生效
+    kaku clicks2 = invoke_on_click(active, clicks);
+    kaku step2 = clicks2 - clicks;
+    chant(string.concat(
+        string.concat("smoke: reloaded v2=", int_to_string(active.version)),
+        string.concat(string.concat(" gen=", int_to_string(last_gen)),
+        string.concat(string.concat(" clicks1=", int_to_string(clicks1)),
+        string.concat(string.concat(" clicks2=", int_to_string(clicks2)),
+        string.concat(" step2=", int_to_string(step2)))))
+    ));
+
+    moshi (active.version > 0 && clicks2 > clicks1) {
+        chant("HOT_RELOAD_SMOKE_OK");
+        os.exit(0);
+    }
+    chant("SMOKE_FAIL invalid post-reload state");
+    os.exit(1);
+}
+
+waza run_gui() -> unit {
+    kaku initial_gen = read_gen_file(PLUGIN_GEN_FILE);
+    moshi (initial_gen < 0) { initial_gen = 1; }
+    kaku copy_seq = initial_gen;
+    kaku active = load_plugin(initial_gen, copy_seq);
+    kaku last_gen = initial_gen;
+    kaku reload_count = 0;
+    kaku clicks = 0;
+    kaku status_msg = "";
+    moshi (!active.valid) {
+        status_msg = active.error;
+        chant(string.concat("[hot-reload] initial load failed: ", active.error));
+    } sore {
+        chant(string.concat(
+            string.concat("[hot-reload] loaded gen=", int_to_string(last_gen)),
+            string.concat(" plugin_v=", int_to_string(active.version))
+        ));
+    }
+
+    kaku win = gui.window_create(
+        format_title(last_gen, active.version, clicks, reload_count),
+        WIN_W,
+        WIN_H,
+        gui.WIN_FLAG_DEFAULT
+    );
+    moshi (!gui.window_is_valid(win)) {
+        chant("failed to create GUI window");
+        os.exit(1);
+    }
+
+    kaku cv = gui.canvas_create(win);
+    kaku ui = gui.ui_context_new();
+    kaku btn_click = gui.button_new(1, active.btn_x, active.btn_y, active.btn_w, active.btn_h);
+    kaku btn_reload = gui.button_new(2, 264, active.btn_y, 176, active.btn_h);
+
+    kaku col_text = gui.rgba_u32(gui.COLOR_TEXT);
+    kaku col_text_sub = gui.rgba_u32(gui.COLOR_TEXT_SUB);
+    kaku col_text_muted = gui.rgba_u32(gui.COLOR_TEXT_MUTED);
+    kaku col_border = gui.rgba_u32(gui.COLOR_BORDER);
+
+    kaku last_poll_ms = os.monotonic_ms();
+    kaku running = hai;
+
+    aida (running && !gui.window_should_close(win)) {
+        ui = gui.ui_begin_frame(ui);
+
+        kaku ev = gui.window_poll_event(win);
+        aida (!gui.event_is_none(ev)) {
+            moshi (gui.event_is_close(ev) || gui.event_is_key_down(ev, gui.KEY_ESC)) {
+                running = iie;
+            } sore { moshi (gui.event_is_resize(ev)) {
+                win = gui.window_refresh_metrics(win);
+                cv = gui.canvas_sync_window(cv, win);
+            } sore {
+                ui = gui.ui_handle_event(ui, ev);
+            } }
+            ev = gui.window_poll_event(win);
+        }
+
+        // 定时轮询 /tmp/mio_hot_ui.gen 检测新版本
+        kaku now_ms = os.monotonic_ms();
+        kaku force_reload = iie;
+        moshi (now_ms - last_poll_ms >= POLL_INTERVAL_MS) {
+            last_poll_ms = now_ms;
+            kaku cur_gen = read_gen_file(PLUGIN_GEN_FILE);
+            moshi (cur_gen > last_gen) {
+                copy_seq = copy_seq + 1;
+                kaku candidate = load_plugin(cur_gen, copy_seq);
+                moshi (candidate.valid) {
+                    // 原子切换当前句柄；开发期暂不激进 dlclose 旧句柄
+                    active = candidate;
+                    last_gen = cur_gen;
+                    reload_count = reload_count + 1;
+                    status_msg = "热重载成功";
+                    gui.window_set_title(win, format_title(last_gen, active.version, clicks, reload_count));
+                    chant(string.concat(
+                        string.concat("[hot-reload] swapped gen=", int_to_string(last_gen)),
+                        string.concat(string.concat(" plugin_v=", int_to_string(active.version)),
+                        string.concat(" reloads=", int_to_string(reload_count)))
+                    ));
+                } sore {
+                    // 校验失败时保留旧库继续运行
+                    last_gen = cur_gen;
+                    status_msg = candidate.error;
+                    chant(string.concat("[hot-reload] rejected, keeping old plugin: ", candidate.error));
+                }
+            }
+        }
+
+        // HiDPI 缩放变化同步
+        win = gui.window_refresh_metrics(win);
+        cv = gui.canvas_sync_window(cv, win);
+
+        // 从插件读取颜色与布局参数
+        kaku bg_col = gui.rgba_u32(active.bg_color);
+        kaku panel_col = gui.rgba_u32(active.panel_color);
+        kaku accent_col = gui.rgba_u32(active.accent_color);
+        kaku pad = active.padding;
+        moshi (pad < 8) { pad = 16; }
+        kaku accent_h = active.accent_h;
+        moshi (accent_h < 2) { accent_h = 6; }
+
+        kaku panel_style = gui.Style {
+            fill: panel_col,
+            border: col_border,
+            text: col_text,
+            border_width: gui.BORDER_WIDTH_DEFAULT,
+            font_size: float64(active.font_size),
+            radius: active.radius
+        };
+
+        // 同步按钮几何（支持热重载修改布局）
+        btn_click = gui.Button {
+            id: btn_click.id,
+            rect: gui.rect_new(active.btn_x, active.btn_y, active.btn_w, active.btn_h),
+            state: btn_click.state,
+            focused: btn_click.focused
+        };
+        btn_reload = gui.Button {
+            id: btn_reload.id,
+            rect: gui.rect_new(active.btn_x + active.btn_w + 16, active.btn_y, 160, active.btn_h),
+            state: btn_reload.state,
+            focused: btn_reload.focused
+        };
+
+        // 绘制画面
+        gui.canvas_clear(cv, bg_col);
+        gui.canvas_fill_panel(cv, pad, pad, gui.window_width(win) - pad * 2, gui.window_height(win) - pad * 2, panel_style);
+        gui.canvas_fill_rect(cv, pad, pad, gui.window_width(win) - pad * 2, accent_h, accent_col);
+
+        gui.canvas_draw_text(cv, "Mio v2.3 GUI 热重载原型 (.dylib)", 32, 38, gui.FONT_SIZE_TITLE, col_text);
+
+        kaku meta1 = string.concat(
+            string.concat("gen=", int_to_string(last_gen)),
+            string.concat(string.concat("   plugin_v=", int_to_string(active.version)),
+            string.concat(string.concat("   reloads=", int_to_string(reload_count)),
+            string.concat("   clicks=", int_to_string(clicks))))
+        );
+        gui.canvas_draw_text(cv, meta1, 32, 86, gui.FONT_SIZE_HEADING, accent_col);
+
+        kaku meta2 = string.concat("accent_color=", int_to_string(active.accent_color));
+        moshi (status_msg != "") {
+            meta2 = string.concat(meta2, string.concat("   · ", status_msg));
+        }
+        gui.canvas_draw_text(cv, meta2, 32, 126, gui.FONT_SIZE_SUB, col_text_sub);
+
+        kaku step_click = gui.ui_button(ui, cv, btn_click, "点击 (+插件步长)", hai);
+        ui = step_click.ctx;
+        btn_click = step_click.btn;
+        moshi (step_click.clicked) {
+            clicks = invoke_on_click(active, clicks);
+            gui.window_set_title(win, format_title(last_gen, active.version, clicks, reload_count));
+        }
+
+        kaku step_reload = gui.ui_button(ui, cv, btn_reload, "手动重载 dylib", iie);
+        ui = step_reload.ctx;
+        btn_reload = step_reload.btn;
+        moshi (step_reload.clicked) {
+            force_reload = hai;
+        }
+
+        moshi (force_reload) {
+            copy_seq = copy_seq + 1;
+            kaku cur_gen2 = read_gen_file(PLUGIN_GEN_FILE);
+            moshi (cur_gen2 < 0) { cur_gen2 = last_gen; }
+            kaku cand2 = load_plugin(cur_gen2, copy_seq);
+            moshi (cand2.valid) {
+                active = cand2;
+                last_gen = cur_gen2;
+                reload_count = reload_count + 1;
+                status_msg = "手动重载成功";
+                gui.window_set_title(win, format_title(last_gen, active.version, clicks, reload_count));
+            } sore {
+                status_msg = cand2.error;
+            }
+        }
+
+        gui.canvas_draw_text(cv, "修改 ui_plugin.mio 后运行 build_plugin.sh，不关窗实时生效；Esc 退出。", 32, 252, gui.FONT_SIZE_CAPTION, col_text_muted);
+        gui.canvas_present(cv, win);
+    }
+
+    gui.window_destroy(win);
+}
+
+waza main() -> unit {
+    moshi (has_smoke_flag()) {
+        run_smoke();
+        kaesu;
+    }
+    run_gui();
+}
+
+main();

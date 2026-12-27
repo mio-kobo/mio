@@ -1,0 +1,95 @@
+// 软件绘制窗口 Demo（kiso/window + kiso/gui 纯 Mio RGBA8 帧缓冲）
+// 效果：渐变背景 + 跟随鼠标移动的方块，点击切换颜色，缩放自适应，Esc 或关闭按钮退出。
+
+yobu "kiso/gui";
+yobu "kiso/string";
+yobu "kiso/window";
+
+waza pick_color_r(idx: int64) -> int64 {
+    kaku m = idx - (idx / 4) * 4;
+    moshi (m == 0) { kaesu 255; }
+    moshi (m == 1) { kaesu 70; }
+    moshi (m == 2) { kaesu 250; }
+    kaesu 170;
+}
+
+waza pick_color_g(idx: int64) -> int64 {
+    kaku m = idx - (idx / 4) * 4;
+    moshi (m == 0) { kaesu 100; }
+    moshi (m == 1) { kaesu 215; }
+    moshi (m == 2) { kaesu 195; }
+    kaesu 110;
+}
+
+waza pick_color_b(idx: int64) -> int64 {
+    kaku m = idx - (idx / 4) * 4;
+    moshi (m == 0) { kaesu 90; }
+    moshi (m == 1) { kaesu 255; }
+    moshi (m == 2) { kaesu 65; }
+    kaesu 255;
+}
+
+waza main() -> unit {
+    kaku title_bytes = string.to_bytes("Mio Software RGBA Demo");
+    kaku init_w = 640;
+    kaku init_h = 400;
+    kaku win = window.mio_window_create(
+        title_bytes,
+        len(title_bytes),
+        init_w,
+        init_h,
+        window.MIO_WIN_FLAG_RESIZABLE + window.MIO_WIN_FLAG_HIGH_DPI
+    );
+    moshi (win == cptr(0)) {
+        kaesu;
+    }
+
+    kaku fb = gui.fb_create(init_w, init_h);
+    kaku box_x = init_w / 2;
+    kaku box_y = init_h / 2;
+    kaku box_size = 72;
+    kaku color_idx = 0;
+    kaku running = hai;
+
+    aida (running && window.mio_window_should_close(win) == 0) {
+        kaku ev_type = window.mio_window_poll_event(win);
+        aida (ev_type != window.MIO_EV_NONE) {
+            moshi (ev_type == window.MIO_EV_CLOSE) {
+                running = iie;
+            } sore { moshi (ev_type == window.MIO_EV_KEY_DOWN && window.mio_event_key(win) == 53) {
+                // macOS Escape keyCode = 53
+                running = iie;
+            } sore { moshi (ev_type == window.MIO_EV_MOUSE_MOVE) {
+                box_x = int64(window.mio_event_x(win));
+                box_y = int64(window.mio_event_y(win));
+            } sore { moshi (ev_type == window.MIO_EV_MOUSE_DOWN) {
+                color_idx = color_idx + 1;
+            } sore { moshi (ev_type == window.MIO_EV_RESIZE) {
+                kaku nw = window.mio_event_w(win);
+                kaku nh = window.mio_event_h(win);
+                moshi (nw > 0 && nh > 0 && (nw != fb.width || nh != fb.height)) {
+                    fb = gui.fb_create(nw, nh);
+                }
+            } } } } }
+            ev_type = window.mio_window_poll_event(win);
+        }
+
+        gui.fb_gradient_bg(fb, 20, 28, 48, 56, 38, 92);
+
+        kaku r = pick_color_r(color_idx);
+        kaku g = pick_color_g(color_idx);
+        kaku b = pick_color_b(color_idx);
+
+        // 十字辅助线与半透明阴影
+        gui.fb_draw_line(fb, 0, box_y, fb.width - 1, box_y, 255, 255, 255, 48);
+        gui.fb_draw_line(fb, box_x, 0, box_x, fb.height - 1, 255, 255, 255, 48);
+        gui.fb_fill_rect(fb, box_x - box_size / 2 + 8, box_y - box_size / 2 + 8, box_size, box_size, 0, 0, 0, 96);
+        gui.fb_fill_rect(fb, box_x - box_size / 2, box_y - box_size / 2, box_size, box_size, r, g, b, 255);
+
+        window.mio_window_present_rgba(win, fb.pixels, fb.width, fb.height, fb.stride);
+    }
+
+    window.mio_window_destroy(win);
+}
+
+main();

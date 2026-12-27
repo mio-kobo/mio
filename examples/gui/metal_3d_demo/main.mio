@@ -1,0 +1,281 @@
+// GPU 3D Metal 加速窗口 Demo（同一套 kiso/window + CAMetalLayer）
+// 效果：Depth32Float 深度测试彩色旋转立方体；鼠标拖动调速，Space 暂停/继续，Esc 退出。
+
+yobu "kiso/array";
+yobu "kiso/string";
+yobu "kiso/window";
+
+teisu PI = 3.141592653589793;
+
+waza wrap_angle(a: float64) -> float64 {
+    kaku x = a;
+    aida (x > PI) { x = x - 2.0 * PI; }
+    aida (x < -PI) { x = x + 2.0 * PI; }
+    kaesu x;
+}
+
+waza sin_approx(a: float64) -> float64 {
+    kaku x = wrap_angle(a);
+    kaku x2 = x * x;
+    kaku x3 = x2 * x;
+    kaku x5 = x3 * x2;
+    kaku x7 = x5 * x2;
+    kaesu x - (x3 / 6.0) + (x5 / 120.0) - (x7 / 5040.0);
+}
+
+waza cos_approx(a: float64) -> float64 {
+    kaesu sin_approx(a + PI * 0.5);
+}
+
+waza push_u32_le(dst: []uint8, v: int64) -> unit {
+    kaku x = v;
+    kaku i = 0;
+    aida (i < 4) {
+        kaku b = x - (x / 256) * 256;
+        array.push(dst, uint8(b));
+        x = x / 256;
+        i = i + 1;
+    }
+}
+
+// IEEE 754 float32 小端编码（纯 Mio，无需 C 转换辅助函数）
+waza push_f32_le(dst: []uint8, val: float64) -> unit {
+    moshi (val == 0.0) {
+        push_u32_le(dst, 0);
+        kaesu;
+    }
+    kaku sign = 0;
+    kaku x = val;
+    moshi (x < 0.0) {
+        sign = 1;
+        x = -x;
+    }
+    kaku exp = 127;
+    aida (x >= 2.0 && exp < 255) {
+        x = x * 0.5;
+        exp = exp + 1;
+    }
+    aida (x < 1.0 && exp > 0) {
+        x = x * 2.0;
+        exp = exp - 1;
+    }
+    moshi (exp >= 255) {
+        push_u32_le(dst, sign * 2147483648 + 255 * 8388608);
+        kaesu;
+    }
+    kaku mant = int64((x - 1.0) * 8388608.0 + 0.5);
+    moshi (mant >= 8388608) {
+        mant = 0;
+        exp = exp + 1;
+    }
+    kaku bits = sign * 2147483648 + exp * 8388608 + mant;
+    push_u32_le(dst, bits);
+}
+
+waza push_vertex(dst: []uint8, x: float64, y: float64, z: float64, r: float64, g: float64, b: float64) -> unit {
+    push_f32_le(dst, x);
+    push_f32_le(dst, y);
+    push_f32_le(dst, z);
+    push_f32_le(dst, r);
+    push_f32_le(dst, g);
+    push_f32_le(dst, b);
+    push_f32_le(dst, 1.0);
+}
+
+waza build_cube_vertices() -> []uint8 {
+    kaku v = array.with_capacity[uint8](24 * 28);
+    // 前面 (+Z)
+    push_vertex(v, -0.5, -0.5,  0.5, 0.95, 0.30, 0.35);
+    push_vertex(v,  0.5, -0.5,  0.5, 0.95, 0.30, 0.35);
+    push_vertex(v,  0.5,  0.5,  0.5, 0.98, 0.55, 0.35);
+    push_vertex(v, -0.5,  0.5,  0.5, 0.98, 0.55, 0.35);
+    // 后面 (-Z)
+    push_vertex(v,  0.5, -0.5, -0.5, 0.25, 0.72, 0.95);
+    push_vertex(v, -0.5, -0.5, -0.5, 0.25, 0.72, 0.95);
+    push_vertex(v, -0.5,  0.5, -0.5, 0.45, 0.85, 0.98);
+    push_vertex(v,  0.5,  0.5, -0.5, 0.45, 0.85, 0.98);
+    // 右面 (+X)
+    push_vertex(v,  0.5, -0.5,  0.5, 0.30, 0.85, 0.52);
+    push_vertex(v,  0.5, -0.5, -0.5, 0.30, 0.85, 0.52);
+    push_vertex(v,  0.5,  0.5, -0.5, 0.55, 0.95, 0.62);
+    push_vertex(v,  0.5,  0.5,  0.5, 0.55, 0.95, 0.62);
+    // 左面 (-X)
+    push_vertex(v, -0.5, -0.5, -0.5, 0.96, 0.78, 0.25);
+    push_vertex(v, -0.5, -0.5,  0.5, 0.96, 0.78, 0.25);
+    push_vertex(v, -0.5,  0.5,  0.5, 0.99, 0.90, 0.45);
+    push_vertex(v, -0.5,  0.5, -0.5, 0.99, 0.90, 0.45);
+    // 顶面 (+Y)
+    push_vertex(v, -0.5,  0.5,  0.5, 0.72, 0.42, 0.95);
+    push_vertex(v,  0.5,  0.5,  0.5, 0.72, 0.42, 0.95);
+    push_vertex(v,  0.5,  0.5, -0.5, 0.86, 0.62, 0.98);
+    push_vertex(v, -0.5,  0.5, -0.5, 0.86, 0.62, 0.98);
+    // 底面 (-Y)
+    push_vertex(v, -0.5, -0.5, -0.5, 0.25, 0.82, 0.78);
+    push_vertex(v,  0.5, -0.5, -0.5, 0.25, 0.82, 0.78);
+    push_vertex(v,  0.5, -0.5,  0.5, 0.45, 0.92, 0.88);
+    push_vertex(v, -0.5, -0.5,  0.5, 0.45, 0.92, 0.88);
+    kaesu v;
+}
+
+waza build_cube_indices() -> []uint8 {
+    kaku idx = array.with_capacity[uint8](36 * 4);
+    kaku f = 0;
+    aida (f < 6) {
+        kaku base = f * 4;
+        push_u32_le(idx, base);
+        push_u32_le(idx, base + 1);
+        push_u32_le(idx, base + 2);
+        push_u32_le(idx, base);
+        push_u32_le(idx, base + 2);
+        push_u32_le(idx, base + 3);
+        f = f + 1;
+    }
+    kaesu idx;
+}
+
+// 列主序 4x4 矩阵（R_y(ay) * R_x(ax) 叠加简单透视与平移）
+waza build_mvp_bytes(ax: float64, ay: float64, aspect: float64) -> []uint8 {
+    kaku cx = cos_approx(ax);
+    kaku sx = sin_approx(ax);
+    kaku cy = cos_approx(ay);
+    kaku sy = sin_approx(ay);
+
+    kaku fov_scale = 1.8;
+    kaku zn = 0.1;
+    kaku zf = 20.0;
+    kaku tz = -2.4;
+
+    kaku p0 = fov_scale / aspect;
+    kaku p5 = fov_scale;
+    kaku p10 = zf / (zn - zf);
+    kaku p14 = (zf * zn) / (zn - zf);
+
+    // 仅缩放投影与平移结合旋转项（列主序）
+    kaku m = array.with_capacity[uint8](64);
+    // col 0
+    push_f32_le(m, p0 * cy);
+    push_f32_le(m, p5 * sx * sy);
+    push_f32_le(m, p10 * (-cx * sy));
+    push_f32_le(m, cx * sy);
+    // col 1
+    push_f32_le(m, 0.0);
+    push_f32_le(m, p5 * cx);
+    push_f32_le(m, p10 * sx);
+    push_f32_le(m, -sx);
+    // col 2
+    push_f32_le(m, p0 * sy);
+    push_f32_le(m, p5 * (-sx * cy));
+    push_f32_le(m, p10 * (cx * cy));
+    push_f32_le(m, -cx * cy);
+    // col 3
+    push_f32_le(m, 0.0);
+    push_f32_le(m, 0.0);
+    push_f32_le(m, p10 * tz + p14);
+    push_f32_le(m, -tz);
+    kaesu m;
+}
+
+waza main() -> unit {
+    moshi (window.mio_gfx_device_available() == 0) {
+        kaesu;
+    }
+
+    kaku title = string.to_bytes("Mio Metal 3D Cube Demo");
+    kaku win = window.mio_window_create(
+        title,
+        len(title),
+        800,
+        600,
+        window.MIO_WIN_FLAG_RESIZABLE + window.MIO_WIN_FLAG_HIGH_DPI
+    );
+    moshi (win == cptr(0)) {
+        kaesu;
+    }
+
+    kaku layer = window.mio_window_surface_handle(win);
+    kaku gfx = window.mio_gfx_create(layer);
+    moshi (gfx == cptr(0)) {
+        window.mio_window_destroy(win);
+        kaesu;
+    }
+
+    kaku msl = string.to_bytes("#include <metal_stdlib>\nusing namespace metal;\nstruct VertexIn { float3 pos [[attribute(0)]]; float4 color [[attribute(1)]]; };\nstruct VertexOut { float4 pos [[position]]; float4 color; };\nvertex VertexOut vs_main(VertexIn in [[stage_in]], constant float4x4 &mvp [[buffer(1)]]) { VertexOut out; out.pos = mvp * float4(in.pos, 1.0); out.color = in.color; return out; }\nfragment float4 fs_main(VertexOut in [[stage_in]]) { return in.color; }\n");
+    kaku v_entry = string.to_bytes("vs_main");
+    kaku f_entry = string.to_bytes("fs_main");
+
+    kaku verts = build_cube_vertices();
+    kaku idxs = build_cube_indices();
+    kaku vb = window.mio_gfx_buffer_create(gfx, verts, len(verts), window.MIO_GFX_BUF_VERTEX);
+    kaku ib = window.mio_gfx_buffer_create(gfx, idxs, len(idxs), window.MIO_GFX_BUF_INDEX);
+    kaku pipe = window.mio_gfx_pipeline_create(gfx, msl, len(msl), v_entry, len(v_entry), f_entry, len(f_entry), 28, 1);
+
+    moshi (vb == cptr(0) || ib == cptr(0) || pipe == cptr(0)) {
+        window.mio_gfx_destroy(gfx);
+        window.mio_window_destroy(win);
+        kaesu;
+    }
+
+    kaku angle_x = 0.5;
+    kaku angle_y = 0.0;
+    kaku speed = 0.02;
+    kaku paused = iie;
+    kaku running = hai;
+
+    aida (running && window.mio_window_should_close(win) == 0) {
+        kaku ev = window.mio_window_poll_event(win);
+        aida (ev != window.MIO_EV_NONE) {
+            moshi (ev == window.MIO_EV_CLOSE) {
+                running = iie;
+            } sore { moshi (ev == window.MIO_EV_KEY_DOWN) {
+                kaku key = window.mio_event_key(win);
+                moshi (key == 53) {
+                    // Escape
+                    running = iie;
+                } sore { moshi (key == 49) {
+                    // Space 暂停/继续
+                    paused = !paused;
+                } sore { moshi (key == 124) {
+                    // Right arrow 加速
+                    speed = speed + 0.01;
+                } sore { moshi (key == 123) {
+                    // Left arrow 减速
+                    speed = speed - 0.01;
+                } } } }
+            } sore { moshi (ev == window.MIO_EV_MOUSE_MOVE && window.mio_event_button(win) == 1) {
+                angle_y = angle_y + window.mio_event_dx(win) * 0.01;
+                angle_x = angle_x + window.mio_event_dy(win) * 0.01;
+            } } }
+            ev = window.mio_window_poll_event(win);
+        }
+
+        moshi (!paused) {
+            angle_y = angle_y + speed;
+            angle_x = angle_x + speed * 0.45;
+        }
+
+        kaku w = window.mio_window_width(win);
+        kaku h = window.mio_window_height(win);
+        kaku aspect = 1.0;
+        moshi (h > 0 && w > 0) {
+            aspect = float64(w) / float64(h);
+        }
+        kaku mvp = build_mvp_bytes(angle_x, angle_y, aspect);
+
+        moshi (window.mio_gfx_begin_frame(gfx, 0.07, 0.09, 0.14, 1.0) == window.MIO_GFX_OK) {
+            window.mio_gfx_set_pipeline(gfx, pipe);
+            window.mio_gfx_set_vertex_buffer(gfx, vb, 0, 0);
+            window.mio_gfx_set_uniform_bytes(gfx, mvp, len(mvp), 1);
+            window.mio_gfx_draw_indexed(gfx, ib, 36, 0);
+            window.mio_gfx_end_frame(gfx);
+        }
+    }
+
+    window.mio_gfx_wait_idle(gfx);
+    window.mio_gfx_pipeline_destroy(pipe);
+    window.mio_gfx_buffer_destroy(ib);
+    window.mio_gfx_buffer_destroy(vb);
+    window.mio_gfx_destroy(gfx);
+    window.mio_window_destroy(win);
+}
+
+main();

@@ -71,15 +71,15 @@ class DriverTest(unittest.TestCase):
         ffi = examples.FFI_LINUX
         memory = examples.FFI_MEMORY
         with patch.object(examples, "tcp_exclusion", side_effect=lambda target: "no Winsock" if target == "windows-amd64" else None):
-            self.assertEqual(set(examples.exclusions("windows-amd64")), {*examples.TCP, examples.TELEMETRY, ffi, memory})
+            self.assertEqual(set(examples.exclusions("windows-amd64")), {*examples.TCP, examples.TELEMETRY, ffi, memory, *examples.GUI_PROGRAMS})
             self.assertEqual(examples.exclusions("windows-amd64")[examples.TCP[0]], "no Winsock")
             self.assertEqual(examples.exclusions("windows-amd64")[examples.TELEMETRY], "no Winsock")
             self.assertEqual(set(examples.exclusions("darwin-arm64")), {examples.PE_EXECUTION, ffi, memory})
-            self.assertEqual(set(examples.exclusions("linux-amd64")), {examples.PE_EXECUTION})
+            self.assertEqual(set(examples.exclusions("linux-amd64")), {examples.PE_EXECUTION, *examples.GUI_PROGRAMS})
         with patch.object(examples, "tcp_exclusion", return_value=None):
-            self.assertEqual(set(examples.exclusions("windows-amd64")), {ffi, memory})
+            self.assertEqual(set(examples.exclusions("windows-amd64")), {ffi, memory, *examples.GUI_PROGRAMS})
             # The AMD64 PE would only run under x64 emulation on Windows ARM64: excluded with a reason, never counted as PASS.
-            self.assertEqual(set(examples.exclusions("windows-arm64")), {examples.PE_EXECUTION, ffi, memory})
+            self.assertEqual(set(examples.exclusions("windows-arm64")), {examples.PE_EXECUTION, ffi, memory, *examples.GUI_PROGRAMS})
             self.assertIn("emulation", examples.exclusions("windows-arm64")[examples.PE_EXECUTION])
         # The Linux FFI example runs only where kiso/ffi/linux is supported, with the matrix's recorded reason elsewhere.
         for target in ("darwin-arm64", "darwin-amd64", "linux-arm64", "windows-amd64", "windows-arm64"):
@@ -88,7 +88,7 @@ class DriverTest(unittest.TestCase):
 
     def test_inventory_missing_or_unlisted_example(self):
         examples.check_inventory(examples.ROOT / "examples")
-        with patch.object(examples, "PROGRAMS", {"demo.mio": examples.Expected(b"")}), patch.object(examples, "TESTS", {}):
+        with patch.object(examples, "PROGRAMS", {"demo.mio": examples.Expected(b"")}), patch.object(examples, "TESTS", {}), patch.object(examples, "GUI_PROGRAMS", set()):
             (self.work / "demo.mio").touch()
             examples.check_inventory(self.work)
             (self.work / "demo.mio").rename(self.work / "renamed.mio")

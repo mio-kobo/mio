@@ -66,6 +66,19 @@ PROGRAMS = {
     TCP[0]: Expected(READY + b"3\nhai\n"),
     TCP[1]: Expected(b"hai\n3\nhai\n3\nhai\n77\n105\n111\n"),
 }
+GUI_PLUGIN = "gui/hot_reload_demo/ui_plugin.mio"
+GUI_METAL = "gui/metal_3d_demo/main.mio"
+# GUI 示例的事件循环需要用户交互，CI 检查原生链接产物。
+GUI_PROGRAMS = {
+    "gui/software_demo/main.mio",
+    GUI_METAL,
+    "gui/two_window_demo/main.mio",
+    "gui/hot_reload_demo/host.mio",
+    GUI_PLUGIN,
+}
+GUI_SHIMS = ROOT / "bunko/kiso/window/native/macos"
+GUI_FRAMEWORKS = ("AppKit", "CoreGraphics", "CoreText", "QuartzCore", "Metal")
+
 TESTS = {"tests/basic_test.mio": {"test_arithmetic", "test_nullable"}}
 PE_EXPECTED = Expected(b"Mio Windows AMD64\n", exit_code=48)
 
@@ -101,6 +114,8 @@ def exclusions(target):
     if reason := unsupported("kiso/ffi/linux", target):
         excluded[FFI_LINUX] = reason
         excluded[FFI_MEMORY] = reason
+    if target != "darwin-arm64":
+        excluded.update(dict.fromkeys(GUI_PROGRAMS, "GUI 示例依赖 Darwin ARM64 AppKit / Metal C ABI。"))
     if target == "windows-arm64":
         excluded[PE_EXECUTION] = ("The generated image is an AMD64 PE; Windows on ARM64 could only run it through x64 emulation, which is not "
                                   "native evidence. The ARM64 compiler's own PE output is executed natively by the windows-arm64 image check.")
@@ -111,7 +126,7 @@ def exclusions(target):
 
 def check_inventory(examples):
     found = {path.relative_to(examples).as_posix() for path in examples.rglob("*.mio") if path.is_file()}
-    declared = PROGRAMS.keys() | TESTS.keys()
+    declared = PROGRAMS.keys() | TESTS.keys() | GUI_PROGRAMS
     if found != declared:
         raise ValueError(f"example inventory differs: unlisted={sorted(found - declared)}, missing={sorted(declared - found)}")
 
@@ -191,7 +206,7 @@ class Suite:
         self.results = {}
         self.tcp_only, self.inspect_tcp_image = tcp_only, inspect_tcp_image
         excluded = exclusions(target)
-        names = TCP if tcp_only else ["inventory", *sorted(PROGRAMS.keys() | TESTS.keys()), PE_EXECUTION]
+        names = TCP if tcp_only else ["inventory", *sorted(PROGRAMS.keys() | TESTS.keys() | GUI_PROGRAMS), PE_EXECUTION]
         for name in names:
             # Preserve path boundaries in the log names, including future nested examples.
             logs = {kind: f"{name}.{kind}" for kind in ("build.log", "stdout", "stderr")} if name != "inventory" else {}
@@ -230,9 +245,9 @@ class Suite:
     def logs(self, name):
         return {kind: self.output / path for kind, path in self.results[name]["logs"].items()}
 
-    def build(self, name, work):
+    def build(self, name, work, extra_args=()):
         image = image_path(work, self.target)
-        argv = [self.cli, "build", ROOT / "examples" / name, "--target=" + self.target, "-o", image]
+        argv = [self.cli, "build", ROOT / "examples" / name, "--target=" + self.target, *extra_args, "-o", image]
         build_log = self.logs(name)["build.log"]
         deadline = min(self.deadline, time.monotonic() + 600)
         try:
@@ -288,6 +303,48 @@ class Suite:
             with self.case(PE_EXECUTION):
                 compare(*self.execute(PE_EXECUTION, [generated], work, min(self.deadline, time.monotonic() + 30)),
                         PE_EXPECTED)
+
+    def gui_builds(self):
+        shims = self.work / "gui-shims"
+        for name in sorted(GUI_PROGRAMS):
+            if self.results[name]["status"] == "NOT_APPLICABLE" or time.monotonic() >= self.deadline:
+                continue
+            work = self.work / name
+            work.mkdir(parents=True)
+            with self.case(name):
+                if name == GUI_PLUGIN:
+                    plugin = work / "ui.dylib"
+                    env = dict(self.env, MIO_BIN=str(self.cli), BUNKO_ROOT=self.env["MIO_BUNKO"],
+                               OUT_DYLIB=str(plugin), GEN_FILE=str(work / "ui.gen"))
+                    code = self.gui_command(name, ["bash", ROOT / "examples/gui/hot_reload_demo/build_plugin.sh"], env)
+                    if code != 0 or not plugin.is_file():
+                        raise ValueError(f"GUI plugin build exit {code}")
+                    self.results[name]["image_built"] = True
+                else:
+                    window = shims / "libmio_window_macos.a"
+                    metal = shims / "libmio_gfx_metal.a"
+                    if not window.is_file() or not metal.is_file():
+                        code = self.gui_command(name, ["bash", GUI_SHIMS / "build.sh", shims], self.env)
+                        if code != 0:
+                            raise ValueError(f"GUI shim build exit {code}")
+                    args = ["--link", window]
+                    if name == GUI_METAL:
+                        args += ["--link", metal]
+                    for framework in GUI_FRAMEWORKS:
+                        args += ["-framework", framework]
+                    self.build(name, work, args)
+
+    def gui_command(self, name, argv, env):
+        log = self.logs(name)["build.log"]
+        stderr = self.logs(name)["stderr"]
+        deadline = min(self.deadline, time.monotonic() + 600)
+        with child(argv, ROOT, env, log, stderr) as proc:
+            code = wait(proc, deadline)
+        self.results[name]["build_exit_code"] = code
+        if stderr.stat().st_size:
+            with log.open("ab") as stream:
+                stream.write(stderr.read_bytes())
+        return code
 
     def mio_test(self):
         # One invocation discovers and executes every test in the example package.
@@ -407,6 +464,7 @@ class Suite:
                     self.telemetry()
                 else:
                     self.standalone(name)
+            self.gui_builds()
             if time.monotonic() < self.deadline:
                 self.mio_test()
         if self.results[TCP[0]]["required"] and time.monotonic() < self.deadline:
